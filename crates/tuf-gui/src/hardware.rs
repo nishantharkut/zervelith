@@ -18,10 +18,10 @@ use tuf_core::{
         VCP_CONTRAST, VCP_GAIN_B, VCP_GAIN_G, VCP_GAIN_R, VCP_INPUT_SOURCE, VCP_POWER_MODE,
     },
     platform::PowerProfilesClient,
-    AsusDbusClient, KeyboardState, Profile,
+    AsusDbusClient, AuraStatus, Profile,
 };
 
-use crate::{controls, AppWindow};
+use crate::{controls, fan_editor::FanEditorModel, AppWindow};
 
 const MAX_QUEUED_ACTIONS: usize = 16;
 
@@ -231,6 +231,7 @@ pub struct HardwareQueue {
     charge_available: Arc<AtomicBool>,
     profile_available: Arc<AtomicBool>,
     fan_baseline: Arc<Mutex<Option<(u32, Vec<FanCurveProfile>)>>>,
+    fan_editor: Arc<Mutex<FanEditorModel>>,
     pending_confirmation: Arc<Mutex<Option<PendingConfirmation>>>,
     failed_brightness_draft: Arc<Mutex<Option<(DisplayTarget, i32)>>>,
 }
@@ -599,8 +600,130 @@ impl HardwareQueue {
     }
 
     #[cfg(test)]
+    pub(crate) fn seed_fan_editor_for_test(
+        &self,
+        app: &AppWindow,
+        profile: Option<u32>,
+        custom_fans: Option<bool>,
+        curves: Option<&[FanCurveProfile]>,
+        fan_curves_available: bool,
+        fan_reset_available: bool,
+        ppt_enabled: bool,
+    ) {
+        let now = Instant::now();
+        if let (Some(p), Some(c)) = (profile, curves) {
+            self.set_fan_baseline(Some((p, c.to_vec())));
+        }
+        let mut editor = self.fan_editor.lock().unwrap_or_else(|e| e.into_inner());
+        editor.sync_hardware(
+            profile,
+            custom_fans,
+            curves,
+            fan_curves_available,
+            fan_reset_available,
+            ppt_enabled,
+            now,
+        );
+        editor.push_to_ui(app, now);
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_fan_baseline_for_test(&self, profile: u32, curves: Vec<FanCurveProfile>) {
         self.set_fan_baseline(Some((profile, curves)));
+    }
+
+    pub fn sync_fan_editor_to_ui(&self, app: &AppWindow) {
+        let editor = self.fan_editor.lock().unwrap_or_else(|e| e.into_inner());
+        editor.push_to_ui(app, Instant::now());
+    }
+
+    pub fn fan_editor_select_fan(&self, app: &AppWindow, idx: i32) {
+        if let Some(fan) = crate::fan_editor::FanChannel::from_index(idx) {
+            let mut editor = self.fan_editor.lock().unwrap_or_else(|e| e.into_inner());
+            editor.select_fan(fan);
+            editor.push_to_ui(app, Instant::now());
+        }
+    }
+
+    pub fn fan_editor_select_point(&self, app: &AppWindow, idx: i32) {
+        if let Ok(point) = usize::try_from(idx) {
+            let mut editor = self.fan_editor.lock().unwrap_or_else(|e| e.into_inner());
+            editor.select_point(point);
+            editor.push_to_ui(app, Instant::now());
+        }
+    }
+
+    pub fn fan_editor_step_point(&self, app: &AppWindow, delta: i32) {
+        let mut editor = self.fan_editor.lock().unwrap_or_else(|e| e.into_inner());
+        editor.step_selected_point(delta as isize);
+        editor.push_to_ui(app, Instant::now());
+    }
+
+    pub fn fan_editor_click_plot(&self, app: &AppWindow, nx: f32, ny: f32) {
+        let mut editor = self.fan_editor.lock().unwrap_or_else(|e| e.into_inner());
+        editor.click_plot_at(nx, ny);
+        editor.push_to_ui(app, Instant::now());
+    }
+
+    pub fn fan_editor_drag_plot(&self, app: &AppWindow, nx: f32, ny: f32) {
+        let mut editor = self.fan_editor.lock().unwrap_or_else(|e| e.into_inner());
+        editor.drag_selected_to(nx, ny);
+        editor.push_to_ui(app, Instant::now());
+    }
+
+    pub fn fan_editor_nudge(&self, app: &AppWindow, dt: i32, dp: i32) {
+        let mut editor = self.fan_editor.lock().unwrap_or_else(|e| e.into_inner());
+        editor.nudge_selected(dt, dp);
+        editor.push_to_ui(app, Instant::now());
+    }
+
+    pub fn fan_editor_set_numeric(&self, app: &AppWindow, temp: Option<i32>, pwm: Option<i32>) {
+        let mut editor = self.fan_editor.lock().unwrap_or_else(|e| e.into_inner());
+        editor.set_selected_numeric(temp, pwm);
+        editor.push_to_ui(app, Instant::now());
+    }
+
+    pub fn fan_editor_discard(&self, app: &AppWindow) {
+        let mut editor = self.fan_editor.lock().unwrap_or_else(|e| e.into_inner());
+        editor.discard_edits();
+        editor.push_to_ui(app, Instant::now());
+    }
+
+    pub fn fan_editor_disarm_reset(&self, app: &AppWindow) {
+        let mut editor = self.fan_editor.lock().unwrap_or_else(|e| e.into_inner());
+        editor.disarm_reset();
+        editor.push_to_ui(app, Instant::now());
+    }
+
+    pub fn fan_editor_build_apply_action(&self, app: &AppWindow) -> Result<Action, String> {
+        let Ok(profile) = u32::try_from(app.get_profile_id()) else {
+            return Err("Wait for an active operating mode before applying custom fan curves".into());
+        };
+        let editor = self.fan_editor.lock().unwrap_or_else(|e| e.into_inner());
+        let (baseline, edits) = editor.build_edits(profile)?;
+        if edits.is_empty() && app.get_custom_fans() {
+            return Err("Custom fan curves already match the draft".into());
+        }
+        Ok(Action::ApplyFanCurves {
+            profile,
+            baseline,
+            edits,
+            enable: true,
+        })
+    }
+
+    pub fn fan_editor_trigger_reset_action(&self, app: &AppWindow) -> Result<Option<Action>, String> {
+        let Ok(profile) = u32::try_from(app.get_profile_id()) else {
+            return Err("Wait for an active operating mode before resetting fan curves".into());
+        };
+        let now = Instant::now();
+        let confirmed = {
+            let mut editor = self.fan_editor.lock().unwrap_or_else(|e| e.into_inner());
+            let fire = editor.arm_or_confirm_reset(now);
+            editor.push_to_ui(app, now);
+            fire
+        };
+        Ok(confirmed.then_some(Action::ResetFanCurves(profile)))
     }
 
     fn set_fan_baseline(&self, next: Option<(u32, Vec<FanCurveProfile>)>) {
@@ -1248,9 +1371,9 @@ impl Action {
             }
             Self::LinkedEpp(enabled) => client.set_platform_profile_linked_epp(*enabled),
             Self::Profile(profile) => client.set_profile(*profile),
-            Self::FanPreset(profile, enabled) => client.set_responsive_fans(*profile, *enabled),
-            Self::ApplyFanCurves { .. } => unreachable!("handled directly by hardware worker"),
-            Self::ResetFanCurves(profile) => client.reset_fan_curves_to_defaults(*profile),
+            Self::FanPreset(_, _) | Self::ApplyFanCurves { .. } | Self::ResetFanCurves(_) => {
+                unreachable!("handled directly by hardware worker")
+            }
             Self::GpuMode(mode) => client.queue_gpu_mode(*mode),
             Self::CancelGpu => client.cancel_gpu_change(),
             Self::CpuTuning { enabled, context } => {
@@ -1445,8 +1568,9 @@ struct Snapshot {
     nv_target: Option<i32>,
     nv_boost: Option<i32>,
     limit: Option<u8>,
+    one_shot_charge_supported: bool,
     overdrive: Option<bool>,
-    keyboard: Option<KeyboardState>,
+    aura_status: Option<AuraStatus>,
 }
 
 impl Snapshot {
@@ -1485,8 +1609,9 @@ impl Snapshot {
             nv_target: client.get_nv_temp_target().ok().filter(|value| *value >= 0),
             nv_boost: client.get_nv_dynamic_boost().ok().filter(|value| *value >= 0),
             limit: client.get_charge_limit().ok(),
+            one_shot_charge_supported: client.supports_one_shot_charge(),
             overdrive: client.get_panel_overdrive().ok(),
-            keyboard: client.keyboard_state().ok(),
+            aura_status: client.aura_status().ok(),
         }
     }
 
@@ -1519,6 +1644,7 @@ impl Snapshot {
         cache: &DisplaySelectionState,
         settings: &controls::AppSettings,
         failed_brightness_draft: Option<i32>,
+        queue: &HardwareQueue,
     ) {
         app.set_profile(self.profile.map_or("Unavailable", |p| p.as_str()).into());
         app.set_profile_id(self.profile.map_or(-1, |p| p as i32));
@@ -1572,13 +1698,12 @@ impl Snapshot {
             _ => "",
         };
 
-        if let (true, Some((cpu_curve, gpu_curve))) =
-            (supported_2fan, select_cpu_gpu_curves(self.fan_curves.as_deref()))
-        {
+        let curves_present =
+            crate::fan_editor::select_cpu_gpu_curves(self.fan_curves.as_deref()).is_some();
+        if supported_2fan && curves_present {
             app.set_fan_curves_available(true);
             app.set_fan_reset_available(reset_supported);
             app.set_fan_read_only_reason("".into());
-            apply_fan_pair_to_ui(app, cpu_curve, gpu_curve);
         } else {
             app.set_fan_curves_available(false);
             app.set_fan_reset_available(false);
@@ -1607,46 +1732,66 @@ impl Snapshot {
 
         apply_display_cache_to_ui(app, cache, settings, failed_brightness_draft);
 
-        app.set_fans(
-            match self.custom_fans {
-                Some(true) => "Custom curves configured in asusd",
-                Some(false) => "No custom curves enabled in asusd",
-                None => "Curve status unavailable",
-            }
-            .into(),
-        );
+        {
+            let now = Instant::now();
+            let mut editor = queue.fan_editor.lock().unwrap_or_else(|e| e.into_inner());
+            editor.sync_hardware(
+                self.profile.map(|p| p as u32),
+                self.custom_fans,
+                self.fan_curves.as_deref(),
+                supported_2fan && curves_present,
+                reset_supported,
+                self.ppt_enabled == Some(true),
+                now,
+            );
+            editor.push_to_ui(app, now);
+        }
         app.set_spl(value_with_unit(self.spl, " W"));
         app.set_nv_target(value_with_unit(self.nv_target, "°C"));
         app.set_charge_available(self.limit.is_some());
-        app.set_one_shot_charge_available(self.limit.is_some());
+        app.set_one_shot_charge_available(self.one_shot_charge_supported);
         app.set_charge_limit(self.limit.map_or(-1, i32::from));
         app.set_overdrive_available(self.overdrive.is_some());
         app.set_overdrive(self.overdrive.unwrap_or_default());
 
-        let (brightness, levels, mode, mut options, color) =
-            self.keyboard
-                .map_or((-1, 0, None, Vec::new(), None), |keyboard| {
+        let (ambiguous_aura, aura_reason, (brightness, levels, mode, mut options, color)) =
+            match self.aura_status {
+                Some(AuraStatus::AmbiguousMultiple { count }) => (
+                    true,
+                    format!("{count} Aura devices found; writes disabled until the built-in device can be identified."),
+                    (-1, 0, None, Vec::new(), None),
+                ),
+                Some(AuraStatus::Available(keyboard)) => (
+                    false,
+                    String::new(),
                     (
                         i32::try_from(keyboard.brightness).unwrap_or(-1),
                         choice_mask(&keyboard.brightness_levels, &[0, 1, 2, 3]),
                         Some(keyboard.mode),
                         keyboard.modes,
                         keyboard.static_color,
-                    )
-                });
+                    ),
+                ),
+                None => (false, String::new(), (-1, 0, None, Vec::new(), None)),
+            };
         options.sort_unstable();
         options.dedup();
         let ids: Vec<i32> = options
             .iter()
             .filter_map(|&id| i32::try_from(id).ok())
             .collect();
-        app.set_aura_available(levels != 0 || !options.is_empty());
+        app.set_aura_ambiguous(ambiguous_aura);
+        app.set_aura_unavailable_reason(aura_reason.into());
+        app.set_aura_available(!ambiguous_aura && (levels != 0 || !options.is_empty()));
         app.set_brightness(brightness);
         app.set_brightness_choices(levels);
-        app.set_current_effect(
-            mode.map_or_else(|| "Unavailable".into(), |id| controls::aura_name(id).into()),
-        );
-        app.set_static_color_available(options.contains(&0));
+        app.set_aura_mode_id(mode.and_then(|id| i32::try_from(id).ok()).unwrap_or(-1));
+        app.set_current_effect(if ambiguous_aura {
+            "Multiple devices (locked)".into()
+        } else {
+            mode.map_or_else(|| "Unavailable".into(), |id| controls::aura_name(id).into())
+        });
+        app.set_static_color_available(!ambiguous_aura && options.contains(&0));
         app.set_active_color(color.map_or_else(
             || "".into(),
             |(r, g, b)| format!("#{r:02X}{g:02X}{b:02X}").into(),
@@ -1662,23 +1807,12 @@ impl Snapshot {
         app.set_hardware_available(
             self.profile.is_some()
                 || self.limit.is_some()
+                || self.one_shot_charge_supported
                 || self.overdrive.is_some()
                 || levels != 0
                 || !options.is_empty(),
         );
     }
-}
-
-fn select_cpu_gpu_curves(
-    curves: Option<&[FanCurveProfile]>,
-) -> Option<(&FanCurveProfile, &FanCurveProfile)> {
-    let curves = curves?;
-    if curves.len() != 2 {
-        return None;
-    }
-    let cpu = curves.iter().find(|curve| curve.fan_name == "CPU")?;
-    let gpu = curves.iter().find(|curve| curve.fan_name == "GPU")?;
-    Some((cpu, gpu))
 }
 
 fn friendly_backend_name(raw: &str) -> &str {
@@ -2029,45 +2163,14 @@ fn apply_gpu_state_to_ui(app: &AppWindow, state: Option<&GpuModeState>) {
         String::new()
     };
     app.set_gpu_pending_label(pending.into());
-    if state.restart_required {
-        app.set_graphics("Change queued by asusd for shutdown".into());
-    } else {
-        app.set_graphics(
-            match state.active_mode {
-                0 => "Integrated GPU only",
-                1 => "Hybrid",
-                _ => "Dedicated GPU",
-            }
-            .into(),
-        );
-    }
-}
-
-fn apply_fan_pair_to_ui(app: &AppWindow, cpu_curve: &FanCurveProfile, gpu_curve: &FanCurveProfile) {
-    let cpu_t: Vec<i32> = cpu_curve.temp.iter().map(|&t| i32::from(t)).collect();
-    let cpu_p: Vec<i32> = cpu_curve
-        .pwm
-        .iter()
-        .map(|&p| controls::pwm_to_percent(p))
-        .collect();
-    let gpu_t: Vec<i32> = gpu_curve.temp.iter().map(|&t| i32::from(t)).collect();
-    let gpu_p: Vec<i32> = gpu_curve
-        .pwm
-        .iter()
-        .map(|&p| controls::pwm_to_percent(p))
-        .collect();
-    update_int_model_if_changed(app.get_cpu_curve_temps(), &cpu_t, |m| {
-        app.set_cpu_curve_temps(m)
-    });
-    update_int_model_if_changed(app.get_cpu_curve_pwms(), &cpu_p, |m| {
-        app.set_cpu_curve_pwms(m)
-    });
-    update_int_model_if_changed(app.get_gpu_curve_temps(), &gpu_t, |m| {
-        app.set_gpu_curve_temps(m)
-    });
-    update_int_model_if_changed(app.get_gpu_curve_pwms(), &gpu_p, |m| {
-        app.set_gpu_curve_pwms(m)
-    });
+    app.set_graphics(
+        match state.active_mode {
+            0 => "Integrated GPU only",
+            1 => "Hybrid",
+            _ => "Dedicated GPU",
+        }
+        .into(),
+    );
 }
 
 fn vcp_preset_to_ui(vcp: u16) -> i32 {
@@ -2257,16 +2360,43 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                             Err(err) => Err(err),
                         }
                     }
+                    Action::FanPreset(profile, enabled) => connect(&mut client).and_then(|c| {
+                        let res = c.set_responsive_fans(*profile, *enabled);
+                        if let Ok(curves) = c.get_fan_curves(*profile) {
+                            queue.set_fan_baseline(Some((*profile, curves.clone())));
+                            fan_readback = Some(curves);
+                        }
+                        res
+                    }),
+                    Action::ResetFanCurves(profile) => connect(&mut client).and_then(|c| {
+                        let res = c.reset_fan_curves_to_defaults(*profile);
+                        if let Ok(curves) = c.get_fan_curves(*profile) {
+                            queue.set_fan_baseline(Some((*profile, curves.clone())));
+                            fan_readback = Some(curves);
+                        }
+                        res
+                    }),
                     Action::ApplyFanCurves {
                         profile,
                         baseline,
                         edits,
                         enable,
                     } => connect(&mut client).and_then(|c| {
-                        let res = c.apply_fan_curve_edits(*profile, baseline, edits, *enable)?;
-                        queue.set_fan_baseline(Some((*profile, res.curves.clone())));
-                        fan_readback = Some(res.curves);
-                        Ok(())
+                        let res = c.apply_fan_curve_edits(*profile, baseline, edits, *enable);
+                        match res {
+                            Ok(applied) => {
+                                queue.set_fan_baseline(Some((*profile, applied.curves.clone())));
+                                fan_readback = Some(applied.curves);
+                                Ok(())
+                            }
+                            Err(err) => {
+                                if let Ok(curves) = c.get_fan_curves(*profile) {
+                                    queue.set_fan_baseline(Some((*profile, curves.clone())));
+                                    fan_readback = Some(curves);
+                                }
+                                Err(err)
+                            }
+                        }
                     }),
                     Action::CpuTuning { enabled, context } => connect(&mut client).and_then(|c| {
                         if let Some(detail) = c.set_ppt_enabled_in_context(*enabled, *context)? {
@@ -2522,10 +2652,58 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                         app.set_profile_on_battery(auto.profile_on_battery as i32);
                     }
                     if let Some(ref curves) = fan_readback {
-                        app.set_custom_fans(curves.iter().all(|c| c.enabled));
-                        if let Some((cpu_curve, gpu_curve)) = select_cpu_gpu_curves(Some(curves)) {
-                            apply_fan_pair_to_ui(&app, cpu_curve, gpu_curve);
+                        let now = Instant::now();
+                        let active_custom = curves.iter().all(|c| c.enabled);
+                        app.set_custom_fans(active_custom);
+                        let mut editor = queue_for_ui
+                            .fan_editor
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        match &action {
+                            Action::ApplyFanCurves { profile, .. } if succeeded => {
+                                editor.on_apply_succeeded(*profile, Some(curves));
+                            }
+                            Action::ResetFanCurves(profile) if succeeded => {
+                                editor.on_reset_succeeded(*profile, Some(curves));
+                            }
+                            Action::ApplyFanCurves { .. } | Action::ResetFanCurves(_) => {
+                                editor.on_action_failed();
+                                editor.sync_hardware(
+                                    u32::try_from(app.get_profile_id()).ok(),
+                                    Some(active_custom),
+                                    Some(curves),
+                                    app.get_fan_curves_available(),
+                                    app.get_fan_reset_available(),
+                                    app.get_ppt_enabled(),
+                                    now,
+                                );
+                            }
+                            Action::FanPreset(profile, _) => {
+                                editor.sync_hardware(
+                                    Some(*profile),
+                                    Some(active_custom),
+                                    Some(curves),
+                                    app.get_fan_curves_available(),
+                                    app.get_fan_reset_available(),
+                                    app.get_ppt_enabled(),
+                                    now,
+                                );
+                            }
+                            _ => {}
                         }
+                        editor.push_to_ui(&app, now);
+                    } else if matches!(
+                        action,
+                        Action::ApplyFanCurves { .. } | Action::ResetFanCurves(_)
+                    ) && !succeeded
+                    {
+                        let now = Instant::now();
+                        let mut editor = queue_for_ui
+                            .fan_editor
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        editor.on_action_failed();
+                        editor.push_to_ui(&app, now);
                     }
                     if let Some(ref gpu_state) = gpu_refresh {
                         apply_gpu_state_to_ui(&app, Some(gpu_state));
@@ -2648,8 +2826,9 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                 if !snapshot.power_profiles_only
                     && snapshot.profile.is_none()
                     && snapshot.limit.is_none()
+                    && !snapshot.one_shot_charge_supported
                     && snapshot.overdrive.is_none()
-                    && snapshot.keyboard.is_none()
+                    && snapshot.aura_status.is_none()
                 {
                     client = None;
                 }
@@ -2674,7 +2853,7 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                         let prev_builtin_bri = app.get_builtin_brightness();
                         let prev_ext_bri = app.get_display_brightness();
                         let failed_draft = queue_for_ui.failed_draft_for_selected(&cache);
-                        snapshot.display(&app, &cache, &settings, failed_draft);
+                        snapshot.display(&app, &cache, &settings, failed_draft, &queue_for_ui);
                         queue_for_ui.sync_confirmations_after_snapshot(&app, &cache);
                         if preserve_builtin_bri && prev_builtin_bri >= 0 {
                             app.set_builtin_brightness(prev_builtin_bri);
@@ -3229,10 +3408,12 @@ impl Action {
             Self::PanelOverdrive(enabled) => app.set_overdrive(*enabled),
             Self::Brightness(level) => app.set_brightness(i32::try_from(*level).unwrap_or(-1)),
             Self::AuraMode(mode) => {
+                app.set_aura_mode_id(i32::try_from(*mode).unwrap_or(-1));
                 app.set_current_effect(controls::aura_name(*mode).into());
                 app.set_active_color("".into());
             }
             Self::AuraColor((r, g, b)) => {
+                app.set_aura_mode_id(0);
                 app.set_current_effect(controls::aura_name(0).into());
                 app.set_active_color(format!("#{r:02X}{g:02X}{b:02X}").into());
             }
@@ -3642,13 +3823,13 @@ mod tests {
             enabled: false,
         };
         let valid = [curve("GPU"), curve("CPU")];
-        let (cpu, gpu) = select_cpu_gpu_curves(Some(&valid)).unwrap();
+        let (cpu, gpu) = crate::fan_editor::select_cpu_gpu_curves(Some(&valid)).unwrap();
         assert_eq!(cpu.fan_name, "CPU");
         assert_eq!(gpu.fan_name, "GPU");
         let unknown = [curve("CPU"), curve("AUX")];
-        assert!(select_cpu_gpu_curves(Some(&unknown)).is_none());
+        assert!(crate::fan_editor::select_cpu_gpu_curves(Some(&unknown)).is_none());
         let third = [curve("CPU"), curve("GPU"), curve("MID")];
-        assert!(select_cpu_gpu_curves(Some(&third)).is_none());
+        assert!(crate::fan_editor::select_cpu_gpu_curves(Some(&third)).is_none());
     }
 
     #[test]
