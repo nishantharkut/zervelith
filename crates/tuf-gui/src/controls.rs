@@ -263,6 +263,103 @@ pub fn monitor_settings_key(vendor: &str, model: &str, serial: &str, connector: 
     }
 }
 
+/// Stable settings key honoring binary EDID serials when text serial is absent.
+pub fn monitor_target_settings_key(target: &tuf_core::dbus::display::DisplayTarget) -> String {
+    match &target.edid {
+        Some(edid) if !edid.serial.is_empty() => {
+            format!("{}:{}:{}", edid.vendor, edid.model, edid.serial)
+        }
+        Some(edid) if edid.serial_binary != 0 => {
+            format!(
+                "{}:{}:p{:04x}:s{:08x}",
+                edid.vendor, edid.model, edid.product_code, edid.serial_binary
+            )
+        }
+        Some(edid) if !edid.vendor.is_empty() || !edid.model.is_empty() || edid.product_code != 0 => {
+            format!(
+                "{}:{}:p{:04x}",
+                edid.vendor, edid.model, edid.product_code
+            )
+        }
+        _ => target.connector.clone(),
+    }
+}
+
+/// Looks up the calibrated minimum DDC brightness floor for `target` (checking legacy connector key fallback).
+pub fn floor_for_target(
+    settings: &AppSettings,
+    target: &tuf_core::dbus::display::DisplayTarget,
+) -> i32 {
+    let primary_key = monitor_target_settings_key(target);
+    if let Some(&v) = settings.ddc_min_floor.get(&primary_key) {
+        return v.clamp(0, 80);
+    }
+    if let Some(edid) = &target.edid {
+        let legacy_edid_key = monitor_settings_key(
+            &edid.vendor,
+            &edid.model,
+            &edid.serial,
+            &target.connector,
+        );
+        if let Some(&v) = settings.ddc_min_floor.get(&legacy_edid_key) {
+            return v.clamp(0, 80);
+        }
+    }
+    0
+}
+
+/// Migrates legacy connector-keyed or binary-omitted floor entries ONLY when a unique connected monitor matches unambiguously.
+pub fn migrate_legacy_ddc_floors(
+    settings: &mut AppSettings,
+    externals: &[tuf_core::dbus::display::ExternalDisplaySnapshot],
+) -> bool {
+    let mut changed = false;
+    let existing_keys: Vec<String> = settings.ddc_min_floor.keys().cloned().collect();
+
+    for key in existing_keys {
+        if key.contains(':') {
+            // Also check upgrading `"VEN:MODEL:"` (empty serial) only if unique EDID monitor with binary serial exists.
+            continue;
+        }
+        let matching: Vec<&tuf_core::dbus::display::ExternalDisplaySnapshot> = externals
+            .iter()
+            .filter(|ext| {
+                ext.id.eq_ignore_ascii_case(&key)
+                    || tuf_core::ddcci_linux::connector_matches_drm(&ext.id, &key)
+                    || tuf_core::ddcci_linux::connector_matches_drm(&key, &ext.id)
+            })
+            .collect();
+        if matching.len() != 1 {
+            continue;
+        }
+        let ext = matching[0];
+        let target = ext.target();
+        let Some(ref edid) = target.edid else {
+            continue;
+        };
+        if !edid.has_distinguishing_serial() && externals.len() > 1 {
+            continue;
+        }
+        let new_key = monitor_target_settings_key(&target);
+        if new_key == key {
+            continue;
+        }
+        let unique_identity = externals
+            .iter()
+            .filter(|other| monitor_target_settings_key(&other.target()) == new_key)
+            .count()
+            == 1;
+        if !unique_identity {
+            continue;
+        }
+        if let Some(val) = settings.ddc_min_floor.remove(&key) {
+            settings.ddc_min_floor.entry(new_key).or_insert(val);
+            changed = true;
+        }
+    }
+    changed
+}
+
 pub fn pwm_to_percent(pwm: u8) -> i32 {
     (i32::from(pwm) * 100 + 127) / 255
 }
@@ -439,5 +536,57 @@ mod tests {
         assert!(portal_color_scheme_to_dark(1));
         assert!(!portal_color_scheme_to_dark(2));
         assert!(portal_color_scheme_to_dark(99));
+    }
+
+    #[test]
+    fn legacy_ddc_floor_migrates_only_when_one_identity_maps_unambiguously() {
+        use tuf_core::dbus::display::ExternalDisplaySnapshot;
+
+        // 1. Unique monitor on HDMI-1 migrates to EDID key cleanly.
+        let mut settings = AppSettings {
+            ddc_min_floor: HashMap::from([("HDMI-1".into(), 20)]),
+            ..Default::default()
+        };
+        let unique_ext = vec![ExternalDisplaySnapshot {
+            id: "HDMI-1".into(),
+            edid_vendor: "DEL".into(),
+            edid_model: "U2723QE".into(),
+            edid_product_code: 0x41d9,
+            edid_serial_binary: 0x0001_1111,
+            ..Default::default()
+        }];
+        assert!(migrate_legacy_ddc_floors(&mut settings, &unique_ext));
+        assert!(!settings.ddc_min_floor.contains_key("HDMI-1"));
+        assert_eq!(floor_for_target(&settings, &unique_ext[0].target()), 20);
+
+        // 2. Indistinguishable monitors (both lack serials, identical product code) MUST retain legacy key!
+        let mut ambig_settings = AppSettings {
+            ddc_min_floor: HashMap::from([("HDMI-1".into(), 30)]),
+            ..Default::default()
+        };
+        let clone_a = ExternalDisplaySnapshot {
+            id: "HDMI-1".into(),
+            edid_vendor: "DEL".into(),
+            edid_model: "U2723QE".into(),
+            edid_product_code: 0x41d9,
+            ..Default::default()
+        };
+        let clone_b = ExternalDisplaySnapshot {
+            id: "DP-1".into(),
+            ..clone_a.clone()
+        };
+        assert!(!migrate_legacy_ddc_floors(
+            &mut ambig_settings,
+            &[clone_a, clone_b]
+        ));
+        assert_eq!(ambig_settings.ddc_min_floor.get("HDMI-1"), Some(&30));
+
+        // 3. Disconnected legacy key is retained untouched.
+        let mut disconnected_settings = AppSettings {
+            ddc_min_floor: HashMap::from([("DP-2".into(), 10)]),
+            ..Default::default()
+        };
+        assert!(!migrate_legacy_ddc_floors(&mut disconnected_settings, &unique_ext));
+        assert_eq!(disconnected_settings.ddc_min_floor.get("DP-2"), Some(&10));
     }
 }

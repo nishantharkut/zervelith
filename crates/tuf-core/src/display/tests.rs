@@ -351,3 +351,110 @@ fn hwmon_scanner_supports_thinkpad_zenpower_and_nct_desktop_fans() {
     assert_eq!(s.cpu_temp, Some(58.5));
     assert_eq!(s.cpu_fan_rpm, Some(1250));
 }
+
+#[test]
+fn attachment_tracker_keeps_revision_across_polls_and_bumps_on_reconnect_or_swap() {
+    use super::{
+        verify_target_against_topology, AttachmentTracker, DisplayTarget, MonitorHint,
+        TopologyMonitor, TopologySnapshot,
+    };
+
+    let make_topo = |serial_binary: u32, drm: &str, connected: bool| -> TopologySnapshot {
+        let externals = if connected {
+            vec![TopologyMonitor {
+                connector: "DP-1".into(),
+                drm_device: Some(drm.into()),
+                display_name: "Dell U2723QE".into(),
+                is_builtin: false,
+                hint: MonitorHint {
+                    vendor: "DEL".into(),
+                    model: "U2723QE".into(),
+                    serial: "".into(),
+                    product_code: 0x41d9,
+                    serial_binary,
+                },
+                current_hz: Some(60),
+                low_hz: None,
+                mid_hz: None,
+                high_hz: None,
+                current_mode_id: None,
+                current_width: 3840,
+                current_height: 2160,
+                refresh_modes: Vec::new(),
+            }]
+        } else {
+            Vec::new()
+        };
+        TopologySnapshot {
+            backend_name: "test",
+            externals,
+            ..Default::default()
+        }
+    };
+
+    let mut tracker = AttachmentTracker::default();
+    let t1 = make_topo(11111, "card1", true);
+    let r1 = tracker.sync_externals(&t1);
+    assert_eq!(r1, vec![1]);
+    // Repeated poll with identical identity retains revision 1.
+    assert_eq!(tracker.sync_externals(&t1), vec![1]);
+
+    // Pin target at revision 1.
+    let target = DisplayTarget {
+        connector: "DP-1".into(),
+        drm_device: Some("card1".into()),
+        revision: 1,
+        edid: Some(ddcci_linux::EdidSummary {
+            vendor: "DEL".into(),
+            product_code: 0x41d9,
+            serial_binary: 11111,
+            model: "U2723QE".into(),
+            serial: "".into(),
+        }),
+    };
+    assert!(verify_target_against_topology(&t1, &r1, &target).is_ok());
+
+    // Replacing monitor with second unit (different binary serial) bumps revision AND rejects stale target!
+    let t_swapped = make_topo(22222, "card1", true);
+    let r_swapped = tracker.sync_externals(&t_swapped);
+    assert_eq!(r_swapped, vec![2]);
+    assert!(verify_target_against_topology(&t_swapped, &r_swapped, &target).is_err());
+
+    // Disconnecting then reconnecting original monitor allocates NEW revision 3 (not 1!).
+    let t_off = make_topo(11111, "card1", false);
+    assert!(tracker.sync_externals(&t_off).is_empty());
+    let r_reconnected = tracker.sync_externals(&t1);
+    assert_eq!(r_reconnected, vec![3]);
+    assert!(verify_target_against_topology(&t1, &r_reconnected, &target).is_err());
+
+    // Moving owning DRM device rejects stale target too.
+    let t_moved = make_topo(11111, "card0", true);
+    let r_moved = tracker.sync_externals(&t_moved);
+    assert!(verify_target_against_topology(&t_moved, &r_moved, &target).is_err());
+}
+
+#[test]
+fn wpctl_audio_parser_fails_on_error_or_malformed_output_without_inventing_100() {
+    use super::audio::parse_wpctl_volume_output;
+
+    assert_eq!(parse_wpctl_volume_output("Volume: 0.42").unwrap(), (42, false));
+    assert_eq!(
+        parse_wpctl_volume_output("Volume: 0.08 [MUTED]").unwrap(),
+        (8, true)
+    );
+    assert!(parse_wpctl_volume_output("").is_err());
+    assert!(parse_wpctl_volume_output("No sink connected").is_err());
+    assert!(parse_wpctl_volume_output("Volume: NaN").is_err());
+}
+
+#[test]
+fn calibrated_ddc_floor_round_trip_matches_expectations() {
+    use super::{ddc_to_ui_brightness_core, ui_to_ddc_brightness_core};
+
+    assert_eq!(ui_to_ddc_brightness_core(0, 20), 20);
+    assert_eq!(ui_to_ddc_brightness_core(50, 20), 60);
+    assert_eq!(ui_to_ddc_brightness_core(100, 20), 100);
+    assert_eq!(ddc_to_ui_brightness_core(20, 20), 0);
+    assert_eq!(ddc_to_ui_brightness_core(60, 20), 50);
+    assert_eq!(ddc_to_ui_brightness_core(100, 20), 100);
+}

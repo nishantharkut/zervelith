@@ -123,16 +123,32 @@ impl Activation {
     fn set_monitor_input(&self, code: u16) -> zbus::fdo::Result<()> {
         match self.queue.execute_blocking(
             Action::DisplayInput {
-                connector: None,
+                target: None,
                 vcp: code,
             },
             SHORTCUT_WORKER_TIMEOUT,
         ) {
-            Ok(ActionOutcome::PartiallyApplied { detail }) => Err(zbus::fdo::Error::Failed(detail)),
+            Ok(
+                ActionOutcome::PartiallyApplied { detail }
+                | ActionOutcome::AcceptedUnverified { detail },
+            ) => Err(zbus::fdo::Error::Failed(detail)),
             Ok(_) => Ok(()),
             Err(error) => Err(zbus::fdo::Error::Failed(error)),
         }
     }
+}
+
+fn require_selected_target(
+    app: &AppWindow,
+    sender: &HardwareQueue,
+) -> Option<tuf_core::dbus::display::DisplayTarget> {
+    if let Some(target) = sender.selected_target(app) {
+        return Some(target);
+    }
+    app.set_status_error(true);
+    app.set_action_outcome_state("rejected".into());
+    app.set_status("No external monitor selected".into());
+    None
 }
 
 fn submit(app: &AppWindow, queue: &HardwareQueue, action: Action) {
@@ -225,14 +241,18 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
             TuningAction::GpuTemperature => Action::GpuTemperature(value),
             TuningAction::BuiltinBrightness => Action::BuiltinBrightness(value),
             TuningAction::BuiltinRefresh => Action::BuiltinRefresh(value),
-            TuningAction::DisplayBrightness => Action::DisplayBrightness {
-                connector: selected_connector(&app),
-                value,
-            },
-            TuningAction::DisplayRefresh => Action::DisplayRefresh {
-                connector: selected_connector(&app),
-                value,
-            },
+            TuningAction::DisplayBrightness => {
+                let Some(target) = require_selected_target(&app, &sender) else {
+                    return;
+                };
+                Action::DisplayBrightness { target, value }
+            }
+            TuningAction::DisplayRefresh => {
+                let Some(target) = require_selected_target(&app, &sender) else {
+                    return;
+                };
+                Action::DisplayRefresh { target, value }
+            }
             _ => return,
         };
         submit(&app, &sender, action);
@@ -473,55 +493,53 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
     });
     let ui = app.as_weak();
     let sender = queue.clone();
+    app.on_page_changed(move |_| {
+        if let Some(app) = ui.upgrade() {
+            sender.disarm_display_confirmations(&app);
+        }
+    });
+    let ui = app.as_weak();
+    let sender = queue.clone();
     app.on_display_contrast_changed(move |value| {
         if let Some(app) = ui.upgrade() {
-            submit(
-                &app,
-                &sender,
-                Action::DisplayContrast {
-                    connector: selected_connector(&app),
-                    value,
-                },
-            );
+            let Some(target) = require_selected_target(&app, &sender) else {
+                return;
+            };
+            submit(&app, &sender, Action::DisplayContrast { target, value });
         }
     });
     let ui = app.as_weak();
     let sender = queue.clone();
     app.on_display_color_preset_changed(move |preset| {
         if let Some(app) = ui.upgrade() {
-            submit(
-                &app,
-                &sender,
-                Action::DisplayColorPreset {
-                    connector: selected_connector(&app),
-                    preset,
-                },
-            );
+            let Some(target) = require_selected_target(&app, &sender) else {
+                return;
+            };
+            submit(&app, &sender, Action::DisplayColorPreset { target, preset });
         }
     });
     let ui = app.as_weak();
     let sender = queue.clone();
     app.on_display_color_preset_raw_changed(move |code| {
         if let (Some(app), Ok(vcp)) = (ui.upgrade(), u16::try_from(code)) {
-            submit(
-                &app,
-                &sender,
-                Action::DisplayColorPresetRaw {
-                    connector: selected_connector(&app),
-                    vcp,
-                },
-            );
+            let Some(target) = require_selected_target(&app, &sender) else {
+                return;
+            };
+            submit(&app, &sender, Action::DisplayColorPresetRaw { target, vcp });
         }
     });
     let ui = app.as_weak();
     let sender = queue.clone();
     app.on_display_rgb_changed(move |r, g, b| {
         if let Some(app) = ui.upgrade() {
+            let Some(target) = require_selected_target(&app, &sender) else {
+                return;
+            };
             submit(
                 &app,
                 &sender,
-                Action::DisplayRgb {
-                    connector: selected_connector(&app),
+                Action::DisplayRgbPreset {
+                    target,
                     rgb: (r, g, b),
                 },
             );
@@ -529,13 +547,49 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
     });
     let ui = app.as_weak();
     let sender = queue.clone();
+    app.on_display_rgb_channel_changed(move |channel_idx, value| {
+        if let Some(app) = ui.upgrade() {
+            let channel = match channel_idx {
+                0 => tuf_core::dbus::display::RgbChannel::Red,
+                1 => tuf_core::dbus::display::RgbChannel::Green,
+                2 => tuf_core::dbus::display::RgbChannel::Blue,
+                _ => return,
+            };
+            let Some(target) = require_selected_target(&app, &sender) else {
+                return;
+            };
+            submit(
+                &app,
+                &sender,
+                Action::DisplayRgbChannel {
+                    target,
+                    channel,
+                    value,
+                },
+            );
+        }
+    });
+    let ui = app.as_weak();
+    let sender = queue.clone();
+    app.on_display_arm_input_requested(move |code| {
+        if let Some(app) = ui.upgrade() {
+            if let Some(action) = sender.trigger_input_confirmation(&app, code) {
+                submit(&app, &sender, action);
+            }
+        }
+    });
+    let ui = app.as_weak();
+    let sender = queue.clone();
     app.on_display_input_changed(move |code| {
         if let (Some(app), Ok(vcp)) = (ui.upgrade(), u16::try_from(code)) {
+            let Some(target) = require_selected_target(&app, &sender) else {
+                return;
+            };
             submit(
                 &app,
                 &sender,
                 Action::DisplayInput {
-                    connector: selected_connector(&app),
+                    target: Some(target),
                     vcp,
                 },
             );
@@ -545,55 +599,102 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
     let sender = queue.clone();
     app.on_display_scaling_changed(move |code| {
         if let (Some(app), Ok(vcp)) = (ui.upgrade(), u16::try_from(code)) {
-            submit(
-                &app,
-                &sender,
-                Action::DisplayScaling {
-                    connector: selected_connector(&app),
-                    vcp,
-                },
-            );
+            let Some(target) = require_selected_target(&app, &sender) else {
+                return;
+            };
+            submit(&app, &sender, Action::DisplayScaling { target, vcp });
         }
     });
     let ui = app.as_weak();
     let sender = queue.clone();
     app.on_display_volume_changed(move |value| {
         if let Some(app) = ui.upgrade() {
-            submit(&app, &sender, Action::DisplayVolume(value));
+            let Some(target) = require_selected_target(&app, &sender) else {
+                return;
+            };
+            submit(&app, &sender, Action::MonitorVolume { target, value });
         }
     });
     let ui = app.as_weak();
     let sender = queue.clone();
     app.on_display_mute_toggled(move |muted| {
         if let Some(app) = ui.upgrade() {
-            submit(&app, &sender, Action::DisplayMute(muted));
+            let Some(target) = require_selected_target(&app, &sender) else {
+                return;
+            };
+            submit(&app, &sender, Action::MonitorMute { target, muted });
+        }
+    });
+    let ui = app.as_weak();
+    let sender = queue.clone();
+    app.on_system_volume_changed(move |value| {
+        if let Some(app) = ui.upgrade() {
+            submit(&app, &sender, Action::SystemVolume(value));
+        }
+    });
+    let ui = app.as_weak();
+    let sender = queue.clone();
+    app.on_system_mute_toggled(move |muted| {
+        if let Some(app) = ui.upgrade() {
+            submit(&app, &sender, Action::SystemMute(muted));
+        }
+    });
+    let ui = app.as_weak();
+    let sender = queue.clone();
+    app.on_display_arm_sleep_requested(move || {
+        if let Some(app) = ui.upgrade() {
+            if let Some(action) = sender.trigger_standby_confirmation(&app) {
+                submit(&app, &sender, action);
+            }
         }
     });
     let ui = app.as_weak();
     let sender = queue.clone();
     app.on_display_sleep_requested(move || {
         if let Some(app) = ui.upgrade() {
+            let Some(target) = require_selected_target(&app, &sender) else {
+                return;
+            };
             submit(
                 &app,
                 &sender,
                 Action::DisplaySleep {
-                    connector: selected_connector(&app),
+                    target: Some(target),
                 },
             );
         }
     });
     let ui = app.as_weak();
     let sender = queue.clone();
+    app.on_display_confirm_disarm(move || {
+        if let Some(app) = ui.upgrade() {
+            sender.disarm_display_confirmations(&app);
+        }
+    });
+    let ui = app.as_weak();
+    let sender = queue.clone();
+    app.on_display_retry_failed_brightness(move || {
+        if let Some(app) = ui.upgrade() {
+            if let Some(action) = sender.retry_failed_brightness_action(&app) {
+                submit(&app, &sender, action);
+            }
+        }
+    });
+    let ui = app.as_weak();
+    let sender = queue.clone();
+    app.on_display_discard_failed_brightness(move || {
+        if let Some(app) = ui.upgrade() {
+            sender.discard_failed_brightness_draft(&app);
+        }
+    });
+    let ui = app.as_weak();
+    let sender = queue.clone();
     app.on_display_orientation_changed(move |value| {
         if let Some(app) = ui.upgrade() {
-            submit(
-                &app,
-                &sender,
-                Action::DisplayOrientation {
-                    connector: selected_connector(&app),
-                    value,
-                },
-            );
+            let Some(target) = require_selected_target(&app, &sender) else {
+                return;
+            };
+            submit(&app, &sender, Action::DisplayOrientation { target, value });
         }
     });
     let ui = app.as_weak();
@@ -839,8 +940,14 @@ fn run_brightness_shortcut(delta: i32) -> Result<(), Box<dyn std::error::Error>>
         Err(err) if is_instance_absent(&err) => {}
         Err(err) => return Err(err.into()),
     }
-    let next = tuf_core::dbus::display::DisplayClient::new()?.step_external_brightness(delta)?;
-    println!("Monitor brightness: {next}%");
+    let client = tuf_core::dbus::display::DisplayClient::new()?;
+    let settings = controls::load_settings();
+    let target = client.resolve_display_target(None)?;
+    let floor = controls::floor_for_target(&settings, &target);
+    let (resolved, next_ui, _) = client
+        .step_external_brightness_with_floor(&target, delta, floor)
+        .map_err(|err| format!("{} brightness step failed: {err}", target.display_label()))?;
+    println!("{} brightness: {next_ui}%", resolved.display_label());
     Ok(())
 }
 
@@ -865,15 +972,25 @@ fn run_monitor_input_shortcut(code: u16) -> Result<(), Box<dyn std::error::Error
         proxy.call::<_, _, ()>("SetMonitorInput", &(code,))
     }) {
         Ok(()) => {
-            println!("Monitor input set to 0x{code:02X}");
+            println!("Primary monitor input set to 0x{code:02X} (verified)");
             return Ok(());
         }
         Err(err) if is_instance_absent(&err) => {}
         Err(err) => return Err(err.into()),
     }
-    tuf_core::dbus::display::DisplayClient::new()?.set_input_source(None, code)?;
-    println!("Monitor input set to 0x{code:02X}");
-    Ok(())
+    let client = tuf_core::dbus::display::DisplayClient::new()?;
+    let target = client.resolve_display_target(None)?;
+    let label = target.display_label();
+    match client.set_input_source_targeted(&target, code) {
+        Ok(tuf_core::dbus::display::VcpWriteStatus::Verified) => {
+            println!("{label} input set to 0x{code:02X} (verified)");
+            Ok(())
+        }
+        Ok(tuf_core::dbus::display::VcpWriteStatus::AcceptedUnverified { detail }) => {
+            Err(detail.into())
+        }
+        Err(err) => Err(format!("Failed to set input 0x{code:02X} on {label}: {err}").into()),
+    }
 }
 
 fn run_list_displays() -> Result<(), Box<dyn std::error::Error>> {
@@ -1212,31 +1329,46 @@ mod tests {
         assert!(matches!(
             &actions[0],
             Action::DisplayInput {
-                connector: Some(conn),
+                target: Some(target),
                 vcp: 0x1b
-            } if conn == "DP-2"
+            } if target.connector == "DP-2"
         ));
 
         app.set_busy(false);
         app.invoke_tuning_requested(TuningAction::DisplayRefresh, 120);
         app.set_busy(false);
         app.invoke_display_orientation_changed(1);
+        app.set_busy(false);
+        app.invoke_display_rgb_channel_changed(1, 77);
+        app.set_busy(false);
+        app.invoke_system_volume_changed(55);
+        app.set_busy(false);
+        app.invoke_page_changed(0);
         let (actions, _) = queue.drain_test_state();
-        assert_eq!(actions.len(), 2);
+        assert_eq!(actions.len(), 4);
         assert!(matches!(
             &actions[0],
             Action::DisplayRefresh {
-                connector: Some(conn),
+                target,
                 value: 120
-            } if conn == "DP-2"
+            } if target.connector == "DP-2"
         ));
         assert!(matches!(
             &actions[1],
             Action::DisplayOrientation {
-                connector: Some(conn),
+                target,
                 value: 1
-            } if conn == "DP-2"
+            } if target.connector == "DP-2"
         ));
+        assert!(matches!(
+            &actions[2],
+            Action::DisplayRgbChannel {
+                target,
+                channel: tuf_core::dbus::display::RgbChannel::Green,
+                value: 77
+            } if target.connector == "DP-2"
+        ));
+        assert!(matches!(&actions[3], Action::SystemVolume(55)));
     }
 
     #[test]

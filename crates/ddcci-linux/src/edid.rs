@@ -89,6 +89,29 @@ impl EdidSummary {
         true
     }
 
+    /// Strict physical identity check requiring product code and serial fields to match when known.
+    pub fn matches_strict(&self, other: &Self) -> bool {
+        self.matches_semantic(other)
+            && self.product_code == other.product_code
+            && self.serial_binary == other.serial_binary
+            && self.serial == other.serial
+    }
+
+    /// Returns `true` when either text serial or binary EDID serial identifies a unit within a model line.
+    pub fn has_distinguishing_serial(&self) -> bool {
+        !self.serial.is_empty() || self.serial_binary != 0
+    }
+
+    /// Encodes a 128-byte raw EDID block as a 256-character lowercase hex string (`ddcutil --edid`).
+    pub fn encode_hex(bytes: &[u8; 128]) -> String {
+        let mut out = String::with_capacity(256);
+        for b in bytes {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    }
+
     /// Returns a combined EDID ID string (`VEN0xPROD`, e.g. `DEL41D9`) useful for monitor quirk tables.
     pub fn pnp_product_id(&self) -> String {
         format!("{}{:04X}", self.vendor.to_ascii_uppercase(), self.product_code)
@@ -243,15 +266,34 @@ pub fn drm_bus_for_connector_in(drm_root: &Path, connector: &str) -> Option<u8> 
     leaf.strip_prefix("i2c-")?.parse::<u8>().ok()
 }
 
+pub fn drm_card_for_connector(connector: &str) -> Option<String> {
+    drm_card_for_connector_in(Path::new("/sys/class/drm"), connector)
+}
+
+pub fn drm_card_for_connector_in(drm_root: &Path, connector: &str) -> Option<String> {
+    let dir = find_drm_connector_dir_in(drm_root, connector)?;
+    let leaf = dir.file_name()?.to_str()?;
+    let (card, _) = leaf.split_once('-')?;
+    Some(card.to_string())
+}
+
+pub fn drm_edid_bytes_for_connector(connector: &str) -> Option<[u8; 128]> {
+    drm_edid_bytes_for_connector_in(Path::new("/sys/class/drm"), connector)
+}
+
+pub fn drm_edid_bytes_for_connector_in(drm_root: &Path, connector: &str) -> Option<[u8; 128]> {
+    let dir = find_drm_connector_dir_in(drm_root, connector)?;
+    let bytes = fs::read(dir.join("edid")).ok()?;
+    bytes.get(..128)?.try_into().ok()
+}
+
 pub fn drm_edid_for_connector(connector: &str) -> Option<EdidSummary> {
     drm_edid_for_connector_in(Path::new("/sys/class/drm"), connector)
 }
 
 pub fn drm_edid_for_connector_in(drm_root: &Path, connector: &str) -> Option<EdidSummary> {
-    let dir = find_drm_connector_dir_in(drm_root, connector)?;
-    let bytes = fs::read(dir.join("edid")).ok()?;
-    let block: &[u8; 128] = bytes.get(..128)?.try_into().ok()?;
-    EdidSummary::from_bytes(block)
+    let block = drm_edid_bytes_for_connector_in(drm_root, connector)?;
+    EdidSummary::from_bytes(&block)
 }
 
 /// Returns `false` only when DRM explicitly reports DPMS Standby/Suspend/Off for this connector.

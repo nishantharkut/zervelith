@@ -155,6 +155,7 @@ pub fn parse_xrandr_output(text: &str) -> TopologySnapshot {
         let mon = TopologyMonitor {
             display_name: format_display_name(&p.connector, None, "", "", is_builtin),
             connector: p.connector,
+            drm_device: None,
             is_builtin,
             hint: MonitorHint::default(),
             current_hz: p.active_hz,

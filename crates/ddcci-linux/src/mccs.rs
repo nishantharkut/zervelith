@@ -20,6 +20,7 @@ pub struct MonitorCapabilities {
     pub color_presets: Vec<(u16, String)>,
     pub input_sources: Vec<(u16, String)>,
     pub scaling_modes: Vec<(u16, String)>,
+    pub power_modes: Vec<u16>,
     pub supports_audio: bool,
     pub partial_or_missing_caps: bool,
 }
@@ -28,6 +29,29 @@ impl MonitorCapabilities {
     /// Checks whether a discrete/high-impact VCP feature (`0x60`, `0x86`, `0xD6`) was explicitly reported.
     pub fn supports_vcp(&self, opcode: u8) -> bool {
         self.supported_vcp.contains(&opcode)
+    }
+
+    /// Validates that a discrete value is permitted by advertised capabilities for `opcode`.
+    pub fn supports_discrete_value(&self, opcode: u8, value: u16) -> bool {
+        if self.partial_or_missing_caps || !self.supports_vcp(opcode) {
+            return false;
+        }
+        match opcode {
+            VCP_INPUT_SOURCE => {
+                !self.input_sources.is_empty()
+                    && self.input_sources.iter().any(|(code, _)| *code == value)
+            }
+            VCP_SCALING_MODE => {
+                self.scaling_modes.is_empty()
+                    || self.scaling_modes.iter().any(|(code, _)| *code == value)
+            }
+            VCP_POWER_MODE => self.power_modes.is_empty() || self.power_modes.contains(&value),
+            VCP_COLOR_PRESET => {
+                self.color_presets.is_empty()
+                    || self.color_presets.iter().any(|(code, _)| *code == value)
+            }
+            _ => true,
+        }
     }
 }
 
@@ -263,6 +287,11 @@ fn parse_discrete_values(feature: u8, inner_text: &str, caps: &mut MonitorCapabi
                 caps.scaling_modes.push((val, mccs_scaling_mode_name(val)));
             }
         }
+        VCP_POWER_MODE => {
+            if !caps.power_modes.contains(&val) {
+                caps.power_modes.push(val);
+            }
+        }
         _ => {}
     };
 
@@ -275,8 +304,11 @@ fn parse_discrete_values(feature: u8, inner_text: &str, caps: &mut MonitorCapabi
                 push_val(val);
             }
         } else if tok.len() % 2 == 0 && tok.bytes().all(|b| b.is_ascii_hexdigit()) {
-            // LG Ultra HD emits `60(3033 04)`; standard VCP 0x14/0x60/0x86 SL codes are 1-byte pairs.
-            if matches!(feature, VCP_COLOR_PRESET | VCP_INPUT_SOURCE | VCP_SCALING_MODE) {
+            // LG Ultra HD emits `60(3033 04)`; standard VCP 0x14/0x60/0x86/0xD6 SL codes are 1-byte pairs.
+            if matches!(
+                feature,
+                VCP_COLOR_PRESET | VCP_INPUT_SOURCE | VCP_SCALING_MODE | VCP_POWER_MODE
+            ) {
                 for chunk in tok.as_bytes().chunks_exact(2) {
                     if let Ok(pair) = std::str::from_utf8(chunk) {
                         if let Ok(val) = u16::from_str_radix(pair, 16) {

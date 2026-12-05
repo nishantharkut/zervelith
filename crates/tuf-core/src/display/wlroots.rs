@@ -244,6 +244,7 @@ pub fn parse_hyprctl_json(json_str: &str) -> Result<TopologySnapshot> {
         let (low_hz, mid_hz, high_hz, refresh_modes) = compute_refresh_tiers(all_modes, w, h);
         let mon = TopologyMonitor {
             connector: conn.to_string(),
+            drm_device: None,
             display_name: format_display_name(conn, None, make, model, is_builtin),
             is_builtin,
             hint: MonitorHint {
@@ -338,6 +339,7 @@ pub fn parse_wlr_outputs_json(
             compute_refresh_tiers(all_modes, active_w, active_h);
         let mon = TopologyMonitor {
             connector: conn.to_string(),
+            drm_device: None,
             display_name: format_display_name(conn, None, make, model, is_builtin),
             is_builtin,
             hint: MonitorHint {
