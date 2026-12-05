@@ -3,7 +3,7 @@
 import { ComboBox } from "std-widgets.slint";
 import {
     ActionRow, ControlBlock, PreferencesCard, PreferencesGroupTitle, RowDivider,
-    SegmentButton, StatTile, ToggleSwitch, ValueBadge, Yaru, YaruSlider
+    SegmentButton, StatTile, ToggleSwitch, TuningAction, ValueBadge, Yaru, YaruSlider
 } from "components.slint";
 
 export component QuickPanel inherits VerticalLayout {
@@ -60,6 +60,7 @@ export component QuickPanel inherits VerticalLayout {
     callback select-profile(int);
     callback fan-preset(bool);
     callback apply-builtin-brightness(int);
+    callback draft-edited(TuningAction);
     callback apply-builtin-refresh(int);
     callback apply-brightness(int);
     callback apply-refresh(int);
@@ -265,7 +266,12 @@ export component QuickPanel inherits VerticalLayout {
                     enabled: !root.busy;
                     value <=> root.builtin-draft;
                     accessible-label-text: "Laptop screen brightness";
-                    changed(v) => { root.builtin-editing = round(v) != root.builtin-brightness; }
+                    changed(v) => {
+                        root.builtin-editing = round(v) != root.builtin-brightness;
+                        if root.builtin-editing {
+                            root.draft-edited(TuningAction.builtin-brightness);
+                        }
+                    }
                     released(v) => {
                         if round(v) != root.builtin-brightness {
                             root.apply-builtin-brightness(round(v));
@@ -323,7 +329,12 @@ export component QuickPanel inherits VerticalLayout {
                     enabled: !root.busy;
                     value <=> root.screen-draft;
                     accessible-label-text: root.display-name + " brightness";
-                    changed(v) => { root.screen-editing = round(v) != root.display-brightness; }
+                    changed(v) => {
+                        root.screen-editing = round(v) != root.display-brightness;
+                        if root.screen-editing {
+                            root.draft-edited(TuningAction.display-brightness);
+                        }
+                    }
                     released(v) => {
                         if round(v) != root.display-brightness {
                             root.apply-brightness(round(v));

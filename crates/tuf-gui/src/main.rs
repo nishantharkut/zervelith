@@ -18,7 +18,7 @@ use zbus::blocking::{connection::Builder, Proxy};
 use zbus::fdo::{RequestNameFlags, RequestNameReply};
 
 use controls::CliCommand;
-use hardware::{Action, ActionOutcome, HardwareQueue};
+use hardware::{Action, ActionOutcome, HardwareQueue, PropKey};
 use tray::{load_tray_icon, TufTray};
 
 slint::include_modules!();
@@ -68,6 +68,9 @@ impl Activation {
             .execute_blocking(Action::CycleProfile, SHORTCUT_WORKER_TIMEOUT)
         {
             Ok(ActionOutcome::Profile(profile)) => Ok(profile.as_str().into()),
+            Ok(ActionOutcome::PartiallyApplied { detail }) => {
+                Err(zbus::fdo::Error::Failed(detail))
+            }
             Ok(_) => Err(zbus::fdo::Error::Failed(
                 "Unexpected operating mode result".into(),
             )),
@@ -86,6 +89,9 @@ impl Activation {
             SHORTCUT_WORKER_TIMEOUT,
         ) {
             Ok(ActionOutcome::Brightness(pct)) => Ok(pct),
+            Ok(ActionOutcome::PartiallyApplied { detail }) => {
+                Err(zbus::fdo::Error::Failed(detail))
+            }
             Ok(_) => Err(zbus::fdo::Error::Failed(
                 "Unexpected monitor brightness result".into(),
             )),
@@ -104,6 +110,9 @@ impl Activation {
             SHORTCUT_WORKER_TIMEOUT,
         ) {
             Ok(ActionOutcome::BuiltinBrightness(pct)) => Ok(pct),
+            Ok(ActionOutcome::PartiallyApplied { detail }) => {
+                Err(zbus::fdo::Error::Failed(detail))
+            }
             Ok(_) => Err(zbus::fdo::Error::Failed(
                 "Unexpected laptop brightness result".into(),
             )),
@@ -112,16 +121,17 @@ impl Activation {
     }
 
     fn set_monitor_input(&self, code: u16) -> zbus::fdo::Result<()> {
-        self.queue
-            .execute_blocking(
-                Action::DisplayInput {
-                    connector: None,
-                    vcp: code,
-                },
-                SHORTCUT_WORKER_TIMEOUT,
-            )
-            .map(|_| ())
-            .map_err(zbus::fdo::Error::Failed)
+        match self.queue.execute_blocking(
+            Action::DisplayInput {
+                connector: None,
+                vcp: code,
+            },
+            SHORTCUT_WORKER_TIMEOUT,
+        ) {
+            Ok(ActionOutcome::PartiallyApplied { detail }) => Err(zbus::fdo::Error::Failed(detail)),
+            Ok(_) => Ok(()),
+            Err(error) => Err(zbus::fdo::Error::Failed(error)),
+        }
     }
 }
 
@@ -132,11 +142,12 @@ fn submit(app: &AppWindow, queue: &HardwareQueue, action: Action) {
                 app.set_refreshing(true);
             } else {
                 app.set_status_error(true);
+                app.set_action_outcome_state("rejected".into());
                 app.set_status("Hardware worker unavailable".into());
             }
         }
         other => {
-            if app.get_busy() {
+            if app.get_busy() && !other.is_coalescable() {
                 return;
             }
             let label = other.label();
@@ -145,11 +156,13 @@ fn submit(app: &AppWindow, queue: &HardwareQueue, action: Action) {
                     app.set_busy(true);
                     if let Some(label) = label {
                         app.set_status_error(false);
+                        app.set_action_outcome_state("".into());
                         app.set_status(format!("Requesting {label}…").into());
                     }
                 }
                 Err(error) => {
                     app.set_status_error(true);
+                    app.set_action_outcome_state("rejected".into());
                     app.set_status(format!("Hardware worker unavailable: {error}").into());
                 }
             }
@@ -169,6 +182,17 @@ fn selected_connector(app: &AppWindow) -> Option<String> {
 }
 
 fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
+    let ui = app.as_weak();
+    let sender = queue.clone();
+    app.on_draft_edited(move |kind| {
+        let Some(app) = ui.upgrade() else { return };
+        let prop = match kind {
+            TuningAction::BuiltinBrightness => PropKey::BuiltinBrightness,
+            TuningAction::DisplayBrightness => PropKey::DisplayBrightness(selected_connector(&app)),
+            _ => return,
+        };
+        sender.mark_draft_edited(prop);
+    });
     let ui = app.as_weak();
     let sender = queue.clone();
     app.on_tuning_requested(move |kind, value| {
@@ -212,6 +236,7 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
                 Some(limit) => submit(&app, &sender, Action::ChargeLimit(limit)),
                 None => {
                     app.set_status_error(true);
+                    app.set_action_outcome_state("rejected".into());
                     app.set_status("Enter a whole number from 20 to 100.".into());
                 }
             }
@@ -232,6 +257,7 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
                 submit(&app, &sender, Action::AcAutomation(enabled, profile));
             } else {
                 app.set_status_error(true);
+                app.set_action_outcome_state("rejected".into());
                 app.set_status("Select a valid AC platform profile.".into());
             }
         }
@@ -244,6 +270,7 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
                 submit(&app, &sender, Action::BatteryAutomation(enabled, profile));
             } else {
                 app.set_status_error(true);
+                app.set_action_outcome_state("rejected".into());
                 app.set_status("Select a valid battery platform profile.".into());
             }
         }
@@ -296,6 +323,7 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
         if let Some(app) = ui.upgrade() {
             if watts < 0 {
                 app.set_status_error(true);
+                app.set_action_outcome_state("rejected".into());
                 app.set_status("Enter a valid whole number of watts for SPPT.".into());
             } else {
                 submit(&app, &sender, Action::SpptLimit(watts));
@@ -308,6 +336,7 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
         if let Some(app) = ui.upgrade() {
             if watts < 0 {
                 app.set_status_error(true);
+                app.set_action_outcome_state("rejected".into());
                 app.set_status("Enter a valid whole number of watts for FPPT.".into());
             } else {
                 submit(&app, &sender, Action::FpptLimit(watts));
@@ -320,6 +349,7 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
         if let Some(app) = ui.upgrade() {
             if watts < 0 {
                 app.set_status_error(true);
+                app.set_action_outcome_state("rejected".into());
                 app.set_status("Enter a valid whole number of watts for Dynamic Boost.".into());
             } else {
                 submit(&app, &sender, Action::NvBoost(watts));
@@ -333,6 +363,7 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
         if let Some(app) = ui.upgrade() {
             let Ok(profile) = u32::try_from(app.get_profile_id()) else {
                 app.set_status_error(true);
+                app.set_action_outcome_state("rejected".into());
                 app.set_status("Platform profile is unavailable".into());
                 return;
             };
@@ -357,6 +388,7 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
                 ),
                 (Err(err), _) | (_, Err(err)) => {
                     app.set_status_error(true);
+                    app.set_action_outcome_state("rejected".into());
                     app.set_status(err.into());
                 }
             }
@@ -407,6 +439,7 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
                 Some(color) => submit(&app, &sender, Action::AuraColor(color)),
                 None => {
                     app.set_status_error(true);
+                    app.set_action_outcome_state("rejected".into());
                     app.set_status("Enter a six-digit color such as #38BDF8.".into());
                 }
             }
