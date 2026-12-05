@@ -19,7 +19,8 @@ export component BatteryTab inherits VerticalLayout {
     in property <bool> change_profile_on_battery;
     in property <int> profile_on_ac;
     in property <int> profile_on_battery;
-    in property <int> profile_choices;
+    in property <[int]> profile_option_ids;
+    in property <[string]> profile_option_labels;
     in property <bool> disable_nvidia_on_battery;
     in property <bool> linked_epp;
     in property <bool> autostart_enabled;
@@ -34,10 +35,6 @@ export component BatteryTab inherits VerticalLayout {
     callback disable_nvidia_on_battery_changed(bool);
     callback linked_epp_changed(bool);
     callback autostart_toggled(bool);
-
-    function supported(mask: int, bit: int) -> bool {
-        return mod(floor(mask / bit), 2) == 1;
-    }
 
     spacing: 18px;
     alignment: start;
@@ -137,19 +134,14 @@ export component BatteryTab inherits VerticalLayout {
                 }
                 HorizontalLayout {
                     spacing: 8px;
-                    for mode[i] in [
-                        { label: "Quiet", id: 2, bit: 4 },
-                        { label: "Balanced", id: 0, bit: 1 },
-                        { label: "Performance", id: 1, bit: 2 }
-                    ] : SegmentButton {
+                    for label[i] in root.profile_option_labels : SegmentButton {
                         horizontal-stretch: 1;
                         compact: true;
-                        text: mode.label;
-                        active: root.profile_on_ac == mode.id || (i == 0 && root.profile_on_ac == 3);
-                        available: !root.busy && root.auto_profile_available && root.change_profile_on_ac
-                            && (root.supported(root.profile_choices, mode.bit) || (i == 0 && root.supported(root.profile_choices, 8)));
+                        text: label;
+                        active: root.profile_on_ac == root.profile_option_ids[i];
+                        available: !root.busy && root.auto_profile_available && root.change_profile_on_ac;
                         clicked => {
-                            root.ac_automation_changed(true, i == 0 && !root.supported(root.profile_choices, 4) ? 3 : mode.id);
+                            root.ac_automation_changed(true, root.profile_option_ids[i]);
                         }
                     }
                 }
@@ -192,19 +184,14 @@ export component BatteryTab inherits VerticalLayout {
                 }
                 HorizontalLayout {
                     spacing: 8px;
-                    for mode[i] in [
-                        { label: "Quiet", id: 2, bit: 4 },
-                        { label: "Balanced", id: 0, bit: 1 },
-                        { label: "Performance", id: 1, bit: 2 }
-                    ] : SegmentButton {
+                    for label[i] in root.profile_option_labels : SegmentButton {
                         horizontal-stretch: 1;
                         compact: true;
-                        text: mode.label;
-                        active: root.profile_on_battery == mode.id || (i == 0 && root.profile_on_battery == 3);
-                        available: !root.busy && root.auto_profile_available && root.change_profile_on_battery
-                            && (root.supported(root.profile_choices, mode.bit) || (i == 0 && root.supported(root.profile_choices, 8)));
+                        text: label;
+                        active: root.profile_on_battery == root.profile_option_ids[i];
+                        available: !root.busy && root.auto_profile_available && root.change_profile_on_battery;
                         clicked => {
-                            root.battery_automation_changed(true, i == 0 && !root.supported(root.profile_choices, 4) ? 3 : mode.id);
+                            root.battery_automation_changed(true, root.profile_option_ids[i]);
                         }
                     }
                 }
