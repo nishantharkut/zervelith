@@ -1,7 +1,7 @@
 // Adaptive Linux Display & Hardware Control Center Main Window
 
 import { Palette, ScrollView } from "std-widgets.slint";
-import { ViewTabButton, SegmentButton, Yaru } from "components.slint";
+import { TuningAction, ViewTabButton, SegmentButton, Yaru } from "components.slint";
 import { QuickPanel } from "quick-panel.slint";
 import { SystemTab } from "tabs/system.slint";
 import { CoolingTab } from "tabs/cooling.slint";
@@ -9,10 +9,7 @@ import { DisplayTab } from "tabs/display.slint";
 import { LightingTab } from "tabs/lighting.slint";
 import { BatteryTab } from "tabs/battery.slint";
 
-export enum TuningAction {
-    profile, fan, gpu, cancel-gpu, cpu-tuning, cpu-limit, gpu-temperature,
-    builtin-brightness, builtin-refresh, display-brightness, display-refresh
-}
+export { TuningAction }
 
 export component AppWindow inherits Window {
     title: "TUF-Helper";
@@ -96,6 +93,8 @@ export component AppWindow inherits Window {
     in-out property <string> nvidia_outputs: "Unavailable";
     in-out property <string> status;
     in-out property <bool> status_error;
+    in-out property <string> action_outcome_state;
+    in-out property <string> action_outcome_target;
 
     in-out property <bool> charge_available;
     in-out property <int> charge_limit: -1;
@@ -181,6 +180,7 @@ export component AppWindow inherits Window {
     }
 
     callback tuning_requested(TuningAction, int);
+    callback draft_edited(TuningAction);
     callback quit();
     callback refresh_requested();
     callback charge_limit_changed(int);
@@ -375,6 +375,7 @@ export component AppWindow inherits Window {
                             toggle-display-mute(m) => { root.display_mute_toggled(m); }
                             set-display-color-preset(p) => { root.display_color_preset_changed(p); }
                             apply-builtin-brightness(value) => { root.tuning_requested(TuningAction.builtin-brightness, value); }
+                            draft-edited(kind) => { root.draft_edited(kind); }
                             apply-builtin-refresh(value) => { root.tuning_requested(TuningAction.builtin-refresh, value); }
                             apply-refresh(value) => { root.tuning_requested(TuningAction.display-refresh, value); }
                             select-profile(id) => { root.tuning_requested(TuningAction.profile, id); }
@@ -517,6 +518,7 @@ export component AppWindow inherits Window {
                             display_scaling_current: root.display_scaling_current;
                             busy: root.busy;
                             apply_builtin_brightness(v) => { root.tuning_requested(TuningAction.builtin-brightness, v); }
+                            draft_edited(kind) => { root.draft_edited(kind); }
                             apply_builtin_refresh(hz) => { root.tuning_requested(TuningAction.builtin-refresh, hz); }
                             apply_brightness(v) => { root.tuning_requested(TuningAction.display-brightness, v); }
                             apply_refresh(hz) => { root.tuning_requested(TuningAction.display-refresh, hz); }
@@ -591,35 +593,49 @@ export component AppWindow inherits Window {
         Rectangle { height: 1px; background: Yaru.header-border; }
         Rectangle {
             height: 40px;
-            background: root.status_error || root.thermal_alert ? Yaru.error-bg : Yaru.header;
+            background: root.status_error || root.thermal_alert || root.action_outcome_state == "rejected" ? Yaru.error-bg : Yaru.header;
 
             HorizontalLayout {
                 padding-left: 18px;
                 padding-right: 18px;
                 spacing: 10px;
-                alignment: start;
+                alignment: space-between;
 
-                VerticalLayout {
-                    alignment: center;
-                    Rectangle {
-                        width: 8px;
-                        height: 8px;
-                        border-radius: 4px;
-                        background: root.status_error || root.thermal_alert ? Yaru.red
-                            : (root.refreshing || root.busy ? Yaru.yellow
-                            : ((root.hardware_available || root.power_profiles_available || root.builtin_available || (root.display_is_external && root.display_ddc_available)) ? Yaru.green : Yaru.text-dim));
+                HorizontalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 10px;
+                    alignment: start;
+
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 8px;
+                            height: 8px;
+                            border-radius: 4px;
+                            background: root.status_error || root.thermal_alert || root.action_outcome_state == "rejected" ? Yaru.red
+                                : (root.action_outcome_state == "partial" || root.action_outcome_state == "unknown" || root.refreshing || root.busy ? Yaru.yellow
+                                : ((root.hardware_available || root.power_profiles_available || root.builtin_available || (root.display_is_external && root.display_ddc_available)) ? Yaru.green : Yaru.text-dim));
+                        }
+                    }
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.thermal_alert ? root.thermal_notice
+                            : (root.status != "" ? root.status : "Ready");
+                        color: root.status_error || root.thermal_alert || root.action_outcome_state == "rejected" ? Yaru.error-text : Yaru.text-dim;
+                        font-size: 12px;
+                        font-weight: 500;
+                        overflow: elide;
+                        vertical-alignment: center;
                     }
                 }
 
                 Text {
-                    horizontal-stretch: 1;
-                    text: root.thermal_alert ? root.thermal_notice
-                        : (root.status != "" ? root.status
-                        : (root.refreshing ? "Reading hardware & display telemetry…"
-                        : root.status_summary_label));
-                    color: root.status_error || root.thermal_alert ? Yaru.error-text : Yaru.text-dim;
-                    font-size: 12px;
+                    text: root.refreshing ? "Scanning…" : root.status_summary_label;
+                    color: Yaru.text-dim;
+                    font-size: 11.5px;
                     font-weight: 500;
+                    max-width: 190px;
                     overflow: elide;
                     vertical-alignment: center;
                 }
