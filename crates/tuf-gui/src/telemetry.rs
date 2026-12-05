@@ -163,9 +163,10 @@ impl Frame {
         );
         update_battery(app, self.battery, self.ac_online);
 
-        let (state, connectors) = self
-            .nvidia
-            .map_or((None, None), |gpu| (gpu.state, gpu.outputs));
+        let (state, connectors, nv_temp, nv_reason) = self.nvidia.map_or(
+            (None, None, None, Some("No discrete NVIDIA GPU detected".into())),
+            |gpu| (gpu.state, gpu.outputs, gpu.temp_c, gpu.temp_unavailable_reason),
+        );
         app.set_nvidia_runtime(
             match state.as_deref() {
                 Some("active") => "Active",
@@ -175,6 +176,8 @@ impl Frame {
             }
             .into(),
         );
+        app.set_nvidia_temp(nv_temp.map_or_else(|| "Unavailable".into(), |t| format!("{t:.0}°C").into()));
+        app.set_nvidia_temp_reason(nv_reason.unwrap_or_default().into());
         app.set_nvidia_outputs(match connectors {
             Some(outputs) if outputs.is_empty() => "None enabled".into(),
             Some(outputs) => outputs.join(", ").into(),
@@ -234,16 +237,18 @@ fn thermal_status(sensors: &Sensors) -> (SharedString, bool) {
         .zip(sensors.amd_gpu_critical_temp)
         .is_some_and(|(now, limit)| now >= limit);
     let notice = match (cpu, gpu) {
-        (true, true) => "CPU and AMD GPU reached their reported critical temperatures.".into(),
-        (true, false) => "CPU reached its reported critical temperature.".into(),
-        (false, true) => "AMD GPU reached its reported critical temperature.".into(),
+        (true, true) => {
+            "ALERT: CPU and AMD GPU reached kernel-reported critical temperatures.".into()
+        }
+        (true, false) => "ALERT: CPU reached its kernel-reported critical temperature.".into(),
+        (false, true) => "ALERT: AMD GPU reached its kernel-reported critical temperature.".into(),
         (false, false)
             if sensors.cpu_critical_temp.is_none() && sensors.amd_gpu_critical_temp.is_none() =>
         {
-            "Linux reports no critical limit for these sensors.".into()
+            "Kernel reports no critical limit for these sensors; no unverified model threshold assumed.".into()
         }
         (false, false) => format!(
-            "Reported critical limits  ·  CPU {}  /  AMD GPU {}",
+            "Kernel critical limits  ·  CPU {}  /  AMD GPU {}  (Advisory: stay safely below critical)",
             measure(sensors.cpu_critical_temp, "°C"),
             measure(sensors.amd_gpu_critical_temp, "°C")
         )
@@ -293,5 +298,35 @@ mod tests {
         assert_eq!(scanner.ac_online(), Some(false));
 
         let _ = is_ac_online();
+    }
+
+    #[test]
+    fn thermal_status_distinguishes_kernel_limits_and_advisory_wording() {
+        let missing = Sensors::default();
+        let (msg, alert) = thermal_status(&missing);
+        assert!(!alert);
+        assert!(msg.contains("no critical limit"));
+
+        let ok = Sensors {
+            cpu_temp: Some(72.0),
+            cpu_critical_temp: Some(95.0),
+            amd_gpu_temp: Some(65.0),
+            amd_gpu_critical_temp: Some(100.0),
+            ..Default::default()
+        };
+        let (msg, alert) = thermal_status(&ok);
+        assert!(!alert);
+        assert!(msg.contains("Kernel critical limits"));
+        assert!(msg.contains("95°C"));
+        assert!(msg.contains("Advisory"));
+
+        let hot = Sensors {
+            cpu_temp: Some(96.0),
+            cpu_critical_temp: Some(95.0),
+            ..Default::default()
+        };
+        let (msg, alert) = thermal_status(&hot);
+        assert!(alert);
+        assert!(msg.contains("ALERT"));
     }
 }

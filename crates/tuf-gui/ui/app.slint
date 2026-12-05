@@ -42,6 +42,8 @@ export component AppWindow inherits Window {
     in-out property <string> fan_chart_max: "3000 RPM";
     in-out property <string> thermal_notice;
     in-out property <bool> thermal_alert;
+    in-out property <string> nvidia_temp: "Unavailable";
+    in-out property <string> nvidia_temp_reason: "Checking dGPU power state…";
 
     in-out property <string> profile: "Unavailable";
     in-out property <int> profile_id: -1;
@@ -51,6 +53,7 @@ export component AppWindow inherits Window {
     in-out property <bool> power_profiles_available: false;
     in-out property <bool> fan_available;
     in-out property <bool> custom_fans;
+    in-out property <string> fan_mode_label: "Unknown";
     in-out property <bool> fan_reset_available: false;
     in-out property <string> fan_read_only_reason;
     in-out property <int> gpu_mode: -1;
@@ -102,6 +105,8 @@ export component AppWindow inherits Window {
     in-out property <string> nv_target: "Unavailable";
     in-out property <bool> hardware_available;
     in-out property <bool> aura_available: false;
+    in-out property <bool> aura_ambiguous: false;
+    in-out property <string> aura_unavailable_reason;
     in-out property <bool> battery_present: true;
     in-out property <bool> busy;
     in-out property <bool> refreshing;
@@ -121,6 +126,7 @@ export component AppWindow inherits Window {
     in-out property <int> brightness_choices;
     in-out property <[int]> aura_ids;
     in-out property <[string]> aura_names;
+    in-out property <int> aura_mode_id: -1;
     in-out property <string> current_effect: "Unavailable";
     in-out property <bool> static_color_available;
     in-out property <string> active_color;
@@ -160,6 +166,28 @@ export component AppWindow inherits Window {
     in-out property <[int]> cpu_curve_pwms;
     in-out property <[int]> gpu_curve_temps;
     in-out property <[int]> gpu_curve_pwms;
+    in-out property <int> fan_editor_selected_fan: 0;
+    in-out property <int> fan_editor_selected_point: 0;
+    in-out property <[int]> fan_editor_temps;
+    in-out property <[int]> fan_editor_pwms;
+    in-out property <[float]> fan_editor_norm_xs;
+    in-out property <[float]> fan_editor_norm_ys;
+    in-out property <string> fan_editor_draft_path;
+    in-out property <string> fan_editor_draft_fill_path;
+    in-out property <string> fan_editor_baseline_path;
+    in-out property <bool> fan_editor_dirty: false;
+    in-out property <bool> fan_editor_can_apply: false;
+    in-out property <bool> fan_editor_profile_mismatch: false;
+    in-out property <string> fan_editor_draft_profile_name;
+    in-out property <bool> fan_editor_conflict: false;
+    in-out property <bool> fan_editor_reset_armed: false;
+    in-out property <int> fan_editor_point_temp: 40;
+    in-out property <int> fan_editor_point_pwm: 0;
+    in-out property <bool> fan_editor_temp_can_dec: true;
+    in-out property <bool> fan_editor_temp_can_inc: true;
+    in-out property <bool> fan_editor_pwm_can_dec: true;
+    in-out property <bool> fan_editor_pwm_can_inc: true;
+    in-out property <[string]> fan_point_labels: ["P1", "P2", "P3", "P4", "P5", "P6", "P7", "P8"];
 
     in-out property <int> external_display_count: 0;
     in-out property <int> selected_external_index: 0;
@@ -190,7 +218,12 @@ export component AppWindow inherits Window {
         Palette.color-scheme = root.dark_mode ? ColorScheme.dark : ColorScheme.light;
     }
     changed aura_available => {
-        if !root.aura_available && root.tab == 4 {
+        if !root.aura_available && !root.aura_ambiguous && root.tab == 4 {
+            root.open_page(0);
+        }
+    }
+    changed aura_ambiguous => {
+        if !root.aura_available && !root.aura_ambiguous && root.tab == 4 {
             root.open_page(0);
         }
     }
@@ -243,6 +276,18 @@ export component AppWindow inherits Window {
     callback nv_boost_requested(int);
     callback custom_fan_curves_applied([int], [int], [int], [int]);
     callback fan_curves_reset_requested();
+    callback fan_editor_fan_selected(int);
+    callback fan_editor_point_selected(int);
+    callback fan_editor_point_stepped(int);
+    callback fan_editor_plot_clicked(float, float);
+    callback fan_editor_plot_dragged(float, float);
+    callback fan_editor_point_nudged(int, int);
+    callback fan_editor_numeric_temp_submitted(int);
+    callback fan_editor_numeric_pwm_submitted(int);
+    callback fan_editor_apply_clicked();
+    callback fan_editor_discard_clicked();
+    callback fan_editor_bios_automatic_clicked();
+    callback fan_editor_reset_firmware_clicked();
     callback external_display_selected(int);
     callback display_color_preset_raw_changed(int);
     callback display_input_changed(int);
@@ -346,7 +391,7 @@ export component AppWindow inherits Window {
                         ViewTabButton { text: "System"; active: root.tab == 1; horizontal-stretch: 1; clicked => { root.open_page(1); } }
                         ViewTabButton { text: "Cooling"; active: root.tab == 2; horizontal-stretch: 1; clicked => { root.open_page(2); } }
                         ViewTabButton { text: "Display"; active: root.tab == 3; horizontal-stretch: 1; clicked => { root.open_page(3); } }
-                        if root.aura_available : ViewTabButton { text: "Lighting"; active: root.tab == 4; horizontal-stretch: 1; clicked => { root.open_page(4); } }
+                        if root.aura_available || root.aura_ambiguous : ViewTabButton { text: "Lighting"; active: root.tab == 4; horizontal-stretch: 1; clicked => { root.open_page(4); } }
                         ViewTabButton { text: root.battery_present ? "Battery" : "Settings"; active: root.tab == 5; horizontal-stretch: 1; clicked => { root.open_page(5); } }
                     }
                 }
@@ -383,8 +428,19 @@ export component AppWindow inherits Window {
                             fan-available: root.fan_available;
                             fan-curves-available: root.fan_curves_available;
                             custom-fans: root.custom_fans;
-                            gpu-pending-label: root.gpu_pending_label;
+                            fan-mode-label: root.fan_mode_label;
+                            ppt-enabled: root.ppt_enabled;
+                            graphics: root.graphics;
+                            gpu-mode: root.gpu_mode;
+                            gpu-queued: root.gpu_queued;
+                            gpu-queued-mode: root.gpu_queued_mode;
+                            gpu-supported-modes: root.gpu_supported_modes;
+                            gpu-pending-label: root.gpu-pending-label;
+                            nvidia-outputs: root.nvidia_outputs;
                             aura-available: root.aura_available;
+                            aura-ambiguous: root.aura_ambiguous;
+                            aura-unavailable-reason: root.aura_unavailable_reason;
+                            aura-mode-id: root.aura_mode_id;
                             battery-present: root.battery_present;
                             refresh-switch-supported: root.refresh_switch_supported;
                             ddc-permission-hint: root.ddc_permission_hint;
@@ -421,7 +477,9 @@ export component AppWindow inherits Window {
                             select-profile(id) => { root.tuning_requested(TuningAction.profile, id); }
                             fan-preset(enabled) => { root.tuning_requested(TuningAction.fan, enabled ? 1 : 0); }
                             apply-brightness(value) => { root.tuning_requested(TuningAction.display-brightness, value); }
-                            graphics: root.graphics;
+                            select-gpu(mode) => { root.tuning_requested(TuningAction.gpu, mode); }
+                            cancel-gpu() => { root.tuning_requested(TuningAction.cancel-gpu, 0); }
+                            nvidia_temp: root.nvidia_temp;
                             cpu_temp: root.cpu_temp;
                             cpu_fan: root.cpu_fan;
                             gpu_temp: root.gpu_temp;
@@ -472,6 +530,15 @@ export component AppWindow inherits Window {
                         }
 
                         if root.tab == 2 : CoolingTab {
+                            cpu_temp: root.cpu_temp;
+                            gpu_temp: root.gpu_temp;
+                            nvidia_temp: root.nvidia_temp;
+                            nvidia_temp_reason: root.nvidia_temp_reason;
+                            nvidia_runtime: root.nvidia_runtime;
+                            cpu_fan: root.cpu_fan;
+                            gpu_fan: root.gpu_fan;
+                            thermal_notice: root.thermal_notice;
+                            thermal_alert: root.thermal_alert;
                             cpu_temp_chart: root.cpu_temp_chart;
                             gpu_temp_chart: root.gpu_temp_chart;
                             cpu_fan_chart: root.cpu_fan_chart;
@@ -480,15 +547,33 @@ export component AppWindow inherits Window {
                             fan_peaks: root.fan_peaks;
                             fan_chart_max: root.fan_chart_max;
                             fans: root.fans;
+                            fan_mode_label: root.fan_mode_label;
                             fan_available: root.fan_available;
                             custom_fans: root.custom_fans;
                             fan_curves_available: root.fan_curves_available;
                             fan_reset_available: root.fan_reset_available;
                             fan_read_only_reason: root.fan_read_only_reason;
-                            cpu_curve_temps: root.cpu_curve_temps;
-                            cpu_curve_pwms: root.cpu_curve_pwms;
-                            gpu_curve_temps: root.gpu_curve_temps;
-                            gpu_curve_pwms: root.gpu_curve_pwms;
+                            fan_editor_selected_fan: root.fan_editor_selected_fan;
+                            fan_editor_selected_point: root.fan_editor_selected_point;
+                            fan_editor_temps: root.fan_editor_temps;
+                            fan_editor_pwms: root.fan_editor_pwms;
+                            fan_editor_norm_xs: root.fan_editor_norm_xs;
+                            fan_editor_norm_ys: root.fan_editor_norm_ys;
+                            fan_editor_draft_path: root.fan_editor_draft_path;
+                            fan_editor_baseline_path: root.fan_editor_baseline_path;
+                            fan_editor_dirty: root.fan_editor_dirty;
+                            fan_editor_can_apply: root.fan_editor_can_apply;
+                            fan_editor_profile_mismatch: root.fan_editor_profile_mismatch;
+                            fan_editor_draft_profile_name: root.fan_editor_draft_profile_name;
+                            fan_editor_conflict: root.fan_editor_conflict;
+                            fan_editor_reset_armed: root.fan_editor_reset_armed;
+                            fan_editor_point_temp: root.fan_editor_point_temp;
+                            fan_editor_point_pwm: root.fan_editor_point_pwm;
+                            fan_editor_temp_can_dec: root.fan_editor_temp_can_dec;
+                            fan_editor_temp_can_inc: root.fan_editor_temp_can_inc;
+                            fan_editor_pwm_can_dec: root.fan_editor_pwm_can_dec;
+                            fan_editor_pwm_can_inc: root.fan_editor_pwm_can_inc;
+                            fan_point_labels: root.fan_point_labels;
                             ppt_available: root.ppt_available;
                             ppt_enabled: root.ppt_enabled;
                             cpu_range: root.cpu_range;
@@ -506,8 +591,18 @@ export component AppWindow inherits Window {
                             nv_boost_watts: root.nv_boost_watts;
                             busy: root.busy;
                             fan_preset(enabled) => { root.tuning_requested(TuningAction.fan, enabled ? 1 : 0); }
-                            custom_fan_curves_applied(ct, cp, gt, gp) => { root.custom_fan_curves_applied(ct, cp, gt, gp); }
-                            fan_curves_reset_requested() => { root.fan_curves_reset_requested(); }
+                            fan_editor_fan_selected(f) => { root.fan_editor_fan_selected(f); }
+                            fan_editor_point_selected(i) => { root.fan_editor_point_selected(i); }
+                            fan_editor_point_stepped(d) => { root.fan_editor_point_stepped(d); }
+                            fan_editor_plot_clicked(nx, ny) => { root.fan_editor_plot_clicked(nx, ny); }
+                            fan_editor_plot_dragged(nx, ny) => { root.fan_editor_plot_dragged(nx, ny); }
+                            fan_editor_point_nudged(dt, dp) => { root.fan_editor_point_nudged(dt, dp); }
+                            fan_editor_numeric_temp_submitted(t) => { root.fan_editor_numeric_temp_submitted(t); }
+                            fan_editor_numeric_pwm_submitted(p) => { root.fan_editor_numeric_pwm_submitted(p); }
+                            fan_editor_apply_clicked() => { root.fan_editor_apply_clicked(); }
+                            fan_editor_discard_clicked() => { root.fan_editor_discard_clicked(); }
+                            fan_editor_bios_automatic_clicked() => { root.fan_editor_bios_automatic_clicked(); }
+                            fan_editor_reset_firmware_clicked() => { root.fan_editor_reset_firmware_clicked(); }
                             set_cpu_tuning(en) => { root.tuning_requested(TuningAction.cpu-tuning, en ? 1 : 0); }
                             set_cpu_limit(w) => { root.tuning_requested(TuningAction.cpu-limit, w); }
                             sppt_limit_requested(w) => { root.sppt_limit_requested(w); }
@@ -607,11 +702,14 @@ export component AppWindow inherits Window {
                             display_orientation_changed(o) => { root.display_orientation_changed(o); }
                         }
 
-                        if root.tab == 4 && root.aura_available : LightingTab {
+                        if root.tab == 4 && (root.aura_available || root.aura_ambiguous) : LightingTab {
+                            aura_ambiguous: root.aura_ambiguous;
+                            aura_unavailable_reason: root.aura_unavailable_reason;
                             brightness: root.brightness;
                             brightness_choices: root.brightness_choices;
                             aura_ids: root.aura_ids;
                             aura_names: root.aura_names;
+                            aura_mode_id: root.aura_mode_id;
                             current_effect: root.current_effect;
                             static_color_available: root.static_color_available;
                             active_color: root.active_color;

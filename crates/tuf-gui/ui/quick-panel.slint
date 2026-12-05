@@ -14,9 +14,19 @@ export component QuickPanel inherits VerticalLayout {
     in property <bool> fan-available;
     in property <bool> fan-curves-available: true;
     in property <bool> custom-fans;
+    in property <string> fan-mode-label: "Unknown";
+    in property <bool> ppt-enabled: false;
+    in property <int> gpu-mode: -1;
+    in property <bool> gpu-queued: false;
+    in property <int> gpu-queued-mode: -1;
+    in property <int> gpu-supported-modes: 7;
     in property <string> gpu-pending-label;
+    in property <string> nvidia-outputs: "Unavailable";
     in property <bool> power-profiles-available;
     in property <bool> aura-available;
+    in property <bool> aura-ambiguous: false;
+    in property <string> aura-unavailable-reason;
+    in property <int> aura-mode-id: -1;
     in property <bool> battery-present: true;
     in property <bool> refresh-switch-supported: true;
     in property <string> ddc-permission-hint;
@@ -48,6 +58,7 @@ export component QuickPanel inherits VerticalLayout {
     in property <string> gpu_temp;
     in property <string> gpu_fan;
     in property <string> nvidia_runtime;
+    in property <string> nvidia_temp: "Unavailable";
     in property <bool> overdrive_available;
     in property <bool> overdrive;
     in property <int> brightness;
@@ -80,6 +91,8 @@ export component QuickPanel inherits VerticalLayout {
     callback set_brightness(int);
     callback set_effect(int);
     callback set_autostart(bool);
+    callback select-gpu(int);
+    callback cancel-gpu();
 
     private property <float> draft: 80;
     private property <float> screen-draft: max(0, root.display-brightness);
@@ -89,6 +102,28 @@ export component QuickPanel inherits VerticalLayout {
     private property <bool> editing;
     private property <int> proposed: round(root.draft);
     private property <int> effect_index: -1;
+    private property <bool> effect_dirty: false;
+
+    pure function find_aura_idx(ids: [int], mode: int) -> int {
+        if mode < 0 { return -1; }
+        if 0 < ids.length && ids[0] == mode { return 0; }
+        if 1 < ids.length && ids[1] == mode { return 1; }
+        if 2 < ids.length && ids[2] == mode { return 2; }
+        if 3 < ids.length && ids[3] == mode { return 3; }
+        if 4 < ids.length && ids[4] == mode { return 4; }
+        if 5 < ids.length && ids[5] == mode { return 5; }
+        if 6 < ids.length && ids[6] == mode { return 6; }
+        if 7 < ids.length && ids[7] == mode { return 7; }
+        if 8 < ids.length && ids[8] == mode { return 8; }
+        if 9 < ids.length && ids[9] == mode { return 9; }
+        if 10 < ids.length && ids[10] == mode { return 10; }
+        if 11 < ids.length && ids[11] == mode { return 11; }
+        if 12 < ids.length && ids[12] == mode { return 12; }
+        if 13 < ids.length && ids[13] == mode { return 13; }
+        if 14 < ids.length && ids[14] == mode { return 14; }
+        if 15 < ids.length && ids[15] == mode { return 15; }
+        return -1;
+    }
 
     function supported(mask: int, bit: int) -> bool {
         return mod(floor(mask / bit), 2) == 1;
@@ -96,6 +131,12 @@ export component QuickPanel inherits VerticalLayout {
 
     init => {
         if root.charge_available { root.draft = clamp(root.charge_limit, 20, 100); }
+        root.effect_index = root.find_aura_idx(root.aura_ids, root.aura-mode-id);
+        root.effect_dirty = false;
+    }
+    changed aura-mode-id => {
+        root.effect_index = root.find_aura_idx(root.aura_ids, root.aura-mode-id);
+        root.effect_dirty = false;
     }
     changed builtin-brightness => {
         if root.builtin-brightness >= 0 && (!root.builtin-editing || round(root.builtin-draft) == root.builtin-brightness) {
@@ -117,7 +158,11 @@ export component QuickPanel inherits VerticalLayout {
             }
         }
     }
-    changed aura-names => { root.effect_index = -1; }
+    changed aura_names => {
+        if !root.effect_dirty {
+            root.effect_index = root.find_aura_idx(root.aura_ids, root.aura-mode-id);
+        }
+    }
 
     spacing: 18px;
     alignment: start;
@@ -132,7 +177,7 @@ export component QuickPanel inherits VerticalLayout {
             indicator: Yaru.blue;
         }
         StatTile {
-            title: "GPU";
+            title: "AMD GPU";
             primary: root.gpu_temp;
             secondary: root.gpu_fan;
             indicator: Yaru.accent;
@@ -169,21 +214,23 @@ export component QuickPanel inherits VerticalLayout {
             if root.power-profiles-available && root.fan-available : RowDivider {}
             if root.fan-available : ControlBlock {
                 title: "Fan Curve";
-                subtitle: root.custom-fans ? "Earlier responsive ramp active" : "Automatic BIOS cooling curve";
+                subtitle: root.ppt-enabled
+                    ? (root.fan-mode-label + " (preset locked by CPU tuning)")
+                    : ("Confirmed mode: " + root.fan-mode-label);
                 SegmentButton {
                     horizontal-stretch: 1;
                     compact: true;
                     text: "Automatic";
-                    active: !root.custom-fans;
-                    available: root.fan-available && !root.busy && root.custom-fans;
+                    active: root.fan-mode-label == "BIOS Automatic";
+                    available: root.fan-available && !root.busy && root.fan-mode-label != "BIOS Automatic" && !root.ppt-enabled;
                     clicked => { root.fan-preset(false); }
                 }
                 SegmentButton {
                     horizontal-stretch: 1;
                     compact: true;
                     text: "Responsive";
-                    active: root.custom-fans;
-                    available: root.fan-curves-available && !root.busy && !root.custom-fans;
+                    active: root.fan-mode-label == "Responsive Preset";
+                    available: root.fan-curves-available && !root.busy && root.fan-mode-label != "Responsive Preset" && !root.ppt-enabled;
                     clicked => { root.fan-preset(true); }
                 }
                 SegmentButton {
@@ -197,7 +244,7 @@ export component QuickPanel inherits VerticalLayout {
     }
 
     // GROUP 2: GRAPHICS SWITCHER
-    if root.graphics != "Unavailable" || root.nvidia_runtime != "Unavailable" : VerticalLayout {
+    if root.graphics != "Unavailable" || root.nvidia_runtime != "Unavailable" || root.gpu-mode >= 0 : VerticalLayout {
         spacing: 4px;
         PreferencesGroupTitle {
             text: "Graphics & GPU";
@@ -208,7 +255,7 @@ export component QuickPanel inherits VerticalLayout {
                 title: "Active GPU Mode";
                 subtitle: root.gpu-pending-label != ""
                     ? root.gpu-pending-label
-                    : "NVIDIA runtime: " + root.nvidia_runtime;
+                    : ("NVIDIA runtime: " + root.nvidia_runtime + (root.nvidia_temp != "Unavailable" ? (" · " + root.nvidia_temp) : ""));
                 ValueBadge {
                     text: root.graphics;
                     highlight: root.graphics == "Ultimate";
@@ -217,6 +264,33 @@ export component QuickPanel inherits VerticalLayout {
                     compact: true;
                     text: "Configure →";
                     clicked => { root.detail(1); }
+                }
+            }
+            if root.gpu-mode >= 0 : RowDivider {}
+            if root.gpu-mode >= 0 : ControlBlock {
+                title: "Queue GPU Switch (Restart Required)";
+                if root.gpu-queued : SegmentButton {
+                    horizontal-stretch: 1;
+                    compact: true;
+                    primary: true;
+                    text: "Cancel Queued Change";
+                    available: !root.busy;
+                    clicked => { root.cancel-gpu(); }
+                }
+                if !root.gpu-queued : HorizontalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 6px;
+                    for mode[i] in ["Eco", "Hybrid", "Ultimate"] : SegmentButton {
+                        horizontal-stretch: 1;
+                        compact: true;
+                        text: mode;
+                        active: root.gpu-mode == i;
+                        available: !root.busy && i != root.gpu-mode
+                            && root.supported(root.gpu-supported-modes, i == 0 ? 1 : (i == 1 ? 2 : 4))
+                            && (i == 1 || root.gpu-mode == 1)
+                            && (i != 0 || root.nvidia-outputs == "None enabled");
+                        clicked => { root.select-gpu(i); }
+                    }
                 }
             }
         }
@@ -434,11 +508,13 @@ export component QuickPanel inherits VerticalLayout {
     }
 
     // GROUP 4: KEYBOARD LIGHTING
-    if root.aura-available : VerticalLayout {
+    if root.aura-available || root.aura-ambiguous : VerticalLayout {
         spacing: 4px;
         PreferencesGroupTitle {
             text: "Keyboard Backlight";
-            description: "Illumination brightness and Aura lighting effect";
+            description: root.aura-ambiguous
+                ? root.aura-unavailable-reason
+                : "Illumination brightness and Aura lighting effect";
         }
         PreferencesCard {
             ControlBlock {
@@ -447,7 +523,7 @@ export component QuickPanel inherits VerticalLayout {
                     horizontal-stretch: 1;
                     text: level;
                     active: root.brightness == i;
-                    available: mod(floor(root.brightness_choices / [1, 2, 4, 8][i]), 2) == 1 && !root.busy;
+                    available: !root.aura-ambiguous && mod(floor(root.brightness_choices / [1, 2, 4, 8][i]), 2) == 1 && !root.busy;
                     clicked => { root.set_brightness(i); }
                 }
             }
@@ -458,15 +534,19 @@ export component QuickPanel inherits VerticalLayout {
                 effects := ComboBox {
                     horizontal-stretch: 1;
                     model: root.aura_names;
-                    enabled: root.aura_names.length > 0;
+                    current-index: root.effect_index;
+                    enabled: !root.aura-ambiguous && root.aura_names.length > 0;
                     accessible-label: "Choose keyboard effect";
-                    selected => { root.effect_index = self.current-index; }
+                    selected => {
+                        root.effect_index = self.current-index;
+                        root.effect_dirty = self.current-index != root.find_aura_idx(root.aura_ids, root.aura-mode-id);
+                    }
                 }
                 SegmentButton {
                     compact: true;
                     primary: true;
                     text: "Apply";
-                    available: root.effect_index >= 0 && root.effect_index < root.aura_ids.length && !root.busy;
+                    available: !root.aura-ambiguous && root.effect_index >= 0 && root.effect_index < root.aura_ids.length && !root.busy;
                     clicked => { root.set_effect(root.aura_ids[root.effect_index]); }
                 }
                 SegmentButton {

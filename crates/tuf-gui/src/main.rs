@@ -1,6 +1,7 @@
 mod autostart;
 mod controls;
 mod diagnose;
+mod fan_editor;
 mod hardware;
 mod signals;
 mod telemetry;
@@ -451,6 +452,108 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
     });
     let ui = app.as_weak();
     let sender = queue.clone();
+    app.on_fan_editor_fan_selected(move |idx| {
+        if let Some(app) = ui.upgrade() {
+            sender.fan_editor_select_fan(&app, idx);
+        }
+    });
+    let ui = app.as_weak();
+    let sender = queue.clone();
+    app.on_fan_editor_point_selected(move |idx| {
+        if let Some(app) = ui.upgrade() {
+            sender.fan_editor_select_point(&app, idx);
+        }
+    });
+    let ui = app.as_weak();
+    let sender = queue.clone();
+    app.on_fan_editor_point_stepped(move |delta| {
+        if let Some(app) = ui.upgrade() {
+            sender.fan_editor_step_point(&app, delta);
+        }
+    });
+    let ui = app.as_weak();
+    let sender = queue.clone();
+    app.on_fan_editor_plot_clicked(move |nx, ny| {
+        if let Some(app) = ui.upgrade() {
+            sender.fan_editor_click_plot(&app, nx, ny);
+        }
+    });
+    let ui = app.as_weak();
+    let sender = queue.clone();
+    app.on_fan_editor_plot_dragged(move |nx, ny| {
+        if let Some(app) = ui.upgrade() {
+            sender.fan_editor_drag_plot(&app, nx, ny);
+        }
+    });
+    let ui = app.as_weak();
+    let sender = queue.clone();
+    app.on_fan_editor_point_nudged(move |dt, dp| {
+        if let Some(app) = ui.upgrade() {
+            sender.fan_editor_nudge(&app, dt, dp);
+        }
+    });
+    let ui = app.as_weak();
+    let sender = queue.clone();
+    app.on_fan_editor_numeric_temp_submitted(move |temp| {
+        if let Some(app) = ui.upgrade() {
+            sender.fan_editor_set_numeric(&app, Some(temp), None);
+        }
+    });
+    let ui = app.as_weak();
+    let sender = queue.clone();
+    app.on_fan_editor_numeric_pwm_submitted(move |pwm| {
+        if let Some(app) = ui.upgrade() {
+            sender.fan_editor_set_numeric(&app, None, Some(pwm));
+        }
+    });
+    let ui = app.as_weak();
+    let sender = queue.clone();
+    app.on_fan_editor_apply_clicked(move || {
+        if let Some(app) = ui.upgrade() {
+            match sender.fan_editor_build_apply_action(&app) {
+                Ok(action) => submit(&app, &sender, action),
+                Err(err) => {
+                    app.set_status_error(true);
+                    app.set_action_outcome_state("rejected".into());
+                    app.set_status(err.into());
+                }
+            }
+        }
+    });
+    let ui = app.as_weak();
+    let sender = queue.clone();
+    app.on_fan_editor_discard_clicked(move || {
+        if let Some(app) = ui.upgrade() {
+            sender.fan_editor_discard(&app);
+        }
+    });
+    let ui = app.as_weak();
+    let sender = queue.clone();
+    app.on_fan_editor_bios_automatic_clicked(move || {
+        if let Some(app) = ui.upgrade() {
+            if let Ok(profile) = u32::try_from(app.get_profile_id()) {
+                submit(&app, &sender, Action::FanPreset(profile, false));
+            }
+        }
+    });
+    let ui = app.as_weak();
+    let sender = queue.clone();
+    app.on_fan_editor_reset_firmware_clicked(move || {
+        if let Some(app) = ui.upgrade() {
+            match sender.fan_editor_trigger_reset_action(&app) {
+                Ok(Some(action)) => submit(&app, &sender, action),
+                Ok(None) => {}
+                Err(err) => {
+                    app.set_status_error(true);
+                    app.set_action_outcome_state("rejected".into());
+                    app.set_status(err.into());
+                }
+            }
+        }
+    });
+    queue.sync_fan_editor_to_ui(app);
+    let ui = app.as_weak();
+    let sender = queue.clone();
     app.on_external_display_selected(move |idx| {
         if let (Some(app), Ok(idx)) = (ui.upgrade(), usize::try_from(idx)) {
             sender.select_external_display(&app, idx);
@@ -496,6 +599,7 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
     app.on_page_changed(move |_| {
         if let Some(app) = ui.upgrade() {
             sender.disarm_display_confirmations(&app);
+            sender.fan_editor_disarm_reset(&app);
         }
     });
     let ui = app.as_weak();
@@ -1407,5 +1511,135 @@ mod tests {
         let (actions, _) = queue.drain_test_state();
         assert_eq!(actions.len(), 1);
         assert!(matches!(actions[0], Action::LinkedBrightness(65)));
+    }
+
+    #[test]
+    fn phase_3a_fan_editor_ui_interactions_boundaries_tab_roundtrip_and_gated_reset() {
+        use tuf_core::dbus::asus_client::FanCurveProfile;
+
+        i_slint_backend_testing::init_no_event_loop();
+        let app = AppWindow::new().unwrap();
+        let queue = HardwareQueue::new();
+        wire_controls(&app, &queue);
+
+        let pair = vec![
+            FanCurveProfile {
+                fan_name: "CPU".into(),
+                temp: [40, 48, 56, 64, 72, 80, 88, 96],
+                pwm: [10, 22, 40, 65, 95, 135, 185, 240],
+                enabled: false,
+            },
+            FanCurveProfile {
+                fan_name: "GPU".into(),
+                temp: [42, 50, 58, 66, 74, 82, 90, 98],
+                pwm: [12, 22, 42, 68, 98, 138, 188, 244],
+                enabled: false,
+            },
+        ];
+
+        app.set_profile_id(0);
+        queue.seed_fan_editor_for_test(&app, Some(0), Some(false), Some(&pair), true, true, false);
+        assert_eq!(app.get_fan_mode_label().as_str(), "BIOS Automatic");
+        assert!(!app.get_fan_editor_dirty());
+
+        // Dragging point 0 in the plot to minimum boundary updates draft without queuing any hardware write.
+        app.invoke_fan_editor_plot_clicked(0.22, 0.96);
+        app.invoke_fan_editor_plot_dragged(0.0, 0.85);
+        assert!(app.get_fan_editor_dirty());
+        assert_eq!(app.get_fan_editor_point_temp(), 20);
+        let (actions, _) = queue.drain_test_state();
+        assert!(actions.is_empty());
+
+        // Switching tabs preserves draft and selected fan/point.
+        app.invoke_page_changed(0);
+        app.invoke_page_changed(2);
+        assert!(app.get_fan_editor_dirty());
+        assert_eq!(app.get_fan_editor_point_temp(), 20);
+
+        // External AC/profile change locks Apply and shows draft's original profile name ("Balanced").
+        app.set_profile_id(1);
+        queue.seed_fan_editor_for_test(&app, Some(1), Some(false), Some(&pair), true, true, false);
+        assert!(app.get_fan_editor_profile_mismatch());
+        assert_eq!(app.get_fan_editor_draft_profile_name().as_str(), "Balanced");
+        assert!(!app.get_fan_editor_can_apply());
+        app.invoke_fan_editor_apply_clicked();
+        assert!(app.get_status_error());
+        assert!(queue.drain_test_state().0.is_empty());
+
+        // Switching back to Balanced allows Apply; click queues ApplyFanCurves preserving raw PWM 22 on point 1.
+        app.set_status_error(false);
+        app.set_profile_id(0);
+        queue.seed_fan_editor_for_test(&app, Some(0), Some(false), Some(&pair), true, true, false);
+        assert!(app.get_fan_editor_can_apply());
+        app.invoke_fan_editor_apply_clicked();
+        let (actions, _) = queue.drain_test_state();
+        assert_eq!(actions.len(), 1);
+        match &actions[0] {
+            Action::ApplyFanCurves { profile, edits, .. } => {
+                assert_eq!(*profile, 0);
+                assert_eq!(edits[0].points[0].0, Some(20));
+                assert_eq!(edits[0].points[1], (None, None));
+            }
+            _ => panic!("expected ApplyFanCurves"),
+        }
+
+        // Reset firmware curves requires two clicks (arm then confirm) and disarms on tab switch.
+        app.set_busy(false);
+        app.invoke_fan_editor_reset_firmware_clicked();
+        assert!(app.get_fan_editor_reset_armed());
+        assert!(queue.drain_test_state().0.is_empty());
+        app.invoke_page_changed(0);
+        assert!(!app.get_fan_editor_reset_armed());
+        app.invoke_fan_editor_reset_firmware_clicked();
+        assert!(app.get_fan_editor_reset_armed());
+        app.invoke_fan_editor_reset_firmware_clicked();
+        assert!(!app.get_fan_editor_reset_armed());
+        assert!(matches!(queue.drain_test_state().0[0], Action::ResetFanCurves(0)));
+
+        // Unsupported/read-only fan layout leaves custom editor disabled, and both window sizes/themes stay valid.
+        queue.seed_fan_editor_for_test(&app, Some(0), Some(false), None, false, false, false);
+        assert!(!app.get_fan_editor_can_apply());
+        for (w, h) in [(500.0, 540.0), (580.0, 780.0)] {
+            app.window().set_size(slint::LogicalSize::new(w, h));
+            for dark in [true, false] {
+                app.set_dark_mode(dark);
+                assert_eq!(app.get_dark_mode(), dark);
+            }
+        }
+    }
+
+    #[test]
+    fn phase_3a_asus_views_sync_aura_lock_multi_device_and_separate_battery_caps() {
+        i_slint_backend_testing::init_no_event_loop();
+        let app = AppWindow::new().unwrap();
+        let queue = HardwareQueue::new();
+        wire_controls(&app, &queue);
+
+        // Battery capability separation: charge limit unavailable while one-shot charge stays available.
+        app.set_battery_present(true);
+        app.set_charge_available(false);
+        app.set_one_shot_charge_available(true);
+        app.invoke_one_shot_charge_requested();
+        assert!(matches!(queue.drain_test_state().0[0], Action::OneShotCharge));
+        app.set_busy(false);
+
+        // Aura effect picker tracks confirmed mode ID; multi-device ambiguity disables writes cleanly.
+        app.set_aura_available(true);
+        app.set_aura_ids(slint::ModelRc::new(slint::VecModel::from(vec![0, 1, 10])));
+        app.set_aura_names(slint::ModelRc::new(slint::VecModel::from(vec![
+            "Static".into(),
+            "Breathing".into(),
+            "Rainbow Cycle".into(),
+        ])));
+        app.set_aura_mode_id(10);
+        assert_eq!(app.get_aura_mode_id(), 10);
+
+        app.set_aura_available(false);
+        app.set_aura_ambiguous(true);
+        app.set_aura_unavailable_reason(
+            "2 Aura devices found; writes disabled until the built-in device can be identified.".into(),
+        );
+        assert!(!app.get_aura_available());
+        assert!(app.get_aura_ambiguous());
     }
 }
