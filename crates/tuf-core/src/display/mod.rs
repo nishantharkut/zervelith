@@ -10,16 +10,17 @@ pub mod x11;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use ddcci_linux::{
-    diagnose_connector_in, drm_bus_for_connector, has_ddcutil, parse_mccs_capabilities, DdcError,
-    DdcTransport, DdcutilCliTransport, EdidSummary, LinuxI2cTransport, MccsMonitor, MonitorHint,
-    VCP_AUDIO_MUTE, VCP_AUDIO_VOLUME, VCP_COLOR_PRESET, VCP_CONTRAST, VCP_INPUT_SOURCE,
-    VCP_SCALING_MODE,
+    diagnose_connector_in, drm_bus_for_connector, drm_card_for_connector, drm_edid_for_connector,
+    has_ddcutil, parse_mccs_capabilities, DdcError, DdcTransport, DdcutilCliTransport,
+    EdidSummary, LinuxI2cTransport, MccsMonitor, MonitorHint, RgbBatchOutcome,
+    VCP_AUDIO_MUTE, VCP_AUDIO_VOLUME, VCP_COLOR_PRESET, VCP_CONTRAST, VCP_GAIN_B, VCP_GAIN_G,
+    VCP_GAIN_R, VCP_INPUT_SOURCE, VCP_POWER_MODE, VCP_SCALING_MODE,
 };
 use zbus::blocking::{connection::Builder, Connection};
 use zbus::{Error, Result};
@@ -33,8 +34,140 @@ use topology::{Orientation, TopologyBackend, TopologySnapshot};
 use wlroots::WlrootsBackend;
 use x11::XrandrBackend;
 
-pub use ddcci_linux::{DdcAccessStatus, MonitorCapabilities};
+pub use ddcci_linux::{
+    DdcAccessStatus, EdidSummary as DisplayEdidSummary, MonitorCapabilities,
+    MonitorHint as DisplayMonitorHint, RgbBatchOutcome as DisplayRgbBatchOutcome,
+    RgbChannel, RgbChannel as DisplayRgbChannel,
+};
 pub use topology::{Orientation as DisplayOrientation, TopologyMode, TopologyMonitor};
+
+/// Verified physical monitor identity pinning display actions across reconnects and swaps.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct DisplayTarget {
+    pub connector: String,
+    pub drm_device: Option<String>,
+    pub revision: u64,
+    pub edid: Option<EdidSummary>,
+}
+
+impl DisplayTarget {
+    pub fn hint(&self) -> Option<MonitorHint> {
+        self.edid.as_ref().map(MonitorHint::from_edid)
+    }
+
+    pub fn display_label(&self) -> String {
+        match &self.edid {
+            Some(edid) if !edid.redacted_label().is_empty() => {
+                format!("{} ({})", edid.redacted_label(), self.connector)
+            }
+            _ => self.connector.clone(),
+        }
+    }
+
+    pub fn matches_identity(
+        &self,
+        connector: &str,
+        drm_device: Option<&str>,
+        live_edid: Option<&EdidSummary>,
+    ) -> bool {
+        if !self.connector.eq_ignore_ascii_case(connector) {
+            return false;
+        }
+        if let Some(expected_drm) = self.drm_device.as_deref() {
+            if drm_device != Some(expected_drm) {
+                return false;
+            }
+        }
+        match (&self.edid, live_edid) {
+            (Some(exp), Some(act)) => exp.matches_strict(act),
+            (Some(_), None) => false,
+            (None, _) => true,
+        }
+    }
+}
+
+/// Outcome of a discrete VCP write that may interrupt DDC/CI communication (e.g. input/standby).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VcpWriteStatus {
+    Verified,
+    AcceptedUnverified { detail: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TrackedAttachment {
+    connector: String,
+    drm_device: Option<String>,
+    edid: Option<EdidSummary>,
+    revision: u64,
+}
+
+/// Tracks stable monitor attachment revisions, bumping on reconnect, swap, or invalidation.
+#[derive(Debug, Default)]
+pub struct AttachmentTracker {
+    next_revision: u64,
+    active: HashMap<String, TrackedAttachment>,
+}
+
+impl AttachmentTracker {
+    fn key(connector: &str) -> String {
+        connector.to_ascii_lowercase()
+    }
+
+    /// Synchronizes active external monitors, keeping revisions steady on unchanged polls.
+    pub fn sync_externals(&mut self, externals: &TopologySnapshot) -> Vec<u64> {
+        let mut seen = HashSet::with_capacity(externals.externals.len());
+        let mut revisions = Vec::with_capacity(externals.externals.len());
+        for mon in &externals.externals {
+            let key = Self::key(&mon.connector);
+            seen.insert(key);
+            let edid = non_empty_edid_from_hint(&mon.hint);
+            let rev = self.observe(&mon.connector, mon.drm_device.as_deref(), edid.as_ref());
+            revisions.push(rev);
+        }
+        self.active.retain(|k, _| seen.contains(k));
+        revisions
+    }
+
+    pub fn observe(
+        &mut self,
+        connector: &str,
+        drm_device: Option<&str>,
+        edid: Option<&EdidSummary>,
+    ) -> u64 {
+        let key = Self::key(connector);
+        if let Some(prev) = self.active.get(&key) {
+            let drm_same = prev.drm_device.as_deref() == drm_device;
+            let edid_same = match (&prev.edid, edid) {
+                (Some(a), Some(b)) => a.matches_strict(b),
+                (None, None) => true,
+                _ => false,
+            };
+            if drm_same && edid_same {
+                return prev.revision;
+            }
+        }
+        self.next_revision += 1;
+        let revision = self.next_revision;
+        self.active.insert(
+            key,
+            TrackedAttachment {
+                connector: connector.to_string(),
+                drm_device: drm_device.map(str::to_string),
+                edid: edid.cloned(),
+                revision,
+            },
+        );
+        revision
+    }
+
+    pub fn invalidate(&mut self, connector: &str) {
+        self.active.remove(&Self::key(connector));
+    }
+
+    pub fn revision_for(&self, connector: &str) -> Option<u64> {
+        self.active.get(&Self::key(connector)).map(|t| t.revision)
+    }
+}
 
 #[derive(Default, Debug, Clone)]
 pub struct DisplaySnapshot {
@@ -57,12 +190,15 @@ pub struct DisplaySnapshot {
     pub rgb_gain: Option<(i32, i32, i32)>,
     pub volume: Option<(i32, bool)>,
     pub ddc_audio_supported: bool,
+    pub system_audio: Option<(i32, bool)>,
     pub external_displays: Vec<ExternalDisplaySnapshot>,
 }
 
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct ExternalDisplaySnapshot {
     pub id: String,
+    pub drm_device: Option<String>,
+    pub attachment_revision: u64,
     pub name: String,
     pub edid_vendor: String,
     pub edid_model: String,
@@ -72,15 +208,37 @@ pub struct ExternalDisplaySnapshot {
     pub bus: Option<u8>,
     pub ddc_available: bool,
     pub ddc_status: Option<DdcAccessStatus>,
+    pub ddc_audio_supported: Option<bool>,
+    pub ddc_volume: Option<(i32, bool)>,
     pub brightness: Option<i32>,
     pub contrast: Option<i32>,
     pub color_preset: Option<u16>,
     pub rgb_gain: Option<(i32, i32, i32)>,
+    pub rgb_gain_channels: (Option<i32>, Option<i32>, Option<i32>),
     pub input_source: Option<u16>,
     pub scaling_mode: Option<u16>,
     pub refresh: Option<(i32, i32, i32)>,
     pub refresh_mid: Option<i32>,
     pub capabilities: Option<MonitorCapabilities>,
+}
+
+impl ExternalDisplaySnapshot {
+    pub fn target(&self) -> DisplayTarget {
+        let edid = EdidSummary {
+            vendor: self.edid_vendor.clone(),
+            product_code: self.edid_product_code,
+            serial_binary: self.edid_serial_binary,
+            model: self.edid_model.clone(),
+            serial: self.edid_serial.clone(),
+        };
+        let has_id = !edid_is_empty(&edid);
+        DisplayTarget {
+            connector: self.id.clone(),
+            drm_device: self.drm_device.clone(),
+            revision: self.attachment_revision,
+            edid: has_id.then_some(edid),
+        }
+    }
 }
 
 static DDC_AUDIO_CACHE: Mutex<Vec<(EdidSummary, bool)>> = Mutex::new(Vec::new());
@@ -127,19 +285,26 @@ impl DdcTransport for AnyTransport {
 }
 
 /// Cross-compositor display & DDC/CI monitor orchestrator.
-pub struct DisplayClient(Connection);
+pub struct DisplayClient {
+    conn: Connection,
+    attachments: Mutex<AttachmentTracker>,
+}
 
 impl DisplayClient {
     pub fn new() -> Result<Self> {
-        Ok(Self(
-            Builder::session()?
+        Ok(Self {
+            conn: Builder::session()?
                 .method_timeout(Duration::from_secs(2))
                 .build()?,
-        ))
+            attachments: Mutex::new(AttachmentTracker::default()),
+        })
     }
 
     pub fn from_connection(conn: Connection) -> Self {
-        Self(conn)
+        Self {
+            conn,
+            attachments: Mutex::new(AttachmentTracker::default()),
+        }
     }
 
     pub fn snapshot(&self, read_slow_ddc: bool) -> Result<DisplaySnapshot> {
@@ -149,11 +314,12 @@ impl DisplayClient {
             supports_refresh_switch: topo.supports_refresh_switch,
             supports_rotation: topo.supports_rotation,
             mirrored: topo.mirrored,
+            system_audio: read_os_audio_volume().ok(),
             ..Default::default()
         };
 
         let mut builtin_name = topo.builtin.as_ref().map(|b| b.display_name.clone());
-        let mut builtin_brightness = MutterBackend(&self.0).read_builtin_brightness();
+        let mut builtin_brightness = MutterBackend(&self.conn).read_builtin_brightness();
         if builtin_brightness.is_none() {
             if let Some(bl) = discover_backlight() {
                 builtin_brightness = Some(bl.percent());
@@ -182,11 +348,20 @@ impl DisplayClient {
             out.external_refresh_mid = ext.mid_hz;
         }
 
+        let revisions = self
+            .attachments
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sync_externals(&topo);
+
         let mut external_displays: Vec<ExternalDisplaySnapshot> = topo
             .externals
             .iter()
-            .map(|ext| ExternalDisplaySnapshot {
+            .zip(revisions.into_iter())
+            .map(|(ext, revision)| ExternalDisplaySnapshot {
                 id: ext.connector.clone(),
+                drm_device: ext.drm_device.clone(),
+                attachment_revision: revision,
                 name: ext.display_name.clone(),
                 edid_vendor: ext.hint.vendor.clone(),
                 edid_model: ext.hint.model.clone(),
@@ -208,12 +383,7 @@ impl DisplayClient {
                 ext_snap.capabilities = get_cached_capabilities(&key);
             }
         } else if !external_displays.is_empty() {
-            for (idx, (ext, ext_snap)) in topo
-                .externals
-                .iter()
-                .zip(external_displays.iter_mut())
-                .enumerate()
-            {
+            for (ext, ext_snap) in topo.externals.iter().zip(external_displays.iter_mut()) {
                 let access = diagnose_connector_in(
                     Path::new("/sys/class/drm"),
                     Path::new("/sys/class/i2c-dev"),
@@ -222,63 +392,95 @@ impl DisplayClient {
                 );
                 ext_snap.ddc_status = Some(access.clone());
 
-                match self.open_monitor_for(Some(&ext.connector), Some(&ext.hint)) {
-                    Ok((mut mon, bus)) => {
-                        ext_snap.bus = bus;
-                        ext_snap.ddc_available = true;
-                        let edid_key = mon
-                            .transport()
-                            .edid()
-                            .cloned()
-                            .unwrap_or_else(|| edid_from_snapshot(ext_snap));
-                        ext_snap.ddc_status = Some(DdcAccessStatus::Available {
-                            bus: bus.unwrap_or(0),
-                            edid: Some(edid_key.clone()),
-                        });
-                        ext_snap.capabilities = get_or_fetch_capabilities(&edid_key, || {
-                            mon.read_capabilities().ok().map(|c| c.raw)
-                        });
-                        ext_snap.brightness = mon.get_scaled_percent(mon.brightness_opcode()).ok();
-                        ext_snap.contrast = mon.get_scaled_percent(VCP_CONTRAST).ok();
-                        ext_snap.color_preset = mon.get_vcp(VCP_COLOR_PRESET).ok().map(|v| v.current);
-                        let r = mon.get_scaled_percent(0x16).unwrap_or(100);
-                        let g = mon.get_scaled_percent(0x18).unwrap_or(100);
-                        let b = mon.get_scaled_percent(0x1a).unwrap_or(100);
-                        ext_snap.rgb_gain = Some((r, g, b));
-                        ext_snap.input_source =
-                            mon.get_vcp(VCP_INPUT_SOURCE).ok().map(|v| v.current);
-                        ext_snap.scaling_mode =
-                            mon.get_vcp(VCP_SCALING_MODE).ok().map(|v| v.current);
+                if let Ok((mut mon, bus)) = self.open_monitor_for(
+                    Some(&ext.connector),
+                    ext.drm_device.as_deref(),
+                    Some(&ext.hint),
+                    false,
+                ) {
+                    ext_snap.bus = bus;
+                    ext_snap.ddc_available = true;
+                    let edid_key = mon
+                        .transport()
+                        .edid()
+                        .cloned()
+                        .unwrap_or_else(|| edid_from_snapshot(ext_snap));
+                    ext_snap.ddc_status = Some(DdcAccessStatus::Available {
+                        bus: bus.unwrap_or(0),
+                        edid: Some(edid_key.clone()),
+                    });
+                    ext_snap.capabilities = get_or_fetch_capabilities(&edid_key, || {
+                        mon.read_capabilities().ok().map(|c| c.raw)
+                    });
+                    let caps = ext_snap.capabilities.as_ref();
+                    let supports_or_unknown = |op: u8| {
+                        caps.is_none_or(|c| c.partial_or_missing_caps || c.supports_vcp(op))
+                    };
 
-                        if idx == 0 {
-                            match mon.get_vcp(VCP_AUDIO_VOLUME) {
-                                Ok(vol) => {
-                                    set_cached_ddc_audio_for(&edid_key, true);
-                                    out.ddc_audio_supported = true;
-                                    let muted = mon
-                                        .get_vcp(VCP_AUDIO_MUTE)
-                                        .ok()
-                                        .is_some_and(|v| v.current == 1);
-                                    out.volume = Some((
-                                        ddcci_linux::raw_to_percent(vol.current, vol.max),
-                                        muted,
-                                    ));
-                                }
-                                Err(DdcError::Unsupported(_) | DdcError::FeatureUnsupported(_)) => {
-                                    set_cached_ddc_audio_for(&edid_key, false);
-                                    out.ddc_audio_supported = false;
-                                    out.volume = read_os_audio_volume().ok();
-                                }
-                                Err(_) => {
-                                    out.volume = read_os_audio_volume().ok();
-                                }
+                    ext_snap.brightness = mon.get_scaled_percent(mon.brightness_opcode()).ok();
+                    ext_snap.contrast = if supports_or_unknown(VCP_CONTRAST) {
+                        mon.get_scaled_percent(VCP_CONTRAST).ok()
+                    } else {
+                        None
+                    };
+                    ext_snap.color_preset = if supports_or_unknown(VCP_COLOR_PRESET) {
+                        mon.get_vcp(VCP_COLOR_PRESET).ok().map(|v| v.current)
+                    } else {
+                        None
+                    };
+
+                    let r = supports_or_unknown(VCP_GAIN_R)
+                        .then(|| mon.get_scaled_percent(VCP_GAIN_R).ok())
+                        .flatten();
+                    let g = supports_or_unknown(VCP_GAIN_G)
+                        .then(|| mon.get_scaled_percent(VCP_GAIN_G).ok())
+                        .flatten();
+                    let b = supports_or_unknown(VCP_GAIN_B)
+                        .then(|| mon.get_scaled_percent(VCP_GAIN_B).ok())
+                        .flatten();
+                    ext_snap.rgb_gain_channels = (r, g, b);
+                    ext_snap.rgb_gain = match (r, g, b) {
+                        (Some(r), Some(g), Some(b)) => Some((r, g, b)),
+                        _ => None,
+                    };
+
+                    ext_snap.input_source = if supports_or_unknown(VCP_INPUT_SOURCE) {
+                        mon.get_vcp(VCP_INPUT_SOURCE).ok().map(|v| v.current)
+                    } else {
+                        None
+                    };
+                    ext_snap.scaling_mode = if supports_or_unknown(VCP_SCALING_MODE) {
+                        mon.get_vcp(VCP_SCALING_MODE).ok().map(|v| v.current)
+                    } else {
+                        None
+                    };
+
+                    if !supports_or_unknown(VCP_AUDIO_VOLUME) {
+                        set_cached_ddc_audio_for(&edid_key, false);
+                        ext_snap.ddc_audio_supported = Some(false);
+                    } else {
+                        match mon.get_vcp(VCP_AUDIO_VOLUME) {
+                            Ok(vol) => {
+                                set_cached_ddc_audio_for(&edid_key, true);
+                                ext_snap.ddc_audio_supported = Some(true);
+                                let muted = mon
+                                    .get_vcp(VCP_AUDIO_MUTE)
+                                    .ok()
+                                    .is_some_and(|v| v.current == 1);
+                                ext_snap.ddc_volume = Some((
+                                    ddcci_linux::raw_to_percent(vol.current, vol.max),
+                                    muted,
+                                ));
+                            }
+                            Err(DdcError::Unsupported(_) | DdcError::FeatureUnsupported(_)) => {
+                                set_cached_ddc_audio_for(&edid_key, false);
+                                ext_snap.ddc_audio_supported = Some(false);
+                            }
+                            Err(_) => {
+                                ext_snap.ddc_audio_supported = None;
                             }
                         }
                     }
-                    Err(_) if idx == 0 => {
-                        out.volume = read_os_audio_volume().ok();
-                    }
-                    Err(_) => {}
                 }
             }
 
@@ -288,10 +490,13 @@ impl DisplayClient {
                 out.contrast = primary.contrast;
                 out.color_preset = primary.color_preset.map(vcp_preset_to_ui);
                 out.rgb_gain = primary.rgb_gain;
+                out.ddc_audio_supported = primary.ddc_audio_supported == Some(true);
             }
-        } else {
-            out.volume = read_os_audio_volume().ok();
         }
+        out.volume = external_displays
+            .first()
+            .and_then(|p| p.ddc_volume)
+            .or(out.system_audio);
 
         out.external_displays = external_displays;
         Ok(out)
@@ -303,7 +508,7 @@ impl DisplayClient {
                 "Laptop brightness must be between 5% and 100%".into(),
             ));
         }
-        let mutter = MutterBackend(&self.0);
+        let mutter = MutterBackend(&self.conn);
         if mutter.read_builtin_brightness().is_some() {
             return mutter.set_builtin_brightness(percent);
         }
@@ -317,7 +522,7 @@ impl DisplayClient {
     }
 
     pub fn step_builtin_brightness(&self, delta: i32) -> Result<i32> {
-        let current = MutterBackend(&self.0)
+        let current = MutterBackend(&self.conn)
             .read_builtin_brightness()
             .or_else(|| discover_backlight().map(|b| b.percent()))
             .ok_or_else(|| Error::Failure("Built-in laptop brightness is unavailable".into()))?;
@@ -327,7 +532,8 @@ impl DisplayClient {
     }
 
     pub fn set_external_brightness(&self, percent: i32) -> Result<()> {
-        self.set_external_brightness_for(None, percent)
+        let target = self.resolve_display_target(None)?;
+        self.set_external_brightness_targeted(&target, percent)
     }
 
     pub fn set_external_brightness_for(
@@ -335,13 +541,17 @@ impl DisplayClient {
         connector: Option<&str>,
         percent: i32,
     ) -> Result<()> {
+        let target = self.resolve_display_target(connector)?;
+        self.set_external_brightness_targeted(&target, percent)
+    }
+
+    pub fn set_external_brightness_targeted(&self, target: &DisplayTarget, percent: i32) -> Result<()> {
         if !(0..=100).contains(&percent) {
             return Err(Error::Failure(
                 "Monitor brightness must be between 0% and 100%".into(),
             ));
         }
-        let (conn, hint) = self.resolve_target(connector)?;
-        let (mut mon, _) = self.open_monitor_for(conn.as_deref(), hint.as_ref())?;
+        let (mut mon, _) = self.open_verified_target(target)?;
         mon.set_brightness(percent, true)
             .map_err(|e| Error::Failure(e.to_string()))
     }
@@ -355,16 +565,30 @@ impl DisplayClient {
         connector: Option<&str>,
         delta: i32,
     ) -> Result<i32> {
-        let (conn, hint) = self.resolve_target(connector)?;
-        let (mut mon, _) = self.open_monitor_for(conn.as_deref(), hint.as_ref())?;
+        let target = self.resolve_display_target(connector)?;
+        let (_, _, hw) = self.step_external_brightness_with_floor(&target, delta, 0)?;
+        Ok(hw)
+    }
+
+    /// Steps brightness in calibrated UI scale `0..=100%` above `min_floor` and verifies readback.
+    pub fn step_external_brightness_with_floor(
+        &self,
+        target: &DisplayTarget,
+        delta: i32,
+        min_floor: i32,
+    ) -> Result<(DisplayTarget, i32, i32)> {
+        let (mut mon, _) = self.open_verified_target(target)?;
         let op = mon.brightness_opcode();
-        let current = mon
+        let current_hw = mon
             .get_scaled_percent(op)
             .map_err(|e| Error::Failure(e.to_string()))?;
-        let target = current.saturating_add(delta.clamp(-100, 100)).clamp(0, 100);
-        mon.set_scaled_percent(op, target, true)
+        let floor = min_floor.clamp(0, 80);
+        let current_ui = ddc_to_ui_brightness_core(current_hw, floor);
+        let next_ui = current_ui.saturating_add(delta.clamp(-100, 100)).clamp(0, 100);
+        let next_hw = ui_to_ddc_brightness_core(next_ui, floor);
+        mon.set_scaled_percent(op, next_hw, true)
             .map_err(|e| Error::Failure(e.to_string()))?;
-        Ok(target)
+        Ok((target.clone(), next_ui, next_hw))
     }
 
     pub fn set_brightness(&self, percent: i32) -> Result<()> {
@@ -376,25 +600,46 @@ impl DisplayClient {
     }
 
     pub fn set_contrast(&self, percent: i32) -> Result<()> {
-        self.set_contrast_for(None, percent)
+        let target = self.resolve_display_target(None)?;
+        self.set_contrast_targeted(&target, percent)
     }
 
     pub fn set_contrast_for(&self, connector: Option<&str>, percent: i32) -> Result<()> {
+        let target = self.resolve_display_target(connector)?;
+        self.set_contrast_targeted(&target, percent)
+    }
+
+    pub fn set_contrast_targeted(&self, target: &DisplayTarget, percent: i32) -> Result<()> {
         if !(0..=100).contains(&percent) {
             return Err(Error::Failure(
                 "Monitor contrast must be between 0% and 100%".into(),
             ));
         }
-        let (conn, hint) = self.resolve_target(connector)?;
-        let (mut mon, _) = self.open_monitor_for(conn.as_deref(), hint.as_ref())?;
+        let (mut mon, caps) = self.open_verified_target(target)?;
+        if let Some(c) = caps.as_ref().filter(|c| !c.partial_or_missing_caps) {
+            if !c.supports_vcp(VCP_CONTRAST) {
+                return Err(Error::Failure(
+                    "Contrast control (VCP 0x12) is not supported by this monitor".into(),
+                ));
+            }
+        }
         mon.set_contrast(percent)
             .map_err(|e| Error::Failure(e.to_string()))
     }
 
     pub fn set_color_preset(&self, preset_ui: i32) -> Result<()> {
         let primary_vcp = ui_to_vcp_preset(preset_ui);
-        let (conn, hint) = self.resolve_target(None)?;
-        let (mut mon, _) = self.open_monitor_for(conn.as_deref(), hint.as_ref())?;
+        let target = self.resolve_display_target(None)?;
+        let (mut mon, caps) = self.open_verified_target(&target)?;
+        if let Some(c) = caps.as_ref().filter(|c| !c.partial_or_missing_caps) {
+            if !c.supports_discrete_value(VCP_COLOR_PRESET, primary_vcp)
+                && !(preset_ui == 0 && c.supports_discrete_value(VCP_COLOR_PRESET, 0x05))
+            {
+                return Err(Error::Failure(
+                    "Selected color preset is not advertised by this monitor".into(),
+                ));
+            }
+        }
         mon.set_color_preset(primary_vcp)
             .map_err(|e| Error::Failure(e.to_string()))?;
         if preset_ui == 0 {
@@ -412,29 +657,64 @@ impl DisplayClient {
         connector: Option<&str>,
         vcp_val: u16,
     ) -> Result<()> {
-        let (conn, hint) = self.resolve_target(connector)?;
-        let (mut mon, _) = self.open_monitor_for(conn.as_deref(), hint.as_ref())?;
+        let target = self.resolve_display_target(connector)?;
+        self.set_color_preset_raw_targeted(&target, vcp_val)
+    }
+
+    pub fn set_color_preset_raw_targeted(&self, target: &DisplayTarget, vcp_val: u16) -> Result<()> {
+        let (mut mon, caps) = self.open_verified_target(target)?;
+        if let Some(c) = caps.as_ref().filter(|c| !c.partial_or_missing_caps) {
+            if !c.supports_discrete_value(VCP_COLOR_PRESET, vcp_val) {
+                return Err(Error::Failure(format!(
+                    "Color preset 0x{vcp_val:02X} is not supported by {}",
+                    target.display_label()
+                )));
+            }
+        }
         mon.set_color_preset(vcp_val)
             .map_err(|e| Error::Failure(e.to_string()))
     }
 
     pub fn set_input_source(&self, connector: Option<&str>, vcp_val: u16) -> Result<()> {
-        let (conn, hint) = self.resolve_target(connector)?;
-        let caps = hint
-            .as_ref()
-            .and_then(|h| get_cached_capabilities(&edid_from_hint(h)));
-        let (mut mon, _) = self.open_monitor_for(conn.as_deref(), hint.as_ref())?;
-        mon.set_input_source(caps.as_ref(), vcp_val)
-            .map_err(|e| Error::Failure(e.to_string()))
+        let target = self.resolve_display_target(connector)?;
+        let _ = self.set_input_source_targeted(&target, vcp_val)?;
+        Ok(())
+    }
+
+    pub fn set_input_source_targeted(
+        &self,
+        target: &DisplayTarget,
+        vcp_val: u16,
+    ) -> Result<VcpWriteStatus> {
+        let (mut mon, caps) = self.open_verified_target(target)?;
+        let caps = self.ensure_capabilities_for(&mut mon, target, caps)?;
+        mon.set_input_source(Some(&caps), vcp_val)
+            .map_err(|e| Error::Failure(e.to_string()))?;
+        match mon.get_vcp(VCP_INPUT_SOURCE) {
+            Ok(actual) if actual.current == vcp_val => Ok(VcpWriteStatus::Verified),
+            Ok(actual) => Err(Error::Failure(format!(
+                "Input switch verification failed on {}: read 0x{:02X} instead of 0x{vcp_val:02X}",
+                target.display_label(),
+                actual.current
+            ))),
+            Err(err) => Ok(VcpWriteStatus::AcceptedUnverified {
+                detail: format!(
+                    "Input switch accepted on {}; readback unavailable ({err})",
+                    target.display_label()
+                ),
+            }),
+        }
     }
 
     pub fn set_scaling_mode(&self, connector: Option<&str>, vcp_val: u16) -> Result<()> {
-        let (conn, hint) = self.resolve_target(connector)?;
-        let caps = hint
-            .as_ref()
-            .and_then(|h| get_cached_capabilities(&edid_from_hint(h)));
-        let (mut mon, _) = self.open_monitor_for(conn.as_deref(), hint.as_ref())?;
-        mon.set_scaling_mode(caps.as_ref(), vcp_val)
+        let target = self.resolve_display_target(connector)?;
+        self.set_scaling_mode_targeted(&target, vcp_val)
+    }
+
+    pub fn set_scaling_mode_targeted(&self, target: &DisplayTarget, vcp_val: u16) -> Result<()> {
+        let (mut mon, caps) = self.open_verified_target(target)?;
+        let caps = self.ensure_capabilities_for(&mut mon, target, caps)?;
+        mon.set_scaling_mode(Some(&caps), vcp_val)
             .map_err(|e| Error::Failure(e.to_string()))
     }
 
@@ -449,100 +729,192 @@ impl DisplayClient {
         g: i32,
         b: i32,
     ) -> Result<()> {
-        let (conn, hint) = self.resolve_target(connector)?;
-        let (mut mon, _) = self.open_monitor_for(conn.as_deref(), hint.as_ref())?;
-        mon.set_rgb_gain(r, g, b)
+        let target = self.resolve_display_target(connector)?;
+        let _ = self.set_rgb_gains_targeted(&target, Some(r), Some(g), Some(b))?;
+        Ok(())
+    }
+
+    pub fn set_rgb_channel_targeted(
+        &self,
+        target: &DisplayTarget,
+        channel: RgbChannel,
+        percent: i32,
+    ) -> Result<bool> {
+        let (mut mon, caps) = self.open_verified_target(target)?;
+        if let Some(c) = caps.as_ref().filter(|c| !c.partial_or_missing_caps) {
+            if !c.supports_vcp(channel.opcode()) {
+                return Err(Error::Failure(format!(
+                    "{} gain is not advertised by {}",
+                    channel.label(),
+                    target.display_label()
+                )));
+            }
+        }
+        mon.set_rgb_channel_gain(channel, percent)
             .map_err(|e| Error::Failure(e.to_string()))
     }
 
-    pub fn set_volume(&self, percent: i32) -> Result<()> {
-        let clamped = percent.clamp(0, 100);
-        let (conn, hint) = self.resolve_target(None)?;
-        if hint
-            .as_ref()
-            .and_then(|h| ddc_audio_known_supported_for(&edid_from_hint(h)))
-            != Some(false)
-        {
-            if let Ok((mut mon, _)) = self.open_monitor_for(conn.as_deref(), hint.as_ref()) {
-                let key = mon
-                    .transport()
-                    .edid()
-                    .cloned()
-                    .or_else(|| hint.as_ref().map(edid_from_hint));
-                if key.as_ref().and_then(ddc_audio_known_supported_for) != Some(false) {
-                    match mon.set_volume(clamped) {
-                        Ok(()) => {
-                            if let Some(k) = key {
-                                set_cached_ddc_audio_for(&k, true);
-                            }
-                            return Ok(());
-                        }
-                        Err(DdcError::FeatureUnsupported(_) | DdcError::Unsupported(_)) => {
-                            if let Some(k) = key {
-                                set_cached_ddc_audio_for(&k, false);
-                            }
-                        }
-                        Err(_) => {}
-                    }
-                }
-            }
+    pub fn set_rgb_gains_targeted(
+        &self,
+        target: &DisplayTarget,
+        r: Option<i32>,
+        g: Option<i32>,
+        b: Option<i32>,
+    ) -> Result<RgbBatchOutcome> {
+        let (mut mon, _) = self.open_verified_target(target)?;
+        let mut req = Vec::new();
+        if let Some(v) = r {
+            req.push((RgbChannel::Red, v));
         }
-        set_os_audio_volume(clamped)
+        if let Some(v) = g {
+            req.push((RgbChannel::Green, v));
+        }
+        if let Some(v) = b {
+            req.push((RgbChannel::Blue, v));
+        }
+        mon.set_rgb_gains_partial(&req)
+            .map_err(|e| Error::Failure(e.to_string()))
     }
 
-    pub fn set_mute(&self, muted: bool) -> Result<()> {
-        let (conn, hint) = self.resolve_target(None)?;
-        if hint
-            .as_ref()
-            .and_then(|h| ddc_audio_known_supported_for(&edid_from_hint(h)))
-            != Some(false)
-        {
-            if let Ok((mut mon, _)) = self.open_monitor_for(conn.as_deref(), hint.as_ref()) {
-                let key = mon
-                    .transport()
-                    .edid()
-                    .cloned()
-                    .or_else(|| hint.as_ref().map(edid_from_hint));
-                if key.as_ref().and_then(ddc_audio_known_supported_for) != Some(false) {
-                    if !muted {
-                        if let Ok(cur) = mon.get_scaled_percent(VCP_AUDIO_VOLUME) {
-                            if cur == 0 {
-                                let _ = mon.set_volume(SAFE_UNMUTE_FLOOR_PERCENT);
-                            }
-                        }
-                    }
-                    match mon.set_mute(muted) {
-                        Ok(()) => {
-                            if let Some(k) = key {
-                                set_cached_ddc_audio_for(&k, true);
-                            }
-                            return Ok(());
-                        }
-                        Err(DdcError::FeatureUnsupported(_) | DdcError::Unsupported(_)) => {
-                            if let Some(k) = key {
-                                set_cached_ddc_audio_for(&k, false);
-                            }
-                        }
-                        Err(_) => {}
-                    }
+    pub fn set_monitor_volume_targeted(&self, target: &DisplayTarget, percent: i32) -> Result<()> {
+        let clamped = percent.clamp(0, 100);
+        let (mut mon, caps) = self.open_verified_target(target)?;
+        if let Some(c) = caps.as_ref().filter(|c| !c.partial_or_missing_caps) {
+            if !c.supports_vcp(VCP_AUDIO_VOLUME) {
+                return Err(Error::Failure(format!(
+                    "Monitor speaker volume (DDC) is unsupported on {}",
+                    target.display_label()
+                )));
+            }
+        }
+        let key = mon.transport().edid().cloned().or_else(|| target.edid.clone());
+        match mon.set_volume(clamped) {
+            Ok(()) => {
+                if let Some(k) = key {
+                    set_cached_ddc_audio_for(&k, true);
+                }
+                Ok(())
+            }
+            Err(DdcError::FeatureUnsupported(_) | DdcError::Unsupported(_)) => {
+                if let Some(k) = key {
+                    set_cached_ddc_audio_for(&k, false);
+                }
+                Err(Error::Failure(format!(
+                    "Monitor speaker volume (DDC) is unsupported on {}",
+                    target.display_label()
+                )))
+            }
+            Err(err) => Err(Error::Failure(err.to_string())),
+        }
+    }
+
+    pub fn set_monitor_mute_targeted(&self, target: &DisplayTarget, muted: bool) -> Result<()> {
+        let (mut mon, caps) = self.open_verified_target(target)?;
+        if let Some(c) = caps.as_ref().filter(|c| !c.partial_or_missing_caps) {
+            if !c.supports_vcp(VCP_AUDIO_MUTE) {
+                return Err(Error::Failure(format!(
+                    "Monitor audio mute (DDC) is unsupported on {}",
+                    target.display_label()
+                )));
+            }
+        }
+        let key = mon.transport().edid().cloned().or_else(|| target.edid.clone());
+        if !muted {
+            if let Ok(cur) = mon.get_scaled_percent(VCP_AUDIO_VOLUME) {
+                if cur == 0 {
+                    let _ = mon.set_volume(SAFE_UNMUTE_FLOOR_PERCENT);
                 }
             }
         }
+        match mon.set_mute(muted) {
+            Ok(()) => {
+                if let Some(k) = key {
+                    set_cached_ddc_audio_for(&k, true);
+                }
+                Ok(())
+            }
+            Err(DdcError::FeatureUnsupported(_) | DdcError::Unsupported(_)) => {
+                if let Some(k) = key {
+                    set_cached_ddc_audio_for(&k, false);
+                }
+                Err(Error::Failure(format!(
+                    "Monitor audio mute (DDC) is unsupported on {}",
+                    target.display_label()
+                )))
+            }
+            Err(err) => Err(Error::Failure(err.to_string())),
+        }
+    }
+
+    pub fn set_system_volume(&self, percent: i32) -> Result<()> {
+        set_os_audio_volume(percent.clamp(0, 100))
+    }
+
+    pub fn set_system_mute(&self, muted: bool) -> Result<()> {
         set_os_audio_mute(muted)
     }
 
+    pub fn set_volume(&self, percent: i32) -> Result<()> {
+        if let Ok(target) = self.resolve_display_target(None) {
+            if target
+                .edid
+                .as_ref()
+                .and_then(ddc_audio_known_supported_for)
+                == Some(true)
+            {
+                return self.set_monitor_volume_targeted(&target, percent);
+            }
+        }
+        self.set_system_volume(percent)
+    }
+
+    pub fn set_mute(&self, muted: bool) -> Result<()> {
+        if let Ok(target) = self.resolve_display_target(None) {
+            if target
+                .edid
+                .as_ref()
+                .and_then(ddc_audio_known_supported_for)
+                == Some(true)
+            {
+                return self.set_monitor_mute_targeted(&target, muted);
+            }
+        }
+        self.set_system_mute(muted)
+    }
+
     pub fn sleep_display(&self) -> Result<()> {
-        self.sleep_display_for(None)
+        let target = self.resolve_display_target(None)?;
+        let _ = self.sleep_display_targeted(&target)?;
+        Ok(())
     }
 
     pub fn sleep_display_for(&self, connector: Option<&str>) -> Result<()> {
-        let (conn, hint) = self.resolve_target(connector)?;
-        let caps = hint
-            .as_ref()
-            .and_then(|h| get_cached_capabilities(&edid_from_hint(h)));
-        let (mut mon, _) = self.open_monitor_for(conn.as_deref(), hint.as_ref())?;
-        mon.set_standby(caps.as_ref())
-            .map_err(|e| Error::Failure(e.to_string()))
+        let target = self.resolve_display_target(connector)?;
+        let _ = self.sleep_display_targeted(&target)?;
+        Ok(())
+    }
+
+    pub fn sleep_display_targeted(&self, target: &DisplayTarget) -> Result<VcpWriteStatus> {
+        let (mut mon, caps) = self.open_verified_target(target)?;
+        let caps = self.ensure_capabilities_for(&mut mon, target, caps)?;
+        mon.set_standby(Some(&caps))
+            .map_err(|e| Error::Failure(e.to_string()))?;
+        match mon.get_vcp(VCP_POWER_MODE) {
+            Ok(v) if v.current == 4 => Ok(VcpWriteStatus::Verified),
+            Ok(v) => Ok(VcpWriteStatus::AcceptedUnverified {
+                detail: format!(
+                    "Standby command accepted on {}; reported power state 0x{:02X}",
+                    target.display_label(),
+                    v.current
+                ),
+            }),
+            Err(_) => Ok(VcpWriteStatus::AcceptedUnverified {
+                detail: format!(
+                    "Standby command accepted on {} (panel unreachable for readback)",
+                    target.display_label()
+                ),
+            }),
+        }
     }
 
     pub fn set_orientation(&self, orient_id: i32) -> Result<()> {
@@ -575,11 +947,11 @@ impl DisplayClient {
     }
 
     pub fn is_mutter_available(&self) -> bool {
-        MutterBackend(&self.0).is_available()
+        MutterBackend(&self.conn).is_available()
     }
 
     fn topology_backend(&self) -> Box<dyn TopologyBackend + '_> {
-        let mutter = MutterBackend(&self.0);
+        let mutter = MutterBackend(&self.conn);
         if mutter.is_available() {
             return Box::new(mutter);
         }
@@ -596,23 +968,153 @@ impl DisplayClient {
     }
 
     fn discover_topology(&self) -> Result<TopologySnapshot> {
-        self.topology_backend().snapshot()
+        let mut topo = self.topology_backend().snapshot()?;
+        for mon in &mut topo.externals {
+            if mon.drm_device.is_none() {
+                mon.drm_device = drm_card_for_connector(&mon.connector);
+            }
+            if let Some(drm_edid) = drm_edid_for_connector(&mon.connector) {
+                enrich_hint_from_edid(&mut mon.hint, &drm_edid);
+            }
+        }
+        Ok(topo)
+    }
+
+    pub fn resolve_display_target(&self, connector: Option<&str>) -> Result<DisplayTarget> {
+        let topo = self.discover_topology()?;
+        let revisions = self
+            .attachments
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sync_externals(&topo);
+        if let Some(conn) = connector {
+            let (pos, ext) = topo
+                .externals
+                .iter()
+                .enumerate()
+                .find(|(_, t)| t.connector.eq_ignore_ascii_case(conn))
+                .ok_or_else(|| {
+                    Error::Failure(format!("External display '{conn}' is not connected"))
+                })?;
+            return Ok(DisplayTarget {
+                connector: ext.connector.clone(),
+                drm_device: ext.drm_device.clone(),
+                revision: revisions[pos],
+                edid: non_empty_edid_from_hint(&ext.hint),
+            });
+        }
+        let ext = topo.primary_external().ok_or_else(|| {
+            Error::Failure("No connected external monitor found".into())
+        })?;
+        Ok(DisplayTarget {
+            connector: ext.connector.clone(),
+            drm_device: ext.drm_device.clone(),
+            revision: revisions.first().copied().unwrap_or(0),
+            edid: non_empty_edid_from_hint(&ext.hint),
+        })
+    }
+
+    fn open_verified_target(
+        &self,
+        target: &DisplayTarget,
+    ) -> Result<(MccsMonitor<AnyTransport>, Option<MonitorCapabilities>)> {
+        let topo = self.discover_topology()?;
+        let revisions = {
+            let mut tracker = self.attachments.lock().unwrap_or_else(|e| e.into_inner());
+            tracker.sync_externals(&topo)
+        };
+        verify_target_against_topology(&topo, &revisions, target)?;
+
+        let hint = target.hint();
+        let (mon, _) = self
+            .open_monitor_for(
+                Some(&target.connector),
+                target.drm_device.as_deref(),
+                hint.as_ref(),
+                true,
+            )
+            .inspect_err(|err| {
+                let lower = err.to_string().to_ascii_lowercase();
+                if lower.contains("changed") || lower.contains("mismatch") {
+                    if let Ok(mut tracker) = self.attachments.lock() {
+                        tracker.invalidate(&target.connector);
+                    }
+                }
+            })?;
+        let edid_key = mon
+            .transport()
+            .edid()
+            .cloned()
+            .or_else(|| target.edid.clone())
+            .unwrap_or_default();
+        let caps = get_cached_capabilities(&edid_key);
+        Ok((mon, caps))
+    }
+
+    fn ensure_capabilities_for(
+        &self,
+        mon: &mut MccsMonitor<AnyTransport>,
+        target: &DisplayTarget,
+        cached: Option<MonitorCapabilities>,
+    ) -> Result<MonitorCapabilities> {
+        if let Some(c) = cached.filter(|c| !c.partial_or_missing_caps) {
+            return Ok(c);
+        }
+        let edid_key = mon
+            .transport()
+            .edid()
+            .cloned()
+            .or_else(|| target.edid.clone())
+            .unwrap_or_default();
+        get_or_fetch_capabilities(&edid_key, || mon.read_capabilities().ok().map(|c| c.raw))
+            .filter(|c| !c.partial_or_missing_caps)
+            .ok_or_else(|| {
+                Error::Failure(format!(
+                    "Monitor capabilities on {} could not be verified",
+                    target.display_label()
+                ))
+            })
     }
 
     fn open_monitor_for(
         &self,
         connector: Option<&str>,
+        drm_device: Option<&str>,
         hint: Option<&MonitorHint>,
+        for_write: bool,
     ) -> Result<(MccsMonitor<AnyTransport>, Option<u8>)> {
-        match LinuxI2cTransport::open_target(connector, hint) {
+        match LinuxI2cTransport::open_verified_target(connector, drm_device, hint) {
             Ok(i2c) => {
                 let bus = i2c.bus();
                 Ok((MccsMonitor::new(AnyTransport::I2c(i2c)), Some(bus)))
             }
-            Err(first_err) if has_ddcutil() => {
-                let bus = connector.and_then(drm_bus_for_connector);
-                let edid = hint.map(edid_from_hint);
-                let cli = DdcutilCliTransport::new(bus, hint.cloned(), edid);
+            Err(first_err)
+                if has_ddcutil()
+                    && !matches!(
+                        first_err,
+                        DdcError::TargetMismatch(_) | DdcError::AmbiguousTarget(_)
+                    ) =>
+            {
+                let cli = if let Some(conn) = connector {
+                    match DdcutilCliTransport::from_drm_connector_in(
+                        Path::new("/sys/class/drm"),
+                        conn,
+                        hint,
+                    ) {
+                        Ok(c) => c,
+                        Err(_) if !for_write => DdcutilCliTransport::new(
+                            drm_bus_for_connector(conn),
+                            hint.cloned(),
+                            hint.map(edid_from_hint),
+                        ),
+                        Err(e) => return Err(Error::Failure(e.to_string())),
+                    }
+                } else if !for_write {
+                    DdcutilCliTransport::new(None, hint.cloned(), hint.map(edid_from_hint))
+                } else {
+                    return Err(Error::Failure(first_err.to_string()));
+                };
+                let bus = cli.bus;
                 let mut mon = MccsMonitor::new(AnyTransport::Cli(cli));
                 let op = mon.brightness_opcode();
                 if mon.get_vcp(op).is_ok() {
@@ -624,38 +1126,100 @@ impl DisplayClient {
             Err(err) => Err(Error::Failure(err.to_string())),
         }
     }
+}
 
-    fn resolve_target(
-        &self,
-        connector: Option<&str>,
-    ) -> Result<(Option<String>, Option<MonitorHint>)> {
-        if let Ok(topo) = self.discover_topology() {
-            if let Some(conn) = connector {
-                let target = topo
-                    .externals
-                    .iter()
-                    .find(|t| t.connector.eq_ignore_ascii_case(conn))
-                    .ok_or_else(|| {
-                        Error::Failure(format!("External display '{conn}' is not connected"))
-                    })?;
-                return Ok((Some(target.connector.clone()), Some(target.hint.clone())));
-            }
-            return Ok((
-                topo.externals.first().map(|e| e.connector.clone()),
-                topo.externals.first().map(|e| e.hint.clone()),
-            ));
-        }
-        if let Some(conn) = connector {
-            if let Some(edid) = ddcci_linux::drm_edid_for_connector(conn) {
-                return Ok((Some(conn.to_string()), Some(MonitorHint::from_edid(&edid))));
-            }
-            if drm_bus_for_connector(conn).is_some() {
-                return Ok((Some(conn.to_string()), None));
-            }
-            return Err(Error::Failure(format!("External display '{conn}' not found")));
-        }
-        Ok((None, None))
+pub(crate) fn verify_target_against_topology(
+    topo: &TopologySnapshot,
+    revisions: &[u64],
+    target: &DisplayTarget,
+) -> Result<()> {
+    let Some((pos, live)) = topo
+        .externals
+        .iter()
+        .enumerate()
+        .find(|(_, e)| e.connector.eq_ignore_ascii_case(&target.connector))
+    else {
+        return Err(Error::Failure(format!(
+            "External display '{}' is no longer connected",
+            target.display_label()
+        )));
+    };
+    let live_rev = revisions.get(pos).copied().unwrap_or(0);
+    if target.revision != 0 && live_rev != target.revision {
+        return Err(Error::Failure(format!(
+            "Target display '{}' changed attachment revision; refresh before writing",
+            target.display_label()
+        )));
     }
+    let live_edid = non_empty_edid_from_hint(&live.hint);
+    if !target.matches_identity(
+        &live.connector,
+        live.drm_device.as_deref(),
+        live_edid.as_ref(),
+    ) {
+        return Err(Error::Failure(format!(
+            "Physical display identity on {} no longer matches {}",
+            live.connector,
+            target.display_label()
+        )));
+    }
+    Ok(())
+}
+
+fn enrich_hint_from_edid(hint: &mut MonitorHint, edid: &EdidSummary) {
+    if hint.vendor.is_empty() {
+        hint.vendor = edid.vendor.clone();
+    }
+    if hint.model.is_empty() {
+        hint.model = edid.model.clone();
+    }
+    if hint.serial.is_empty() {
+        hint.serial = edid.serial.clone();
+    }
+    if hint.product_code == 0 {
+        hint.product_code = edid.product_code;
+    }
+    if hint.serial_binary == 0 {
+        hint.serial_binary = edid.serial_binary;
+    }
+}
+
+fn non_empty_edid_from_hint(hint: &MonitorHint) -> Option<EdidSummary> {
+    let edid = edid_from_hint(hint);
+    (!edid_is_empty(&edid)).then_some(edid)
+}
+
+fn edid_is_empty(edid: &EdidSummary) -> bool {
+    edid.vendor.is_empty()
+        && edid.model.is_empty()
+        && edid.serial.is_empty()
+        && edid.product_code == 0
+        && edid.serial_binary == 0
+}
+
+fn ui_to_ddc_brightness_core(ui_pct: i32, min_floor: i32) -> i32 {
+    let floor = min_floor.clamp(0, 80);
+    let ui = ui_pct.clamp(0, 100);
+    if floor == 0 {
+        return ui;
+    }
+    let span = 100 - floor;
+    floor + ((f64::from(ui) * f64::from(span)) / 100.0).round() as i32
+}
+
+fn ddc_to_ui_brightness_core(hw_pct: i32, min_floor: i32) -> i32 {
+    let floor = min_floor.clamp(0, 80);
+    if floor == 0 {
+        return hw_pct.clamp(0, 100);
+    }
+    let hw = hw_pct.clamp(0, 100);
+    if hw <= floor {
+        return 0;
+    }
+    let span = 100 - floor;
+    ((f64::from(hw - floor) * 100.0) / f64::from(span))
+        .round()
+        .clamp(0.0, 100.0) as i32
 }
 
 fn edid_from_snapshot(snap: &ExternalDisplaySnapshot) -> EdidSummary {
@@ -699,7 +1263,7 @@ fn vcp_preset_to_ui(vcp: u16) -> i32 {
 }
 
 fn get_cached_capabilities(edid: &EdidSummary) -> Option<MonitorCapabilities> {
-    if edid.vendor.is_empty() && edid.model.is_empty() && edid.serial.is_empty() {
+    if edid_is_empty(edid) {
         return None;
     }
     capabilities_cache()
@@ -717,9 +1281,7 @@ where
     }
     let raw = fetch()?;
     let parsed = parse_mccs_capabilities(&raw);
-    if !parsed.supported_vcp.is_empty()
-        && !(edid.vendor.is_empty() && edid.model.is_empty() && edid.serial.is_empty())
-    {
+    if !parsed.supported_vcp.is_empty() && !edid_is_empty(edid) {
         if let Ok(mut map) = capabilities_cache().lock() {
             map.insert(edid.clone(), parsed.clone());
         }

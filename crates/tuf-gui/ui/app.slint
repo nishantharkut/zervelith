@@ -74,18 +74,28 @@ export component AppWindow inherits Window {
     in-out property <bool> display_mirrored: false;
     in-out property <bool> display_ddc_available: false;
     in-out property <bool> display_ddc_audio: false;
+    in-out property <bool> display_ddc_audio_known: false;
     in-out property <int> display_brightness: -1;
+    in-out property <int> display_failed_brightness_draft: -1;
     in-out property <int> refresh_current: -1;
     in-out property <int> refresh_low: -1;
     in-out property <int> refresh_mid: -1;
     in-out property <int> refresh_high: -1;
-    in-out property <int> display_contrast: 100;
-    in-out property <int> display_color_preset: 0;
-    in-out property <int> display_rgb_r: 100;
-    in-out property <int> display_rgb_g: 100;
-    in-out property <int> display_rgb_b: 100;
-    in-out property <int> display_volume: 100;
+    in-out property <int> display_contrast: -1;
+    in-out property <bool> display_contrast_supported: false;
+    in-out property <int> display_color_preset: -1;
+    in-out property <int> display_rgb_r: -1;
+    in-out property <int> display_rgb_g: -1;
+    in-out property <int> display_rgb_b: -1;
+    in-out property <bool> display_rgb_supported: false;
+    in-out property <bool> display_rgb_r_supported: false;
+    in-out property <bool> display_rgb_g_supported: false;
+    in-out property <bool> display_rgb_b_supported: false;
+    in-out property <int> display_volume: -1;
     in-out property <bool> display_muted: false;
+    in-out property <bool> system_audio_available: false;
+    in-out property <int> system_volume: -1;
+    in-out property <bool> system_muted: false;
     in-out property <string> graphics: "Unavailable";
     in-out property <string> fans: "Curve status unavailable";
     in-out property <string> spl: "Unavailable";
@@ -161,9 +171,14 @@ export component AppWindow inherits Window {
     in-out property <[int]> display_input_codes;
     in-out property <[string]> display_input_labels;
     in-out property <int> display_input_current: -1;
+    in-out property <bool> display_input_supported: false;
     in-out property <[int]> display_scaling_codes;
     in-out property <[string]> display_scaling_labels;
     in-out property <int> display_scaling_current: -1;
+    in-out property <bool> display_standby_supported: false;
+    in-out property <bool> display_input_armed: false;
+    in-out property <bool> display_sleep_armed: false;
+    in-out property <string> display_pending_input_label;
 
     private property <int> tab: 0;
     private property <int> detail_tab: 1;
@@ -184,8 +199,10 @@ export component AppWindow inherits Window {
         if index > 0 { root.detail_tab = index; }
         root.tab = index;
         page.content-y = 0px;
+        root.page_changed(index);
     }
 
+    callback page_changed(int);
     callback tuning_requested(TuningAction, int);
     callback draft_edited(TuningAction);
     callback quit();
@@ -200,9 +217,17 @@ export component AppWindow inherits Window {
     callback display_contrast_changed(int);
     callback display_color_preset_changed(int);
     callback display_rgb_changed(int, int, int);
+    callback display_rgb_channel_changed(int, int);
     callback display_volume_changed(int);
     callback display_mute_toggled(bool);
+    callback system_volume_changed(int);
+    callback system_mute_toggled(bool);
     callback display_sleep_requested();
+    callback display_arm_input_requested(int);
+    callback display_arm_sleep_requested();
+    callback display_confirm_disarm();
+    callback display_retry_failed_brightness();
+    callback display_discard_failed_brightness();
     callback display_orientation_changed(int);
     callback one_shot_charge_requested();
     callback ac_automation_changed(bool, int);
@@ -380,9 +405,14 @@ export component AppWindow inherits Window {
                             refresh-high: root.refresh_high;
                             display-volume: root.display_volume;
                             display-muted: root.display_muted;
+                            display-ddc-audio: root.display_ddc_audio;
+                            system-audio-available: root.system_audio_available;
+                            system-volume: root.system_volume;
+                            system-muted: root.system_muted;
                             display-color-preset: root.display_color_preset;
                             set-display-volume(v) => { root.display_volume_changed(v); }
                             toggle-display-mute(m) => { root.display_mute_toggled(m); }
+                            toggle-system-mute(m) => { root.system_mute_toggled(m); }
                             set-display-color-preset(p) => { root.display_color_preset_changed(p); }
                             apply-builtin-brightness(value) => { root.tuning_requested(TuningAction.builtin-brightness, value); }
                             draft-edited(kind) => { root.draft_edited(kind); }
@@ -507,18 +537,28 @@ export component AppWindow inherits Window {
                             display_mirrored: root.display_mirrored;
                             display_ddc_available: root.display_ddc_available;
                             display_ddc_audio: root.display_ddc_audio;
+                            display_ddc_audio_known: root.display_ddc_audio_known;
                             display_brightness: root.display_brightness;
+                            failed_brightness_draft: root.display_failed_brightness_draft;
                             refresh_current: root.refresh_current;
                             refresh_low: root.refresh_low;
                             refresh_mid: root.refresh_mid;
                             refresh_high: root.refresh_high;
                             display_contrast: root.display_contrast;
+                            display_contrast_supported: root.display_contrast_supported;
                             display_color_preset: root.display_color_preset;
                             display_rgb_r: root.display_rgb_r;
                             display_rgb_g: root.display_rgb_g;
                             display_rgb_b: root.display_rgb_b;
+                            display_rgb_supported: root.display_rgb_supported;
+                            display_rgb_r_supported: root.display_rgb_r_supported;
+                            display_rgb_g_supported: root.display_rgb_g_supported;
+                            display_rgb_b_supported: root.display_rgb_b_supported;
                             display_volume: root.display_volume;
                             display_muted: root.display_muted;
+                            system_audio_available: root.system_audio_available;
+                            system_volume: root.system_volume;
+                            system_muted: root.system_muted;
                             external_display_count: root.external_display_count;
                             selected_external_index: root.selected_external_index;
                             selected_external_connector: root.selected_external_connector;
@@ -529,14 +569,21 @@ export component AppWindow inherits Window {
                             display_input_codes: root.display_input_codes;
                             display_input_labels: root.display_input_labels;
                             display_input_current: root.display_input_current;
+                            display_input_supported: root.display_input_supported;
                             display_scaling_codes: root.display_scaling_codes;
                             display_scaling_labels: root.display_scaling_labels;
                             display_scaling_current: root.display_scaling_current;
+                            display_standby_supported: root.display_standby_supported;
+                            input_armed: root.display_input_armed;
+                            sleep_armed: root.display_sleep_armed;
+                            pending_input_label: root.display_pending_input_label;
                             busy: root.busy;
                             apply_builtin_brightness(v) => { root.tuning_requested(TuningAction.builtin-brightness, v); }
                             draft_edited(kind) => { root.draft_edited(kind); }
                             apply_builtin_refresh(hz) => { root.tuning_requested(TuningAction.builtin-refresh, hz); }
                             apply_brightness(v) => { root.tuning_requested(TuningAction.display-brightness, v); }
+                            retry_failed_brightness() => { root.display_retry_failed_brightness(); }
+                            discard_failed_brightness() => { root.display_discard_failed_brightness(); }
                             apply_refresh(hz) => { root.tuning_requested(TuningAction.display-refresh, hz); }
                             auto_refresh_toggled(en) => { root.auto_refresh_toggled(en); }
                             overdrive_changed(en) => { root.overdrive_changed(en); }
@@ -548,11 +595,15 @@ export component AppWindow inherits Window {
                             display_color_preset_changed(p) => { root.display_color_preset_changed(p); }
                             display_color_preset_raw_changed(c) => { root.display_color_preset_raw_changed(c); }
                             display_rgb_changed(r, g, b) => { root.display_rgb_changed(r, g, b); }
-                            display_input_changed(c) => { root.display_input_changed(c); }
+                            display_rgb_channel_changed(ch, v) => { root.display_rgb_channel_changed(ch, v); }
+                            arm_or_confirm_input(c) => { root.display_arm_input_requested(c); }
+                            arm_or_confirm_sleep() => { root.display_arm_sleep_requested(); }
+                            disarm_confirm() => { root.display_confirm_disarm(); }
                             display_scaling_changed(c) => { root.display_scaling_changed(c); }
                             display_volume_changed(v) => { root.display_volume_changed(v); }
                             display_mute_toggled(m) => { root.display_mute_toggled(m); }
-                            display_sleep_requested() => { root.display_sleep_requested(); }
+                            system_volume_changed(v) => { root.system_volume_changed(v); }
+                            system_mute_toggled(m) => { root.system_mute_toggled(m); }
                             display_orientation_changed(o) => { root.display_orientation_changed(o); }
                         }
 

@@ -197,6 +197,7 @@ pub(crate) fn topology_from_mutter_state(state: &CurrentState) -> TopologySnapsh
     let dual = dual_plan(state);
     let to_monitor = |t: &DisplayTarget<'_>| TopologyMonitor {
         connector: t.connector.clone(),
+        drm_device: None,
         display_name: t.display_name.clone(),
         is_builtin: t.is_builtin,
         hint: t.hint.clone(),

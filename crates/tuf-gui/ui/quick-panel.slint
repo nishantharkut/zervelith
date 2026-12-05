@@ -35,9 +35,13 @@ export component QuickPanel inherits VerticalLayout {
     in property <int> refresh-low: -1;
     in property <int> refresh-mid: -1;
     in property <int> refresh-high: -1;
-    in property <int> display-volume: 100;
+    in property <int> display-volume: -1;
     in property <bool> display-muted: false;
-    in property <int> display-color-preset: 0;
+    in property <bool> display-ddc-audio: false;
+    in property <bool> system-audio-available: false;
+    in property <int> system-volume: -1;
+    in property <bool> system-muted: false;
+    in property <int> display-color-preset: -1;
     in property <string> graphics;
     in property <string> cpu_temp;
     in property <string> cpu_fan;
@@ -69,6 +73,7 @@ export component QuickPanel inherits VerticalLayout {
     callback apply-refresh(int);
     callback set-display-volume(int);
     callback toggle-display-mute(bool);
+    callback toggle-system-mute(bool);
     callback set-display-color-preset(int);
     callback apply_limit(int);
     callback set_overdrive(bool);
@@ -395,10 +400,18 @@ export component QuickPanel inherits VerticalLayout {
                 }
                 SegmentButton {
                     horizontal-stretch: 1;
-                    text: root.display-muted ? "Muted" : "Mute Audio";
-                    active: root.display-muted;
-                    available: !root.busy;
-                    clicked => { root.toggle-display-mute(!root.display-muted); }
+                    text: root.display-ddc-audio
+                        ? (root.display-muted ? "Monitor Unmute" : "Mute Monitor")
+                        : (root.system-muted ? "System Unmute" : "Mute System");
+                    active: root.display-ddc-audio ? root.display-muted : root.system-muted;
+                    available: !root.busy && (root.display-ddc-audio || root.system-audio-available);
+                    clicked => {
+                        if root.display-ddc-audio {
+                            root.toggle-display-mute(!root.display-muted);
+                        } else {
+                            root.toggle-system-mute(!root.system-muted);
+                        }
+                    }
                 }
                 SegmentButton {
                     horizontal-stretch: 1;

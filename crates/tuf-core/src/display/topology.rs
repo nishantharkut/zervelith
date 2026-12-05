@@ -32,6 +32,7 @@ pub struct TopologyMode {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TopologyMonitor {
     pub connector: String,
+    pub drm_device: Option<String>,
     pub display_name: String,
     pub is_builtin: bool,
     pub hint: MonitorHint,

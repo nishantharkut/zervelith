@@ -185,6 +185,7 @@ pub fn parse_kscreen_json(json_str: &str) -> Result<TopologySnapshot> {
         let display_name = format_display_name(connector, None, "", "", is_builtin);
         let mon = TopologyMonitor {
             connector: connector.to_string(),
+            drm_device: None,
             display_name,
             is_builtin,
             hint: MonitorHint::default(),
