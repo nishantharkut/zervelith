@@ -1,7 +1,6 @@
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 #[cfg(test)]
@@ -32,18 +31,103 @@ impl RefreshKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActionOutcome {
     Done,
     Profile(Profile),
     Brightness(i32),
     BuiltinBrightness(i32),
+    PartiallyApplied {
+        detail: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutcomeState {
+    Confirmed,
+    PartiallyApplied,
+    RejectedBeforeWrite,
+    OutcomeUnknown,
+}
+
+impl OutcomeState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Confirmed => "confirmed",
+            Self::PartiallyApplied => "partial",
+            Self::RejectedBeforeWrite => "rejected",
+            Self::OutcomeUnknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActionTarget {
+    Global,
+    Profile(u32),
+    BuiltinDisplay,
+    ExternalMonitor(String),
+    LinkedDisplays,
+    Keyboard,
+    Battery,
+}
+
+impl ActionTarget {
+    pub fn as_label(&self) -> String {
+        match self {
+            Self::Global => "system".into(),
+            Self::Profile(p) => format!("profile:{p}"),
+            Self::BuiltinDisplay => "builtin".into(),
+            Self::ExternalMonitor(conn) => format!("monitor:{conn}"),
+            Self::LinkedDisplays => "linked-displays".into(),
+            Self::Keyboard => "keyboard".into(),
+            Self::Battery => "battery".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum PropKey {
+    BuiltinBrightness,
+    BuiltinRefresh,
+    LinkedBrightness,
+    DisplayBrightness(Option<String>),
+    DisplayRefresh(Option<String>),
+    DisplayContrast(Option<String>),
+    DisplayColorPreset(Option<String>),
+    DisplayRgb(Option<String>),
+    DisplayInput(Option<String>),
+    DisplayScaling(Option<String>),
+    DisplayOrientation(Option<String>),
+    DisplayVolume,
+    DisplayMute,
+    Profile,
+    ChargeLimit,
+    FanCurves(u32),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionResultReport {
+    pub sequence: u64,
+    pub target: ActionTarget,
+    pub state: OutcomeState,
+    pub label: &'static str,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RequestState {
+    Queued,
+    Started,
+    TimedOutAfterStart,
+    Finished(Result<ActionOutcome, String>),
+    Expired,
 }
 
 struct QueuedAction {
     action: Action,
-    reply: Option<SyncSender<Result<ActionOutcome, String>>>,
-    request: Option<Arc<()>>,
+    sequence: u64,
+    request_id: Option<u64>,
     deadline: Option<Instant>,
 }
 
@@ -56,10 +140,28 @@ enum WorkItem {
 #[derive(Default)]
 struct QueueState {
     shutdown: bool,
+    next_request_id: u64,
+    next_sequence: u64,
     actions: VecDeque<QueuedAction>,
+    requests: HashMap<u64, RequestState>,
+    latest_prop_seq: HashMap<PropKey, u64>,
+    draft_prop_seq: HashMap<PropKey, u64>,
     pending_refresh: Option<RefreshKind>,
     refresh_in_flight: Option<RefreshKind>,
     action_in_flight: bool,
+    resync_before_next_action: bool,
+}
+
+impl QueueState {
+    fn remove_queued_request(&mut self, request_id: u64) {
+        if let Some(pos) = self
+            .actions
+            .iter()
+            .position(|item| item.request_id == Some(request_id))
+        {
+            self.actions.remove(pos);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -227,7 +329,68 @@ impl HardwareQueue {
     }
 
     pub fn enqueue_action(&self, action: Action) -> Result<(), &'static str> {
-        self.push_action(action, None, None, None)
+        self.push_action(action, None, None).map(|_| ())
+    }
+
+    pub fn mark_draft_edited(&self, prop: PropKey) -> u64 {
+        let mut state = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.next_sequence += 1;
+        let seq = state.next_sequence;
+        state.draft_prop_seq.insert(prop, seq);
+        seq
+    }
+
+    pub fn current_sequence(&self) -> u64 {
+        self.inner
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .next_sequence
+    }
+
+    pub fn can_apply_prop_at(&self, prop: &PropKey, seq: u64) -> bool {
+        let state = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+        let newer_action = state
+            .latest_prop_seq
+            .get(prop)
+            .is_some_and(|&latest| latest > seq);
+        let newer_draft = state
+            .draft_prop_seq
+            .get(prop)
+            .is_some_and(|&draft| draft > seq);
+        !newer_action && !newer_draft
+    }
+
+    pub fn is_latest_for_ui(&self, action: &Action, seq: u64) -> bool {
+        let Some(prop) = action.prop_key() else {
+            return true;
+        };
+        self.can_apply_prop_at(&prop, seq)
+    }
+
+    #[cfg(test)]
+    fn push_tracked_action(
+        &self,
+        action: Action,
+        deadline: Option<Instant>,
+    ) -> Result<u64, &'static str> {
+        let mut state = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.next_request_id += 1;
+        let req_id = state.next_request_id;
+        drop(state);
+        self.push_action(action, Some(req_id), deadline)?;
+        Ok(req_id)
+    }
+
+    #[cfg(test)]
+    fn request_state_for_test(&self, req_id: u64) -> Option<RequestState> {
+        self.inner
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .requests
+            .get(&req_id)
+            .cloned()
     }
 
     pub fn execute_blocking(
@@ -235,51 +398,107 @@ impl HardwareQueue {
         action: Action,
         timeout: Duration,
     ) -> Result<ActionOutcome, String> {
-        let (tx, rx) = sync_channel(1);
-        let request = Arc::new(());
-        self.push_action(
+        let deadline = Instant::now().checked_add(timeout);
+        if matches!(action, Action::Refresh) {
+            return if self.request_full_refresh() {
+                Ok(ActionOutcome::Done)
+            } else {
+                Err("hardware worker is shutting down".into())
+            };
+        }
+
+        let (lock, cvar) = &*self.inner;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if state.shutdown {
+            return Err("hardware worker is shutting down".into());
+        }
+        if state.actions.len() >= MAX_QUEUED_ACTIONS {
+            return Err("hardware worker queue is full".into());
+        }
+        state.next_request_id += 1;
+        let req_id = state.next_request_id;
+        state.next_sequence += 1;
+        let seq = state.next_sequence;
+        if let Some(prop) = action.prop_key() {
+            state.latest_prop_seq.insert(prop, seq);
+        }
+        state.requests.insert(req_id, RequestState::Queued);
+        state.actions.push_back(QueuedAction {
             action,
-            Some(tx),
-            Some(request.clone()),
-            Instant::now().checked_add(timeout),
-        )
-            .map_err(|err| err.to_string())?;
-        match rx.recv_timeout(timeout) {
-            Ok(result) => result,
-            Err(RecvTimeoutError::Timeout) => {
-                let mut state = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(index) = state.actions.iter().position(|item| {
-                    item.request.as_ref().is_some_and(|queued| Arc::ptr_eq(queued, &request))
-                }) {
-                    state.actions.remove(index);
-                    Err("Hardware request expired before execution".into())
-                } else {
-                    match rx.try_recv() {
-                        Ok(result) => result,
-                        Err(TryRecvError::Disconnected) => Err("Hardware worker stopped".into()),
-                        Err(TryRecvError::Empty) => {
-                            Err("Hardware request started but its outcome is unknown".into())
-                        }
+            sequence: seq,
+            request_id: Some(req_id),
+            deadline,
+        });
+        cvar.notify_all();
+
+        loop {
+            match state.requests.get(&req_id) {
+                Some(RequestState::Finished(_)) => {
+                    let Some(RequestState::Finished(result)) = state.requests.remove(&req_id) else {
+                        unreachable!();
+                    };
+                    return result;
+                }
+                Some(RequestState::Expired) => {
+                    state.requests.remove(&req_id);
+                    return Err("Hardware request expired before execution".into());
+                }
+                Some(RequestState::Queued) => {
+                    if state.shutdown {
+                        state.remove_queued_request(req_id);
+                        state.requests.remove(&req_id);
+                        return Err("Hardware worker stopped".into());
+                    }
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        state.remove_queued_request(req_id);
+                        state.requests.remove(&req_id);
+                        return Err("Hardware request expired before execution".into());
                     }
                 }
+                Some(RequestState::Started) => {
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        state
+                            .requests
+                            .insert(req_id, RequestState::TimedOutAfterStart);
+                        state.resync_before_next_action = true;
+                        state.pending_refresh = Some(
+                            state
+                                .pending_refresh
+                                .map_or(RefreshKind::Full, |k| k.merge(RefreshKind::Full)),
+                        );
+                        return Err("Hardware request started but its outcome is unknown".into());
+                    }
+                }
+                Some(RequestState::TimedOutAfterStart) | None => {
+                    return Err("Hardware worker stopped".into());
+                }
             }
-            Err(RecvTimeoutError::Disconnected) => Err("Hardware worker stopped".into()),
+
+            state = match deadline {
+                Some(d) => {
+                    let remaining = d.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        continue;
+                    }
+                    let (guard, _) = cvar
+                        .wait_timeout(state, remaining)
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard
+                }
+                None => cvar.wait(state).unwrap_or_else(|e| e.into_inner()),
+            };
         }
     }
 
     fn push_action(
         &self,
         action: Action,
-        reply: Option<SyncSender<Result<ActionOutcome, String>>>,
-        request: Option<Arc<()>>,
+        request_id: Option<u64>,
         deadline: Option<Instant>,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(Option<u64>, u64), &'static str> {
         if matches!(action, Action::Refresh) {
             return if self.request_full_refresh() {
-                if let Some(tx) = reply {
-                    let _ = tx.send(Ok(ActionOutcome::Done));
-                }
-                Ok(())
+                Ok((None, 0))
             } else {
                 Err("hardware worker is shutting down")
             };
@@ -290,28 +509,42 @@ impl HardwareQueue {
         if state.shutdown {
             return Err("hardware worker is shutting down");
         }
-        if reply.is_none() {
+        state.next_sequence += 1;
+        let seq = state.next_sequence;
+        if let Some(prop) = action.prop_key() {
+            state.latest_prop_seq.insert(prop, seq);
+        }
+        if request_id.is_none() {
             if let Some(key) = action.coalesce_key() {
                 if let Some(slot) = state.actions.back_mut().filter(|item| {
-                    item.reply.is_none() && item.action.coalesce_key().as_ref() == Some(&key)
+                    item.request_id.is_none() && item.action.coalesce_key().as_ref() == Some(&key)
                 }) {
                     slot.action = action;
-                    cvar.notify_one();
-                    return Ok(());
+                    slot.sequence = seq;
+                    cvar.notify_all();
+                    return Ok((None, seq));
                 }
             }
         }
         if state.actions.len() >= MAX_QUEUED_ACTIONS {
             return Err("hardware worker queue is full");
         }
+        let assigned_id = if request_id.is_some() {
+            request_id
+        } else {
+            None
+        };
+        if let Some(id) = assigned_id {
+            state.requests.insert(id, RequestState::Queued);
+        }
         state.actions.push_back(QueuedAction {
             action,
-            reply,
-            request,
+            sequence: seq,
+            request_id: assigned_id,
             deadline,
         });
-        cvar.notify_one();
-        Ok(())
+        cvar.notify_all();
+        Ok((assigned_id, seq))
     }
 
     pub fn request_full_refresh(&self) -> bool {
@@ -368,7 +601,14 @@ impl HardwareQueue {
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
         state.shutdown = true;
         state.pending_refresh = None;
-        state.actions.clear();
+        let drained: Vec<_> = state.actions.drain(..).collect();
+        for item in drained {
+            if let Some(id) = item.request_id {
+                state
+                    .requests
+                    .insert(id, RequestState::Finished(Err("Hardware worker stopped".into())));
+            }
+        }
         cvar.notify_all();
     }
 
@@ -378,7 +618,25 @@ impl HardwareQueue {
         state.shutdown = true;
         state.pending_refresh = None;
         state.refresh_in_flight = None;
-        state.actions.clear();
+        state.action_in_flight = false;
+        let drained: Vec<_> = state.actions.drain(..).collect();
+        for item in drained {
+            if let Some(id) = item.request_id {
+                state
+                    .requests
+                    .insert(id, RequestState::Finished(Err("Hardware worker stopped".into())));
+            }
+        }
+        let started_ids: Vec<u64> = state
+            .requests
+            .iter()
+            .filter_map(|(&id, req)| matches!(req, RequestState::Started).then_some(id))
+            .collect();
+        for id in started_ids {
+            state
+                .requests
+                .insert(id, RequestState::Finished(Err("Hardware worker stopped".into())));
+        }
         cvar.notify_all();
     }
 
@@ -386,20 +644,42 @@ impl HardwareQueue {
         let (lock, cvar) = &*self.inner;
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if let Some(action) = state.actions.pop_front() {
-                if action.deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                    if let Some(reply) = action.reply {
-                        let _ = reply.send(Err("Hardware request expired before execution".into()));
+            if state.shutdown {
+                return WorkItem::Shutdown;
+            }
+            while let Some(front) = state.actions.front() {
+                if front
+                    .deadline
+                    .is_some_and(|deadline| Instant::now() >= deadline)
+                {
+                    let expired = state.actions.pop_front().unwrap();
+                    if let Some(id) = expired.request_id {
+                        state.requests.insert(id, RequestState::Expired);
+                        cvar.notify_all();
                     }
-                    continue;
+                } else {
+                    break;
+                }
+            }
+            if state.resync_before_next_action && !state.actions.is_empty() {
+                state.resync_before_next_action = false;
+                let kind = state
+                    .pending_refresh
+                    .take()
+                    .map_or(RefreshKind::Full, |k| k.merge(RefreshKind::Full));
+                state.refresh_in_flight = Some(kind);
+                return WorkItem::Refresh(kind);
+            }
+            if let Some(action) = state.actions.pop_front() {
+                if let Some(id) = action.request_id {
+                    state.requests.insert(id, RequestState::Started);
+                    cvar.notify_all();
                 }
                 state.action_in_flight = true;
                 return WorkItem::Action(action);
             }
-            if state.shutdown {
-                return WorkItem::Shutdown;
-            }
             if let Some(kind) = state.pending_refresh.take() {
+                state.resync_before_next_action = false;
                 state.refresh_in_flight = Some(kind);
                 return WorkItem::Refresh(kind);
             }
@@ -407,21 +687,42 @@ impl HardwareQueue {
         }
     }
 
-    fn finish_action(
-        &self,
-        reply: Option<SyncSender<Result<ActionOutcome, String>>>,
-        result: Result<ActionOutcome, String>,
-    ) {
-        let mut state = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+    fn finish_action(&self, request_id: Option<u64>, result: Result<ActionOutcome, String>) {
+        let (lock, cvar) = &*self.inner;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
         state.action_in_flight = false;
-        if let Some(reply) = reply {
-            let _ = reply.send(result);
+        if let Some(id) = request_id {
+            match state.requests.get(&id) {
+                Some(RequestState::TimedOutAfterStart) => {
+                    state.requests.remove(&id);
+                    state.pending_refresh = Some(
+                        state
+                            .pending_refresh
+                            .map_or(RefreshKind::Full, |k| k.merge(RefreshKind::Full)),
+                    );
+                }
+                Some(_) => {
+                    state.requests.insert(id, RequestState::Finished(result));
+                }
+                None => {}
+            }
         }
+        cvar.notify_all();
     }
 
     fn finish_refresh(&self) {
         let state = &mut *self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
         state.refresh_in_flight = None;
+    }
+
+    #[cfg(test)]
+    fn queued_len_for_test(&self) -> usize {
+        self.inner
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .actions
+            .len()
     }
 
     #[cfg(test)]
@@ -530,6 +831,10 @@ pub enum Action {
 }
 
 impl Action {
+    pub(crate) fn is_coalescable(&self) -> bool {
+        self.coalesce_key().is_some()
+    }
+
     fn coalesce_key(&self) -> Option<CoalesceKey> {
         match self {
             Self::BuiltinBrightness(_) => Some(CoalesceKey::BuiltinBrightness),
@@ -615,6 +920,81 @@ impl Action {
             Self::Brightness(level) => client.set_kbd_brightness(*level),
             Self::AuraMode(mode) => client.set_aura_mode(*mode),
             Self::AuraColor(color) => client.set_aura_color(*color),
+        }
+    }
+
+    fn target(&self) -> ActionTarget {
+        match self {
+            Self::Refresh | Self::CycleProfile | Self::Profile(_) => ActionTarget::Global,
+            Self::FanPreset(p, _)
+            | Self::ApplyFanCurves { profile: p, .. }
+            | Self::ResetFanCurves(p) => ActionTarget::Profile(*p),
+            Self::StepLaptopBrightness(_)
+            | Self::BuiltinBrightness(_)
+            | Self::BuiltinRefresh(_)
+            | Self::PanelOverdrive(_) => ActionTarget::BuiltinDisplay,
+            Self::LinkedBrightness(_) => ActionTarget::LinkedDisplays,
+            Self::StepMonitorBrightness(_) => ActionTarget::ExternalMonitor("primary".into()),
+            Self::DisplayBrightness { connector, .. }
+            | Self::DisplayRefresh { connector, .. }
+            | Self::DisplayContrast { connector, .. }
+            | Self::DisplayColorPreset { connector, .. }
+            | Self::DisplayColorPresetRaw { connector, .. }
+            | Self::DisplayRgb { connector, .. }
+            | Self::DisplayInput { connector, .. }
+            | Self::DisplayScaling { connector, .. }
+            | Self::DisplaySleep { connector }
+            | Self::DisplayOrientation { connector, .. } => ActionTarget::ExternalMonitor(
+                connector.clone().unwrap_or_else(|| "primary".into()),
+            ),
+            Self::DisplayVolume(_) | Self::DisplayMute(_) => ActionTarget::Global,
+            Self::ChargeLimit(_)
+            | Self::OneShotCharge
+            | Self::AcAutomation(_, _)
+            | Self::BatteryAutomation(_, _)
+            | Self::DisableNvidiaOnBattery(_) => ActionTarget::Battery,
+            Self::Brightness(_) | Self::AuraMode(_) | Self::AuraColor(_) => ActionTarget::Keyboard,
+            Self::LinkedEpp(_)
+            | Self::GpuMode(_)
+            | Self::CancelGpu
+            | Self::CpuTuning(_)
+            | Self::CpuLimit(_)
+            | Self::SpptLimit(_)
+            | Self::FpptLimit(_)
+            | Self::GpuTemperature(_)
+            | Self::NvBoost(_) => ActionTarget::Global,
+        }
+    }
+
+    fn prop_key(&self) -> Option<PropKey> {
+        match self {
+            Self::BuiltinBrightness(_) | Self::StepLaptopBrightness(_) => {
+                Some(PropKey::BuiltinBrightness)
+            }
+            Self::BuiltinRefresh(_) => Some(PropKey::BuiltinRefresh),
+            Self::LinkedBrightness(_) => Some(PropKey::LinkedBrightness),
+            Self::DisplayBrightness { connector, .. } => {
+                Some(PropKey::DisplayBrightness(connector.clone()))
+            }
+            Self::StepMonitorBrightness(_) => Some(PropKey::DisplayBrightness(None)),
+            Self::DisplayRefresh { connector, .. } => Some(PropKey::DisplayRefresh(connector.clone())),
+            Self::DisplayContrast { connector, .. } => Some(PropKey::DisplayContrast(connector.clone())),
+            Self::DisplayColorPreset { connector, .. }
+            | Self::DisplayColorPresetRaw { connector, .. } => {
+                Some(PropKey::DisplayColorPreset(connector.clone()))
+            }
+            Self::DisplayRgb { connector, .. } => Some(PropKey::DisplayRgb(connector.clone())),
+            Self::DisplayInput { connector, .. } => Some(PropKey::DisplayInput(connector.clone())),
+            Self::DisplayScaling { connector, .. } => Some(PropKey::DisplayScaling(connector.clone())),
+            Self::DisplayOrientation { connector, .. } => {
+                Some(PropKey::DisplayOrientation(connector.clone()))
+            }
+            Self::DisplayVolume(_) => Some(PropKey::DisplayVolume),
+            Self::DisplayMute(_) => Some(PropKey::DisplayMute),
+            Self::Profile(_) | Self::CycleProfile => Some(PropKey::Profile),
+            Self::ChargeLimit(_) => Some(PropKey::ChargeLimit),
+            Self::ApplyFanCurves { profile, .. } => Some(PropKey::FanCurves(*profile)),
+            _ => None,
         }
     }
 
@@ -1234,10 +1614,15 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
     loop {
         let result = match queue.next_work() {
             WorkItem::Shutdown => break,
-            WorkItem::Action(QueuedAction { action, reply, .. }) => {
+            WorkItem::Action(QueuedAction {
+                action,
+                sequence,
+                request_id,
+                ..
+            }) => {
                 let label = action.label().unwrap_or("Hardware change");
                 let mut outcome = ActionOutcome::Done;
-                let mut linked_result: Option<(Option<i32>, Vec<(String, i32)>)> = None;
+                let mut linked_result: Option<(Option<i32>, Vec<(String, i32)>, Vec<String>)> = None;
                 let result = match &action {
                     Action::CycleProfile => {
                         match connect(&mut client).and_then(|c| c.cycle_profile()) {
@@ -1290,6 +1675,14 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                     Action::LinkedBrightness(value) => {
                         match apply_linked_brightness(&queue, &mut display, *value) {
                             Ok(updated) => {
+                                if !updated.2.is_empty() {
+                                    outcome = ActionOutcome::PartiallyApplied {
+                                        detail: format!(
+                                            "Linked brightness partially applied ({})",
+                                            updated.2.join("; ")
+                                        ),
+                                    };
+                                }
                                 linked_result = Some(updated);
                                 Ok(())
                             }
@@ -1359,85 +1752,40 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                     _ => connect(&mut client).and_then(|client| action.apply(client)),
                 };
                 if result.is_ok() {
-                    if let Some((_, ref updated_externals)) = linked_result {
+                    if let Some((_, ref updated_externals, _)) = linked_result {
                         for (conn, hw_val) in updated_externals {
                             queue.update_cached_external(Some(conn.as_str()), |ext| {
                                 ext.brightness = Some(*hw_val);
                             });
                         }
                     } else {
-                        update_display_cache_after_action(&queue, &action, outcome);
+                        update_display_cache_after_action(&queue, &action, &outcome);
                     }
                 }
+                let report = build_action_report(
+                    sequence,
+                    &action,
+                    &outcome,
+                    result.as_ref().err(),
+                    matches!(queue.topology_backend(), "GNOME Mutter" | "mutter"),
+                );
                 let reply_payload = match &result {
-                    Ok(()) => Ok(outcome),
+                    Ok(()) => Ok(outcome.clone()),
                     Err(error) => Err(format!("{label} could not be confirmed. {error}")),
                 };
-                queue.finish_action(reply, reply_payload);
+                queue.finish_action(request_id, reply_payload);
                 let queue_for_ui = queue.clone();
-                let is_mutter = matches!(queue.topology_backend(), "GNOME Mutter" | "mutter");
                 ui.upgrade_in_event_loop(move |app| {
                     let succeeded = result.is_ok();
-                    let status = match result {
-                        Ok(()) => {
-                            action.show_confirmed_value(&app);
-                            if let Some((builtin_pct, _)) = linked_result {
-                                if let Some(b) = builtin_pct {
-                                    app.set_builtin_brightness(b);
-                                }
-                                let settings = queue_for_ui.settings_snapshot();
-                                let cache = queue_for_ui
-                                    .display_cache
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner());
-                                apply_display_cache_to_ui(&app, &cache, &settings);
-                            }
-                            match outcome {
-                                ActionOutcome::Profile(profile) => {
-                                    app.set_profile(profile.as_str().into());
-                                    app.set_profile_id(profile as i32);
-                                }
-                                ActionOutcome::Brightness(pct) => {
-                                    if app.get_selected_external_index() <= 0 {
-                                        let floor = queue_for_ui.monitor_floor_for(None);
-                                        app.set_display_brightness(controls::ddc_to_ui_brightness(
-                                            pct, floor,
-                                        ));
-                                    }
-                                }
-                                ActionOutcome::BuiltinBrightness(pct) => {
-                                    app.set_builtin_brightness(pct);
-                                }
-                                ActionOutcome::Done => {}
-                            }
-                            app.set_status_error(false);
-                            if matches!(action, Action::GpuMode(_)) {
-                                "GPU change queued. Restart required.".into()
-                            } else if matches!(
-                                action,
-                                Action::DisplayRefresh { .. } | Action::BuiltinRefresh(_)
-                            ) {
-                                if is_mutter {
-                                    "Confirm the refresh rate in GNOME's dialog.".into()
-                                } else {
-                                    "Refresh rate applied.".into()
-                                }
-                            } else if let ActionOutcome::Profile(profile) = outcome {
-                                format!("Operating mode: {}", profile.as_str())
-                            } else if let ActionOutcome::Brightness(pct) = outcome {
-                                format!("Monitor brightness {pct}%")
-                            } else if let ActionOutcome::BuiltinBrightness(pct) = outcome {
-                                format!("Laptop brightness {pct}%")
-                            } else {
-                                format!("{label} confirmed")
-                            }
-                        }
-                        Err(error) => {
-                            app.set_status_error(true);
-                            format!("{label} could not be confirmed. {error}")
-                        }
-                    };
-                    app.set_status(status.into());
+                    apply_action_result_to_ui(
+                        &app,
+                        &queue_for_ui,
+                        &action,
+                        sequence,
+                        &outcome,
+                        linked_result.as_ref().and_then(|(b, _, _)| *b),
+                        &report,
+                    );
                     if !queue_for_ui.has_pending_actions() {
                         app.set_busy(false);
                     }
@@ -1477,6 +1825,7 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                 })
             }
             WorkItem::Refresh(kind) => {
+                let refresh_seq = queue.current_sequence();
                 let force_ddc = matches!(kind, RefreshKind::Full);
                 let disp_result =
                     display_client(&mut display).and_then(|d| d.snapshot(force_ddc));
@@ -1554,16 +1903,33 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                             .display_cache
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
+                        let selected = cache.selected_connector.clone();
+                        let preserve_builtin_bri = !queue_for_ui
+                            .can_apply_prop_at(&PropKey::BuiltinBrightness, refresh_seq);
+                        let preserve_ext_bri = !queue_for_ui
+                            .can_apply_prop_at(&PropKey::DisplayBrightness(selected), refresh_seq);
+                        let prev_builtin_bri = app.get_builtin_brightness();
+                        let prev_ext_bri = app.get_display_brightness();
                         snapshot.display(&app, &cache, &settings);
+                        if preserve_builtin_bri && prev_builtin_bri >= 0 {
+                            app.set_builtin_brightness(prev_builtin_bri);
+                        }
+                        if preserve_ext_bri && prev_ext_bri >= 0 {
+                            app.set_display_brightness(prev_ext_bri);
+                        }
                     }
                     if let Some(notice) = auto_refresh_notice {
                         match notice {
                             Ok(msg) if !app.get_status_error() => {
+                                app.set_action_outcome_state("confirmed".into());
+                                app.set_action_outcome_target("builtin".into());
                                 app.set_status(msg.into());
                             }
                             Ok(_) => {}
                             Err(msg) => {
                                 app.set_status_error(true);
+                                app.set_action_outcome_state("unknown".into());
+                                app.set_action_outcome_target("builtin".into());
                                 app.set_status(msg.into());
                             }
                         }
@@ -1600,7 +1966,7 @@ fn apply_linked_brightness(
     queue: &HardwareQueue,
     display: &mut Option<DisplayClient>,
     value: i32,
-) -> zbus::Result<(Option<i32>, Vec<(String, i32)>)> {
+) -> zbus::Result<(Option<i32>, Vec<(String, i32)>, Vec<String>)> {
     let settings = queue.settings_snapshot();
     let externals: Vec<(String, String, bool)> = {
         let cache = queue.display_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -1614,9 +1980,13 @@ fn apply_linked_brightness(
     let builtin_pct = value.clamp(5, 100);
     let mut builtin_ok = None;
     let mut last_err = None;
+    let mut failures = Vec::new();
     match client.set_builtin_brightness(builtin_pct) {
         Ok(()) => builtin_ok = Some(builtin_pct),
-        Err(err) => last_err = Some(err),
+        Err(err) => {
+            failures.push(format!("laptop: {err}"));
+            last_err = Some(err);
+        }
     }
 
     let mut updated_externals = Vec::new();
@@ -1633,7 +2003,10 @@ fn apply_linked_brightness(
         let hw_val = controls::ui_brightness_to_ddc(value, floor);
         match client.set_external_brightness_for(Some(&conn), hw_val) {
             Ok(()) => updated_externals.push((conn, hw_val)),
-            Err(err) => last_err = Some(err),
+            Err(err) => {
+                failures.push(format!("{conn}: {err}"));
+                last_err = Some(err);
+            }
         }
     }
 
@@ -1642,7 +2015,165 @@ fn apply_linked_brightness(
             zbus::Error::Failure("No controllable display available for linked brightness".into())
         }));
     }
-    Ok((builtin_ok, updated_externals))
+    Ok((builtin_ok, updated_externals, failures))
+}
+
+fn classify_error_outcome(error: &zbus::Error) -> OutcomeState {
+    if matches!(
+        error,
+        zbus::Error::FDO(fdo)
+            if matches!(fdo.as_ref(), zbus::fdo::Error::InvalidArgs(_))
+    ) {
+        return OutcomeState::RejectedBeforeWrite;
+    }
+    let msg = error.to_string();
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("unknown")
+        || lower.contains("could not be verified")
+        || lower.contains("could not be confirmed")
+        || lower.contains("timed out")
+        || lower.contains("no reply")
+    {
+        return OutcomeState::OutcomeUnknown;
+    }
+    if lower.contains("unavailable")
+        || lower.contains("unverified")
+        || lower.contains("inconsistent")
+        || lower.contains("restore default cpu limits")
+        || lower.contains("must include")
+        || lower.contains("must be")
+        || lower.contains("expired before execution")
+        || lower.contains("not supported")
+        || lower.contains("no matching")
+        || lower.contains("ambiguous")
+        || lower.contains("cancel or apply")
+        || lower.contains("switch to automatic")
+        || lower.contains("invalid")
+    {
+        return OutcomeState::RejectedBeforeWrite;
+    }
+    OutcomeState::OutcomeUnknown
+}
+
+fn build_action_report(
+    sequence: u64,
+    action: &Action,
+    outcome: &ActionOutcome,
+    error: Option<&zbus::Error>,
+    is_mutter: bool,
+) -> ActionResultReport {
+    let label = action.label().unwrap_or("Hardware change");
+    let target = action.target();
+    if let Some(err) = error {
+        let state = classify_error_outcome(err);
+        let prefix = match state {
+            OutcomeState::RejectedBeforeWrite => "rejected before write",
+            OutcomeState::OutcomeUnknown => "outcome unknown",
+            OutcomeState::PartiallyApplied => "partially applied",
+            OutcomeState::Confirmed => "confirmed",
+        };
+        return ActionResultReport {
+            sequence,
+            target,
+            state,
+            label,
+            message: format!("{label} {prefix}: {err}"),
+        };
+    }
+
+    if let ActionOutcome::PartiallyApplied { detail } = outcome {
+        return ActionResultReport {
+            sequence,
+            target,
+            state: OutcomeState::PartiallyApplied,
+            label,
+            message: detail.clone(),
+        };
+    }
+
+    let message = if matches!(action, Action::GpuMode(_)) {
+        "GPU change queued. Restart required.".into()
+    } else if matches!(
+        action,
+        Action::DisplayRefresh { .. } | Action::BuiltinRefresh(_)
+    ) {
+        if is_mutter {
+            "Confirm the refresh rate in GNOME's dialog.".into()
+        } else {
+            "Refresh rate applied.".into()
+        }
+    } else if let ActionOutcome::Profile(profile) = outcome {
+        format!("Operating mode: {}", profile.as_str())
+    } else if let ActionOutcome::Brightness(pct) = outcome {
+        format!("Monitor brightness {pct}%")
+    } else if let ActionOutcome::BuiltinBrightness(pct) = outcome {
+        format!("Laptop brightness {pct}%")
+    } else {
+        format!("{label} confirmed")
+    };
+
+    ActionResultReport {
+        sequence,
+        target,
+        state: OutcomeState::Confirmed,
+        label,
+        message,
+    }
+}
+
+fn apply_action_result_to_ui(
+    app: &AppWindow,
+    queue: &HardwareQueue,
+    action: &Action,
+    sequence: u64,
+    outcome: &ActionOutcome,
+    linked_builtin: Option<i32>,
+    report: &ActionResultReport,
+) {
+    let allow_ui_value_update = queue.is_latest_for_ui(action, sequence);
+    match report.state {
+        OutcomeState::Confirmed | OutcomeState::PartiallyApplied => {
+            if allow_ui_value_update {
+                action.show_confirmed_value(app);
+                if matches!(outcome, ActionOutcome::PartiallyApplied { .. })
+                    || linked_builtin.is_some()
+                {
+                    if let Some(b) = linked_builtin {
+                        app.set_builtin_brightness(b);
+                    }
+                    let settings = queue.settings_snapshot();
+                    let cache = queue
+                        .display_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    apply_display_cache_to_ui(app, &cache, &settings);
+                }
+                match outcome {
+                    ActionOutcome::Profile(profile) => {
+                        app.set_profile(profile.as_str().into());
+                        app.set_profile_id(*profile as i32);
+                    }
+                    ActionOutcome::Brightness(pct) => {
+                        if app.get_selected_external_index() <= 0 {
+                            let floor = queue.monitor_floor_for(None);
+                            app.set_display_brightness(controls::ddc_to_ui_brightness(*pct, floor));
+                        }
+                    }
+                    ActionOutcome::BuiltinBrightness(pct) => {
+                        app.set_builtin_brightness(*pct);
+                    }
+                    ActionOutcome::Done | ActionOutcome::PartiallyApplied { .. } => {}
+                }
+            }
+            app.set_status_error(matches!(report.state, OutcomeState::PartiallyApplied));
+        }
+        OutcomeState::RejectedBeforeWrite | OutcomeState::OutcomeUnknown => {
+            app.set_status_error(true);
+        }
+    }
+    app.set_action_outcome_state(report.state.as_str().into());
+    app.set_action_outcome_target(report.target.as_label().into());
+    app.set_status(report.message.clone().into());
 }
 
 fn auto_refresh_target(
@@ -1713,13 +2244,13 @@ fn merge_display_snapshot(
 fn update_display_cache_after_action(
     queue: &HardwareQueue,
     action: &Action,
-    outcome: ActionOutcome,
+    outcome: &ActionOutcome,
 ) {
     let connector = action.target_connector();
     match action {
         Action::StepMonitorBrightness(_) => {
             if let ActionOutcome::Brightness(pct) = outcome {
-                queue.update_cached_primary(|ext| ext.brightness = Some(pct));
+                queue.update_cached_primary(|ext| ext.brightness = Some(*pct));
             }
         }
         Action::DisplayBrightness { value, .. } => {
@@ -1936,42 +2467,47 @@ mod tests {
     #[test]
     fn expired_at_dequeue_is_rejected_without_starting() {
         let queue = HardwareQueue::new();
-        let (tx, rx) = sync_channel(1);
-        queue
-            .push_action(Action::CycleProfile, Some(tx), Some(Arc::new(())), Some(Instant::now()))
+        let req_id = queue
+            .push_tracked_action(Action::CycleProfile, Some(Instant::now()))
             .unwrap();
         queue.shutdown();
         // Shutdown cancels pending work even if the deadline has already elapsed.
-        assert!(rx.recv().is_err());
+        assert_eq!(
+            queue.request_state_for_test(req_id),
+            Some(RequestState::Finished(Err("Hardware worker stopped".into())))
+        );
         assert!(matches!(queue.next_work(), WorkItem::Shutdown));
 
         let queue = HardwareQueue::new();
-        let (tx, rx) = sync_channel(1);
-        queue
-            .push_action(Action::CycleProfile, Some(tx), Some(Arc::new(())), Some(Instant::now()))
+        let req_id = queue
+            .push_tracked_action(Action::CycleProfile, Some(Instant::now()))
             .unwrap();
         queue.request_full_refresh();
         assert!(matches!(queue.next_work(), WorkItem::Refresh(RefreshKind::Full)));
-        assert!(rx.recv().unwrap().unwrap_err().contains("expired"));
+        assert_eq!(
+            queue.request_state_for_test(req_id),
+            Some(RequestState::Expired)
+        );
     }
 
     #[test]
     fn started_timeout_reports_unknown_and_worker_can_finish() {
+        use std::sync::mpsc::sync_channel;
         let queue = HardwareQueue::new();
         let worker_queue = queue.clone();
         let (started_tx, started_rx) = sync_channel(1);
         let (release_tx, release_rx) = sync_channel(1);
         let worker = std::thread::spawn(move || {
-            let WorkItem::Action(QueuedAction { reply, .. }) = worker_queue.next_work() else {
+            let WorkItem::Action(QueuedAction { request_id, .. }) = worker_queue.next_work() else {
                 panic!("expected action")
             };
             started_tx.send(()).unwrap();
             release_rx.recv().unwrap();
-            worker_queue.finish_action(reply, Ok(ActionOutcome::Done));
+            worker_queue.finish_action(request_id, Ok(ActionOutcome::Done));
         });
         let caller_queue = queue.clone();
         let caller = std::thread::spawn(move || {
-            caller_queue.execute_blocking(Action::CycleProfile, Duration::from_millis(100))
+            caller_queue.execute_blocking(Action::CycleProfile, Duration::from_millis(80))
         });
         started_rx.recv().unwrap();
         assert!(queue.has_pending_actions());
@@ -1980,6 +2516,77 @@ mod tests {
         release_tx.send(()).unwrap();
         worker.join().unwrap();
         assert!(!queue.has_pending_actions());
+
+        // Subsequent non-idempotent action must see a Full refresh barrier before starting.
+        queue.enqueue_action(Action::CycleProfile).unwrap();
+        assert!(matches!(queue.next_work(), WorkItem::Refresh(RefreshKind::Full)));
+        assert!(matches!(queue.next_work(), WorkItem::Action(_)));
+    }
+
+    #[test]
+    fn finished_response_racing_deadline_returns_known_result() {
+        use std::sync::mpsc::sync_channel;
+        let queue = HardwareQueue::new();
+        let worker_queue = queue.clone();
+        let (started_tx, started_rx) = sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            let WorkItem::Action(QueuedAction { request_id, .. }) = worker_queue.next_work() else {
+                panic!("expected action")
+            };
+            started_tx.send(request_id).unwrap();
+        });
+        let caller_queue = queue.clone();
+        let caller = std::thread::spawn(move || {
+            caller_queue.execute_blocking(Action::CycleProfile, Duration::from_millis(25))
+        });
+        let req_id = started_rx.recv().unwrap();
+        worker.join().unwrap();
+        // Finish under queue lock right before or at deadline; caller must receive known outcome.
+        queue.finish_action(req_id, Ok(ActionOutcome::Profile(Profile::Performance)));
+        assert_eq!(
+            caller.join().unwrap(),
+            Ok(ActionOutcome::Profile(Profile::Performance))
+        );
+    }
+
+    #[test]
+    fn shutdown_cancels_queued_wakes_waiters_and_drains_active_call() {
+        use std::sync::mpsc::sync_channel;
+        let queue = HardwareQueue::new();
+        let worker_queue = queue.clone();
+        let (started_tx, started_rx) = sync_channel(1);
+        let (release_tx, release_rx) = sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            let WorkItem::Action(QueuedAction { request_id, .. }) = worker_queue.next_work() else {
+                panic!("expected active action")
+            };
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            worker_queue.finish_action(request_id, Ok(ActionOutcome::Done));
+            assert!(matches!(worker_queue.next_work(), WorkItem::Shutdown));
+        });
+        let q1 = queue.clone();
+        let active_caller = std::thread::spawn(move || {
+            q1.execute_blocking(Action::CycleProfile, Duration::from_secs(2))
+        });
+        started_rx.recv().unwrap();
+
+        let q2 = queue.clone();
+        let queued_caller = std::thread::spawn(move || {
+            q2.execute_blocking(Action::CancelGpu, Duration::from_secs(2))
+        });
+        while queue.queued_len_for_test() == 0 {
+            std::thread::yield_now();
+        }
+
+        queue.shutdown();
+        let queued_err = queued_caller.join().unwrap().unwrap_err();
+        assert!(queued_err.contains("stopped"));
+
+        // Active call still finishes cleanly and drains before worker observes Shutdown.
+        release_tx.send(()).unwrap();
+        assert_eq!(active_caller.join().unwrap(), Ok(ActionOutcome::Done));
+        worker.join().unwrap();
     }
 
     #[test]
@@ -2083,7 +2690,7 @@ mod tests {
         update_display_cache_after_action(
             &queue,
             &Action::StepMonitorBrightness(10),
-            ActionOutcome::Brightness(50),
+            &ActionOutcome::Brightness(50),
         );
 
         let cache = queue.display_cache.lock().unwrap();
@@ -2145,7 +2752,7 @@ mod tests {
     }
 
     #[test]
-    fn slider_coalescing_does_not_cross_input_switch() {
+    fn slider_coalescing_does_not_cross_barriers() {
         let queue = HardwareQueue::new();
         let brightness = |value| Action::DisplayBrightness {
             connector: Some("DP-1".into()),
@@ -2157,11 +2764,96 @@ mod tests {
             vcp: 0x11,
         }).unwrap();
         queue.enqueue_action(brightness(80)).unwrap();
+        queue.enqueue_action(Action::DisplaySleep {
+            connector: Some("DP-1".into()),
+        }).unwrap();
+        queue.enqueue_action(brightness(60)).unwrap();
+        queue.enqueue_action(Action::DisplayRefresh {
+            connector: Some("DP-1".into()),
+            value: 144,
+        }).unwrap();
+        queue.enqueue_action(brightness(40)).unwrap();
         let (actions, _) = queue.drain_test_state();
-        assert_eq!(actions.len(), 3);
+        assert_eq!(actions.len(), 7);
         assert!(matches!(actions[0], Action::DisplayBrightness { value: 20, .. }));
         assert!(matches!(actions[1], Action::DisplayInput { .. }));
         assert!(matches!(actions[2], Action::DisplayBrightness { value: 80, .. }));
+        assert!(matches!(actions[3], Action::DisplaySleep { .. }));
+        assert!(matches!(actions[4], Action::DisplayBrightness { value: 60, .. }));
+        assert!(matches!(actions[5], Action::DisplayRefresh { .. }));
+        assert!(matches!(actions[6], Action::DisplayBrightness { value: 40, .. }));
+    }
+
+    #[test]
+    fn older_operation_leaves_newer_draft_and_discovery_status_untouched() {
+        i_slint_backend_testing::init_no_event_loop();
+        let app = AppWindow::new().unwrap();
+        let queue = HardwareQueue::new();
+        app.set_selected_external_connector("DP-1".into());
+        app.set_status_summary_label("Mutter · 1/1 DDC".into());
+
+        // Enqueue older brightness 30, then user edits draft to 85 while older op is running.
+        let (_, seq) = queue
+            .push_action(
+                Action::DisplayBrightness {
+                    connector: Some("DP-1".into()),
+                    value: 30,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        app.set_display_brightness(85);
+        queue.mark_draft_edited(PropKey::DisplayBrightness(Some("DP-1".into())));
+
+        let action = Action::DisplayBrightness {
+            connector: Some("DP-1".into()),
+            value: 30,
+        };
+        let outcome = ActionOutcome::Done;
+        let report = build_action_report(seq, &action, &outcome, None, true);
+        apply_action_result_to_ui(&app, &queue, &action, seq, &outcome, None, &report);
+
+        assert_eq!(app.get_display_brightness(), 85);
+        assert_eq!(app.get_action_outcome_state().as_str(), "confirmed");
+        assert_eq!(app.get_action_outcome_target().as_str(), "monitor:DP-1");
+        assert_eq!(app.get_status_summary_label().as_str(), "Mutter · 1/1 DDC");
+    }
+
+    #[test]
+    fn error_reports_distinguish_rejected_before_write_partial_and_unknown() {
+        let rej = build_action_report(
+            1,
+            &Action::ResetFanCurves(1),
+            &ActionOutcome::Done,
+            Some(&zbus::Error::Failure(
+                "Custom fan control is unavailable for this unverified fan layout".into(),
+            )),
+            false,
+        );
+        assert_eq!(rej.state, OutcomeState::RejectedBeforeWrite);
+
+        let unk = build_action_report(
+            2,
+            &Action::ResetFanCurves(0),
+            &ActionOutcome::Done,
+            Some(&zbus::Error::Failure(
+                "Fan update failed and automatic cooling could not be verified; cooling state is unknown".into(),
+            )),
+            false,
+        );
+        assert_eq!(unk.state, OutcomeState::OutcomeUnknown);
+
+        let partial = build_action_report(
+            3,
+            &Action::LinkedBrightness(60),
+            &ActionOutcome::PartiallyApplied {
+                detail: "Linked brightness partially applied (DP-1: error)".into(),
+            },
+            None,
+            false,
+        );
+        assert_eq!(partial.state, OutcomeState::PartiallyApplied);
     }
 
     #[test]

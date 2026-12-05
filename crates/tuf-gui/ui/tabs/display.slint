@@ -1,7 +1,7 @@
 import { ComboBox } from "std-widgets.slint";
 import {
     ActionRow, ControlBlock, PreferencesCard, PreferencesGroupTitle, Reading, RowDivider,
-    SegmentButton, ToggleSwitch, ValueBadge, Yaru, YaruSlider
+    SegmentButton, ToggleSwitch, TuningAction, ValueBadge, Yaru, YaruSlider
 } from "../components.slint";
 
 export component DisplayTab inherits VerticalLayout {
@@ -54,6 +54,7 @@ export component DisplayTab inherits VerticalLayout {
     in property <bool> busy;
 
     callback apply_builtin_brightness(int);
+    callback draft_edited(TuningAction);
     callback apply_builtin_refresh(int);
     callback apply_brightness(int);
     callback apply_refresh(int);
@@ -206,6 +207,11 @@ export component DisplayTab inherits VerticalLayout {
                     enabled: !root.busy;
                     value <=> root.builtin_bri_draft;
                     accessible-label-text: "Laptop screen brightness";
+                    changed(v) => {
+                        if round(v) != root.builtin_brightness {
+                            root.draft_edited(TuningAction.builtin-brightness);
+                        }
+                    }
                     released(v) => { root.apply_builtin_brightness(round(v)); }
                 }
                 if root.builtin_brightness >= 0 : HorizontalLayout {
@@ -415,6 +421,11 @@ export component DisplayTab inherits VerticalLayout {
                     enabled: !root.busy;
                     value <=> root.display_bri_draft;
                     accessible-label-text: "Monitor hardware brightness";
+                    changed(v) => {
+                        if round(v) != root.display_brightness {
+                            root.draft_edited(TuningAction.display-brightness);
+                        }
+                    }
                     released(v) => { root.apply_brightness(round(v)); }
                 }
                 if root.display_ddc_available && root.display_brightness >= 0 : HorizontalLayout {
