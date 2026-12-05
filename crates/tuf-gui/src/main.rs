@@ -181,6 +181,16 @@ fn selected_connector(app: &AppWindow) -> Option<String> {
     (!conn.is_empty()).then(|| conn.to_string())
 }
 
+fn observed_tuning_context(app: &AppWindow) -> tuf_core::dbus::asus_client::TuningContext {
+    let profile = u32::try_from(app.get_profile_id()).ok();
+    let ac_online = match app.get_ac_status().as_str() {
+        "Connected" => Some(true),
+        "Disconnected" => Some(false),
+        _ => None,
+    };
+    tuf_core::dbus::asus_client::TuningContext { profile, ac_online }
+}
+
 fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
     let ui = app.as_weak();
     let sender = queue.clone();
@@ -204,8 +214,14 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
             }
             TuningAction::Gpu => Action::GpuMode(value),
             TuningAction::CancelGpu => Action::CancelGpu,
-            TuningAction::CpuTuning => Action::CpuTuning(value != 0),
-            TuningAction::CpuLimit => Action::CpuLimit(value),
+            TuningAction::CpuTuning => Action::CpuTuning {
+                enabled: value != 0,
+                context: observed_tuning_context(&app),
+            },
+            TuningAction::CpuLimit => Action::CpuLimit {
+                watts: value,
+                context: observed_tuning_context(&app),
+            },
             TuningAction::GpuTemperature => Action::GpuTemperature(value),
             TuningAction::BuiltinBrightness => Action::BuiltinBrightness(value),
             TuningAction::BuiltinRefresh => Action::BuiltinRefresh(value),
@@ -326,7 +342,14 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
                 app.set_action_outcome_state("rejected".into());
                 app.set_status("Enter a valid whole number of watts for SPPT.".into());
             } else {
-                submit(&app, &sender, Action::SpptLimit(watts));
+                submit(
+                    &app,
+                    &sender,
+                    Action::SpptLimit {
+                        watts,
+                        context: observed_tuning_context(&app),
+                    },
+                );
             }
         }
     });
@@ -339,7 +362,14 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
                 app.set_action_outcome_state("rejected".into());
                 app.set_status("Enter a valid whole number of watts for FPPT.".into());
             } else {
-                submit(&app, &sender, Action::FpptLimit(watts));
+                submit(
+                    &app,
+                    &sender,
+                    Action::FpptLimit {
+                        watts,
+                        context: observed_tuning_context(&app),
+                    },
+                );
             }
         }
     });
@@ -371,22 +401,18 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
             let cp: Vec<i32> = cpu_p.iter().collect();
             let gt: Vec<i32> = gpu_t.iter().collect();
             let gp: Vec<i32> = gpu_p.iter().collect();
-            match (
-                controls::parse_fan_curve_points(&ct, &cp),
-                controls::parse_fan_curve_points(&gt, &gp),
-            ) {
-                (Ok((cpu_temps, cpu_pwms)), Ok((gpu_temps, gpu_pwms))) => submit(
+            match sender.build_fan_curve_edits(profile, &ct, &cp, &gt, &gp) {
+                Ok((baseline, edits)) => submit(
                     &app,
                     &sender,
                     Action::ApplyFanCurves {
                         profile,
-                        cpu_temps,
-                        cpu_pwms,
-                        gpu_temps,
-                        gpu_pwms,
+                        baseline,
+                        edits,
+                        enable: true,
                     },
                 ),
-                (Err(err), _) | (_, Err(err)) => {
+                Err(err) => {
                     app.set_status_error(true);
                     app.set_action_outcome_state("rejected".into());
                     app.set_status(err.into());

@@ -51,6 +51,65 @@ pub struct FanCurveProfile {
     pub enabled: bool,
 }
 
+/// Named per-point overrides against a captured fan curve baseline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FanCurveEdit {
+    pub fan_name: String,
+    /// Per-point `(temp_c, raw_pwm)` edits; `None` preserves the baseline byte verbatim.
+    pub points: [(Option<u8>, Option<u8>); 8],
+}
+
+/// Result of applying or skipping a fan curve edit batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FanCurvesApplyResult {
+    pub written: bool,
+    pub curves: Vec<FanCurveProfile>,
+}
+
+/// Verified fan curve write support status for the active profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FanLayoutSupport {
+    Supported2Fan {
+        active_custom: bool,
+        reset_supported: bool,
+    },
+    ReadOnly {
+        reason: String,
+    },
+}
+
+/// Result of updating AC or battery profile automation, including partial state on failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutomationApplyReport {
+    pub state: PlatformAutomationState,
+    pub partial_detail: Option<String>,
+}
+
+/// Observed platform profile and power source context captured before a tuning action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TuningContext {
+    pub profile: Option<u32>,
+    pub ac_online: Option<bool>,
+}
+
+/// Result of writing a CPU PPT enable flag or wattage limit with post-write context check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PptWriteResult {
+    pub value: i32,
+    pub partial_detail: Option<String>,
+}
+
+/// Detailed active and shutdown-queued GPU mode state from `asusd` Armoury attributes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuModeState {
+    pub active_mode: i32,
+    pub queued_mode: Option<i32>,
+    pub queued_dgpu_disable: Option<i32>,
+    pub queued_gpu_mux_mode: Option<i32>,
+    pub supported_modes: Vec<i32>,
+    pub restart_required: bool,
+}
+
 pub struct AsusDbusClient {
     conn: Connection,
 }
@@ -61,6 +120,28 @@ impl AsusDbusClient {
             .method_timeout(Duration::from_secs(2))
             .build()?;
         Ok(Self { conn })
+    }
+
+    /// Returns `true` when D-Bus reports `xyz.ljones.Asusd` or its target object is absent.
+    pub fn is_service_unavailable(err: &Error) -> bool {
+        match err {
+            Error::InterfaceNotFound => true,
+            Error::MethodError(name, _, _) => matches!(
+                name.as_str(),
+                "org.freedesktop.DBus.Error.ServiceUnknown"
+                    | "org.freedesktop.DBus.Error.NameHasNoOwner"
+                    | "org.freedesktop.DBus.Error.UnknownObject"
+                    | "org.freedesktop.DBus.Error.UnknownInterface"
+            ),
+            Error::FDO(fdo) => matches!(
+                fdo.as_ref(),
+                zbus::fdo::Error::ServiceUnknown(_)
+                    | zbus::fdo::Error::NameHasNoOwner(_)
+                    | zbus::fdo::Error::UnknownObject(_)
+                    | zbus::fdo::Error::UnknownInterface(_)
+            ),
+            _ => false,
+        }
     }
 
     pub fn get_active_profile(&self) -> Result<Profile> {
@@ -113,6 +194,36 @@ impl AsusDbusClient {
     /// Sets the target platform profile applied on battery (with `2 -> 3` fallback).
     pub fn set_profile_on_battery(&self, target: u32) -> Result<()> {
         self.set_platform_profile_property("PlatformProfileOnBattery", target)
+    }
+
+    /// Applies AC profile automation (`PlatformProfileOnAc` + `ChangePlatformProfileOnAc`),
+    /// reading back both properties and safely compensating only if the enable write fails.
+    pub fn apply_ac_automation(&self, enabled: bool, target: u32) -> Result<AutomationApplyReport> {
+        self.apply_power_source_automation(
+            "AC",
+            "PlatformProfileOnAc",
+            "ChangePlatformProfileOnAc",
+            enabled,
+            target,
+            |s| (s.change_on_ac, s.profile_on_ac),
+        )
+    }
+
+    /// Applies battery profile automation (`PlatformProfileOnBattery` +
+    /// `ChangePlatformProfileOnBattery`), reading back both properties and compensating when safe.
+    pub fn apply_battery_automation(
+        &self,
+        enabled: bool,
+        target: u32,
+    ) -> Result<AutomationApplyReport> {
+        self.apply_power_source_automation(
+            "Battery",
+            "PlatformProfileOnBattery",
+            "ChangePlatformProfileOnBattery",
+            enabled,
+            target,
+            |s| (s.change_on_battery, s.profile_on_battery),
+        )
     }
 
     /// Enables or disables stopping `nvidia-powerd` while running on battery.
@@ -172,6 +283,23 @@ impl AsusDbusClient {
         self.set_responsive_fans_with(profile, enabled, kernel_fan_modes)
     }
 
+    /// Reports whether the active profile has a verified 2-fan CPU/GPU layout and reset support.
+    pub fn fan_layout_support(&self, profile: u32) -> FanLayoutSupport {
+        self.fan_layout_support_with(profile, kernel_fan_modes)
+    }
+
+    /// Applies named fan curve edits validated against a captured `baseline` snapshot,
+    /// keeping untouched points byte-for-byte and skipping no-op writes when already active.
+    pub fn apply_fan_curve_edits(
+        &self,
+        profile: u32,
+        baseline: &[FanCurveProfile],
+        edits: &[FanCurveEdit],
+        enable: bool,
+    ) -> Result<FanCurvesApplyResult> {
+        self.apply_fan_curve_edits_with(profile, baseline, edits, enable, kernel_fan_modes)
+    }
+
     /// Applies custom fan curves with software readback and best-effort BIOS recovery.
     pub fn set_custom_fan_curves(&self, profile: u32, curves: &[FanCurveProfile]) -> Result<()> {
         self.set_custom_fan_curves_with(profile, curves, kernel_fan_modes)
@@ -182,41 +310,151 @@ impl AsusDbusClient {
         self.reset_fan_curves_to_defaults_with(profile, kernel_fan_modes)
     }
 
+    fn fan_layout_support_with(
+        &self,
+        profile: u32,
+        read_modes: impl Fn() -> Result<[u8; 2]>,
+    ) -> FanLayoutSupport {
+        if !matches!(profile, 0..=3) {
+            return FanLayoutSupport::ReadOnly {
+                reason: "Platform profile does not expose customizable fan curves".into(),
+            };
+        }
+        let Ok(saved) = self.fan_curves(profile) else {
+            return FanLayoutSupport::ReadOnly {
+                reason: "Custom fan curves are unavailable on this device".into(),
+            };
+        };
+        let all_enabled = match verify_supported_two_fan_raw(&saved) {
+            Ok(all_enabled) => all_enabled,
+            Err(err) => {
+                return FanLayoutSupport::ReadOnly {
+                    reason: format!("Custom fan control is read-only: {err}"),
+                };
+            }
+        };
+        let Ok(modes) = read_modes() else {
+            return FanLayoutSupport::ReadOnly {
+                reason: "Custom fan control is read-only: ASUS hwmon fan mode is unavailable"
+                    .into(),
+            };
+        };
+        let expected = if all_enabled { [1, 1] } else { [2, 2] };
+        if modes != expected {
+            return FanLayoutSupport::ReadOnly {
+                reason: "Custom fan control is read-only: kernel fan mode disagrees with asusd"
+                    .into(),
+            };
+        }
+        FanLayoutSupport::Supported2Fan {
+            active_custom: all_enabled,
+            reset_supported: self.supports_fan_reset_method(),
+        }
+    }
+
+    fn supports_fan_reset_method(&self) -> bool {
+        let Ok(proxy) = self.proxy(PLATFORM_PATH, "org.freedesktop.DBus.Introspectable") else {
+            return false;
+        };
+        proxy
+            .call::<_, _, String>("Introspect", &())
+            .is_ok_and(|xml| xml.contains("SetCurvesToDefaults"))
+    }
+
+    fn apply_fan_curve_edits_with(
+        &self,
+        profile: u32,
+        baseline: &[FanCurveProfile],
+        edits: &[FanCurveEdit],
+        enable: bool,
+        read_modes: impl Fn() -> Result<[u8; 2]>,
+    ) -> Result<FanCurvesApplyResult> {
+        if !matches!(profile, 0..=3) {
+            return Err(failure("This platform profile is unavailable"));
+        }
+        validate_fan_curves(baseline)?;
+        validate_fan_edits(baseline, edits)?;
+        self.ensure_fan_write_context(profile)?;
+
+        let saved_raw = self.fan_curves(profile)?;
+        let saved_profiles: Vec<FanCurveProfile> =
+            saved_raw.iter().cloned().map(curve_from_raw).collect();
+        verify_unique_curve_profiles(&saved_profiles)?;
+        verify_baseline_matches_saved(baseline, &saved_profiles)?;
+
+        let all_enabled = verify_supported_two_fan_raw(&saved_raw)?;
+        let expected_modes = if all_enabled { [1, 1] } else { [2, 2] };
+        confirmed(read_modes()?, expected_modes)?;
+
+        let merged = merge_baseline_with_edits(&saved_profiles, edits);
+        validate_fan_curves(&merged)?;
+
+        let has_effective_edit = merged
+            .iter()
+            .zip(saved_profiles.iter())
+            .any(|(next, prev)| next.temp != prev.temp || next.pwm != prev.pwm);
+        let already_matches_enable = saved_profiles.iter().all(|curve| curve.enabled == enable);
+        if !has_effective_edit && already_matches_enable {
+            return Ok(FanCurvesApplyResult {
+                written: false,
+                curves: saved_profiles,
+            });
+        }
+
+        if !enable && !has_effective_edit {
+            self.set_responsive_fans_with(profile, false, read_modes)?;
+            let updated = self.get_fan_curves(profile)?;
+            return Ok(FanCurvesApplyResult {
+                written: true,
+                curves: updated,
+            });
+        }
+
+        let staged: Vec<FanCurveRaw> = merged
+            .iter()
+            .map(|curve| raw_from_curve(curve, false))
+            .collect();
+        self.apply_fan_curves_with_recovery(profile, &staged, &saved_raw, &read_modes, enable)?;
+        let updated = self.get_fan_curves(profile)?;
+        Ok(FanCurvesApplyResult {
+            written: true,
+            curves: updated,
+        })
+    }
+
     fn set_responsive_fans_with(
         &self,
         profile: u32,
         enabled: bool,
         read_modes: impl Fn() -> Result<[u8; 2]>,
     ) -> Result<()> {
-        let platform = self.platform()?;
-        confirmed(platform.get_property("PlatformProfile")?, profile)?;
-        let saved = self.fan_curves(profile)?;
-        if self.ppt_enabled()? {
-            return Err(failure(
-                "Restore default CPU limits before changing fan control",
-            ));
+        if !matches!(profile, 0..=3) {
+            return Err(failure("This platform profile is unavailable"));
         }
+        self.ensure_fan_write_context(profile)?;
+        let saved = self.fan_curves(profile)?;
+        verify_unique_raw_names(&saved)?;
         let proxy = self.fan_curves_proxy()?;
         if !enabled {
             proxy.call::<_, _, ()>("SetFanCurvesEnabled", &(profile, false))?;
-            confirmed(self.fan_curves(profile)?.iter().any(|curve| curve.3), false)?;
-            confirmed(platform.get_property("PlatformProfile")?, profile)?;
-            return confirmed(read_modes()?, [2, 2]);
+            let after = self.fan_curves(profile)?;
+            verify_unique_raw_names(&after)?;
+            confirmed(after.iter().all(|curve| !curve.3), true)?;
+            confirmed(self.platform()?.get_property("PlatformProfile")?, profile)?;
+            if is_supported_two_fan_pair(&saved) {
+                confirmed(read_modes()?, [2, 2])?;
+            }
+            return Ok(());
         }
-        if saved.iter().any(|curve| curve.3) {
+        let all_enabled = verify_supported_two_fan_raw(&saved)?;
+        if all_enabled {
             return Err(failure(
                 "Switch to automatic cooling before replacing a custom curve",
             ));
         }
         confirmed(read_modes()?, [2, 2])?;
-        let names: Vec<_> = saved.iter().map(|curve| curve.0.as_str()).collect();
-        if names.len() != 2 || !names.contains(&"CPU") || !names.contains(&"GPU") {
-            return Err(failure(
-                "The responsive preset requires separate CPU and GPU fans",
-            ));
-        }
         let preset: Vec<_> = saved.iter().map(responsive_curve).collect::<Result<_>>()?;
-        self.apply_fan_curves_with_recovery(profile, &preset, &saved, &read_modes)
+        self.apply_fan_curves_with_recovery(profile, &preset, &saved, &read_modes, true)
     }
 
     fn set_custom_fan_curves_with(
@@ -229,21 +467,9 @@ impl AsusDbusClient {
             return Err(failure("This platform profile is unavailable"));
         }
         validate_fan_curves(curves)?;
-        let platform = self.platform()?;
-        confirmed(platform.get_property("PlatformProfile")?, profile)?;
-        if self.ppt_enabled()? {
-            return Err(failure(
-                "Restore default CPU limits before changing fan control",
-            ));
-        }
+        self.ensure_fan_write_context(profile)?;
         let saved = self.fan_curves(profile)?;
-        let has_cpu = saved.iter().filter(|curve| curve.0 == "CPU").count() == 1;
-        let has_gpu = saved.iter().filter(|curve| curve.0 == "GPU").count() == 1;
-        if saved.len() != 2 || !has_cpu || !has_gpu {
-            return Err(failure(
-                "Custom fan control is unavailable for this unverified fan layout",
-            ));
-        }
+        let all_enabled = verify_supported_two_fan_raw(&saved)?;
         if curves.len() != saved.len()
             || !saved
                 .iter()
@@ -251,13 +477,6 @@ impl AsusDbusClient {
         {
             return Err(failure(
                 "Custom fan curves must include every fan for this profile",
-            ));
-        }
-        let all_enabled = saved.iter().all(|curve| curve.3);
-        let all_disabled = saved.iter().all(|curve| !curve.3);
-        if !all_enabled && !all_disabled {
-            return Err(failure(
-                "Fan control state is inconsistent; custom changes are unavailable",
             ));
         }
         let current_modes = read_modes()?;
@@ -271,7 +490,7 @@ impl AsusDbusClient {
             .iter()
             .map(|curve| raw_from_curve(curve, false))
             .collect();
-        self.apply_fan_curves_with_recovery(profile, &staged, &saved, &read_modes)
+        self.apply_fan_curves_with_recovery(profile, &staged, &saved, &read_modes, true)
     }
 
     fn reset_fan_curves_to_defaults_with(
@@ -283,20 +502,80 @@ impl AsusDbusClient {
             return Err(failure("This platform profile is unavailable"));
         }
         self.ensure_fan_write_context(profile)?;
+        let saved = self.fan_curves(profile)?;
+        let all_enabled = verify_supported_two_fan_raw(&saved)?;
+        let expected_modes = if all_enabled { [1, 1] } else { [2, 2] };
+        confirmed(read_modes()?, expected_modes)?;
+
         let proxy = self.fan_curves_proxy()?;
-        proxy
+        if let Err(err) = proxy
             .call::<_, _, ()>("SetCurvesToDefaults", &(profile,))
-            .map_err(|err| map_missing_error("Fan curve control", err))?;
+            .map_err(|err| map_missing_error("Fan curve control", err))
+        {
+            return Err(self.describe_cooling_state_after_reset_error(profile, err, &read_modes));
+        }
         self.ensure_fan_write_context(profile).map_err(|_| {
             failure("Fan reset changed the profile or CPU tuning; cooling state is unknown")
         })?;
-        proxy
+        if let Err(err) = proxy
             .call::<_, _, ()>("SetFanCurvesEnabled", &(profile, false))
-            .map_err(|err| map_missing_error("Fan curve control", err))?;
-        confirmed(self.fan_curves(profile)?.iter().any(|curve| curve.3), false)?;
-        self.ensure_fan_write_context(profile)?;
+            .map_err(|err| map_missing_error("Fan curve control", err))
+        {
+            return Err(self.describe_cooling_state_after_reset_error(profile, err, &read_modes));
+        }
+        let after = self.fan_curves(profile)?;
+        verify_unique_raw_names(&after)?;
+        if !is_supported_two_fan_pair(&after) {
+            return Err(failure(
+                "Fan reset returned an unverified fan layout; cooling state is unknown",
+            ));
+        }
+        confirmed(after.iter().all(|curve| !curve.3), true)?;
+        self.ensure_fan_write_context(profile).map_err(|_| {
+            failure("Fan reset changed the profile or CPU tuning; cooling state is unknown")
+        })?;
         confirmed(read_modes()?, [2, 2])?;
         Ok(())
+    }
+
+    fn describe_cooling_state_after_reset_error(
+        &self,
+        requested_profile: u32,
+        err: Error,
+        read_modes: &impl Fn() -> Result<[u8; 2]>,
+    ) -> Error {
+        let active_profile = self
+            .platform()
+            .and_then(|p| p.get_property::<u32>("PlatformProfile"))
+            .ok();
+        let curves_custom = self
+            .fan_curves(requested_profile)
+            .ok()
+            .map(|c| c.iter().any(|item| item.3));
+        let hwmon_modes = read_modes().ok();
+        let profile_note = match active_profile {
+            Some(p) if p != requested_profile => format!("active profile shifted to {p}"),
+            Some(p) => format!("active profile {p}"),
+            None => "active profile unknown".into(),
+        };
+        let curve_note = match curves_custom {
+            Some(true) => "daemon custom enabled",
+            Some(false) => "daemon custom disabled",
+            None => "daemon curve state unknown",
+        };
+        let hwmon_note = match hwmon_modes {
+            Some([2, 2]) => "kernel mode [2, 2] (BIOS auto)",
+            Some([1, 1]) => "kernel mode [1, 1] (custom)",
+            Some(other) => {
+                return failure(&format!(
+                    "{err}; cooling state is unknown ({profile_note}, {curve_note}, kernel mode {other:?})"
+                ));
+            }
+            None => "kernel mode unknown",
+        };
+        failure(&format!(
+            "{err}; observed cooling state: {profile_note}, {curve_note}, {hwmon_note}"
+        ))
     }
 
     fn apply_fan_curves_with_recovery(
@@ -305,6 +584,7 @@ impl AsusDbusClient {
         staged: &[FanCurveRaw],
         saved: &[FanCurveRaw],
         read_modes: &impl Fn() -> Result<[u8; 2]>,
+        enable_after_stage: bool,
     ) -> Result<()> {
         let platform = self.platform()?;
         let proxy = self.fan_curves_proxy()?;
@@ -328,80 +608,101 @@ impl AsusDbusClient {
                 proxy.call::<_, _, ()>("SetFanCurve", &(profile, curve))?;
             }
             let actual = self.fan_curves(profile)?;
+            verify_unique_raw_names(&actual)?;
             confirmed(
                 actual.len() == staged.len()
                     && staged.iter().all(|requested| actual.iter().any(|curve| curve == requested)),
                 true,
             )?;
             self.ensure_fan_write_context(profile)?;
-            proxy.call::<_, _, ()>("SetFanCurvesEnabled", &(profile, true))?;
-            let actual = self.fan_curves(profile)?;
-            confirmed(
-                actual.len() == staged.len()
-                    && staged.iter().all(|requested| {
-                        actual.iter().any(|c| {
-                            c.0 == requested.0 && c.1 == requested.1 && c.2 == requested.2 && c.3
-                        })
-                    }),
-                true,
-            )?;
-            confirmed(platform.get_property("PlatformProfile")?, profile)?;
-            confirmed(read_modes()?, [1, 1])
+            if enable_after_stage {
+                proxy.call::<_, _, ()>("SetFanCurvesEnabled", &(profile, true))?;
+                let actual = self.fan_curves(profile)?;
+                verify_unique_raw_names(&actual)?;
+                confirmed(
+                    actual.len() == staged.len()
+                        && staged.iter().all(|requested| {
+                            actual.iter().any(|c| {
+                                c.0 == requested.0
+                                    && c.1 == requested.1
+                                    && c.2 == requested.2
+                                    && c.3
+                            })
+                        }),
+                    true,
+                )?;
+                confirmed(platform.get_property("PlatformProfile")?, profile)?;
+                confirmed(read_modes()?, [1, 1])
+            } else {
+                confirmed(read_modes()?, [2, 2])
+            }
         })();
         if let Err(error) = applied {
+            return self.recover_fan_curves(profile, &proxy, saved, read_modes, error);
+        }
+        Ok(())
+    }
+
+    fn recover_fan_curves(
+        &self,
+        profile: u32,
+        proxy: &Proxy<'_>,
+        saved: &[FanCurveRaw],
+        read_modes: &impl Fn() -> Result<[u8; 2]>,
+        error: Error,
+    ) -> Result<()> {
+        if self.ensure_fan_write_context(profile).is_err() {
+            return Err(failure(
+                "Fan update failed after the profile or CPU tuning changed; cooling state is unknown",
+            ));
+        }
+        if proxy
+            .call::<_, _, ()>("SetFanCurvesEnabled", &(profile, false))
+            .is_err()
+        {
+            return Err(failure(
+                "Fan update failed and automatic cooling could not be confirmed",
+            ));
+        }
+        for curve in saved {
             if self.ensure_fan_write_context(profile).is_err() {
                 return Err(failure(
-                    "Fan update failed after the profile or CPU tuning changed; cooling state is unknown",
+                    "Fan recovery stopped after the profile or CPU tuning changed; cooling state is unknown",
                 ));
             }
+            let restored: FanCurveRaw = (curve.0.clone(), curve.1, curve.2, false);
             if proxy
-                .call::<_, _, ()>("SetFanCurvesEnabled", &(profile, false))
+                .call::<_, _, ()>("SetFanCurve", &(profile, &restored))
                 .is_err()
             {
                 return Err(failure(
-                    "Fan update failed and automatic cooling could not be confirmed",
+                    "Automatic cooling was requested but the previous curve could not be restored",
                 ));
             }
-            for curve in saved {
-                if self.ensure_fan_write_context(profile).is_err() {
-                    return Err(failure(
-                        "Fan recovery stopped after the profile or CPU tuning changed; cooling state is unknown",
-                    ));
-                }
-                let restored: FanCurveRaw = (curve.0.clone(), curve.1, curve.2, false);
-                if proxy
-                    .call::<_, _, ()>("SetFanCurve", &(profile, &restored))
-                    .is_err()
-                {
-                    return Err(failure(
-                        "Automatic cooling was requested but the previous curve could not be restored",
-                    ));
-                }
-            }
-            let recovery_verified = (|| -> Result<()> {
-                self.ensure_fan_write_context(profile)?;
-                let actual = self.fan_curves(profile)?;
-                let restored = actual.len() == saved.len()
-                    && saved.iter().all(|expected| {
-                        actual.iter().any(|curve| {
-                            curve.0 == expected.0
-                                && curve.1 == expected.1
-                                && curve.2 == expected.2
-                                && !curve.3
-                        })
-                    });
-                confirmed(restored, true)?;
-                confirmed(read_modes()?, [2, 2])?;
-                self.ensure_fan_write_context(profile)
-            })();
-            if recovery_verified.is_err() {
-                return Err(failure(
-                    "Fan update failed and automatic cooling could not be verified; cooling state is unknown",
-                ));
-            }
-            return Err(error);
         }
-        Ok(())
+        let recovery_verified = (|| -> Result<()> {
+            self.ensure_fan_write_context(profile)?;
+            let actual = self.fan_curves(profile)?;
+            verify_unique_raw_names(&actual)?;
+            let restored = actual.len() == saved.len()
+                && saved.iter().all(|expected| {
+                    actual.iter().any(|curve| {
+                        curve.0 == expected.0
+                            && curve.1 == expected.1
+                            && curve.2 == expected.2
+                            && !curve.3
+                    })
+                });
+            confirmed(restored, true)?;
+            confirmed(read_modes()?, [2, 2])?;
+            self.ensure_fan_write_context(profile)
+        })();
+        if recovery_verified.is_err() {
+            return Err(failure(
+                "Fan update failed and automatic cooling could not be verified; cooling state is unknown",
+            ));
+        }
+        Err(error)
     }
 
     fn ensure_fan_write_context(&self, profile: u32) -> Result<()> {
@@ -413,42 +714,109 @@ impl AsusDbusClient {
     }
 
     pub fn graphics_summary(&self) -> Result<&'static str> {
-        let (mode, queued) = self.gpu_state()?;
-        if queued {
+        let state = self.gpu_mode_state()?;
+        if state.restart_required {
             return Ok("Change queued by asusd for shutdown");
         }
-        Ok(match mode {
-            0 => "Integrated GPU only",
-            1 => "Hybrid",
-            _ => "Dedicated GPU",
+        Ok(gpu_mode_name(state.active_mode))
+    }
+
+    /// Reads `CurrentValue`, each `QueuedGpuValue`, and `PossibleValues` across GPU Armoury attributes.
+    pub fn gpu_mode_state(&self) -> Result<GpuModeState> {
+        let dgpu = self.armoury_optional("dgpu_disable")?;
+        let mux = self.armoury_optional("gpu_mux_mode")?;
+        if dgpu.is_none() && mux.is_none() {
+            return Err(failure("GPU mode switching is unavailable on this device"));
+        }
+
+        let dgpu_cur = match &dgpu {
+            Some(p) => Some(p.get_property::<i32>("CurrentValue")?),
+            None => None,
+        };
+        let mux_cur = match &mux {
+            Some(p) => Some(p.get_property::<i32>("CurrentValue")?),
+            None => None,
+        };
+        let effective_dgpu_cur = dgpu_cur.unwrap_or(0);
+        let effective_mux_cur = mux_cur.unwrap_or(1);
+        let active_mode = decode_gpu_mode(effective_dgpu_cur, effective_mux_cur)?;
+
+        let queued_dgpu_disable = match &dgpu {
+            Some(p) => {
+                let q: i32 = p.get_property("QueuedGpuValue")?;
+                (q >= 0).then_some(q)
+            }
+            None => None,
+        };
+        let queued_gpu_mux_mode = match &mux {
+            Some(p) => {
+                let q: i32 = p.get_property("QueuedGpuValue")?;
+                (q >= 0).then_some(q)
+            }
+            None => None,
+        };
+        let restart_required = queued_dgpu_disable.is_some() || queued_gpu_mux_mode.is_some();
+        let queued_mode = if restart_required {
+            decode_gpu_mode(
+                queued_dgpu_disable.unwrap_or(effective_dgpu_cur),
+                queued_gpu_mux_mode.unwrap_or(effective_mux_cur),
+            )
+            .ok()
+        } else {
+            None
+        };
+
+        let dgpu_possible = match &dgpu {
+            Some(p) => read_optional_armoury_possible(p)?,
+            None => Vec::new(),
+        };
+        let mux_possible = match &mux {
+            Some(p) => read_optional_armoury_possible(p)?,
+            None => Vec::new(),
+        };
+
+        let mut supported_modes = Vec::new();
+        if dgpu.is_some()
+            && dgpu_possible.contains(&1)
+            && (mux.is_none() || effective_mux_cur == 1 || mux_possible.contains(&1))
+        {
+            supported_modes.push(0);
+        }
+        if (dgpu.is_none() || dgpu_possible.contains(&0))
+            && (mux.is_none() || mux_possible.contains(&1))
+        {
+            supported_modes.push(1);
+        }
+        if mux.is_some()
+            && mux_possible.contains(&0)
+            && (dgpu.is_none() || effective_dgpu_cur == 0 || dgpu_possible.contains(&0))
+        {
+            supported_modes.push(2);
+        }
+
+        Ok(GpuModeState {
+            active_mode,
+            queued_mode,
+            queued_dgpu_disable,
+            queued_gpu_mux_mode,
+            supported_modes,
+            restart_required,
         })
     }
 
     pub fn gpu_state(&self) -> Result<(i32, bool)> {
-        let dgpu = self.armoury("dgpu_disable")?;
-        let mux = self.armoury("gpu_mux_mode")?;
-        let current = match (
-            dgpu.get_property::<i32>("CurrentValue")?,
-            mux.get_property::<i32>("CurrentValue")?,
-        ) {
-            (1, 1) => 0,
-            (0, 1) => 1,
-            (0, 0) => 2,
-            _ => return Err(failure("Unrecognized GPU state")),
-        };
-        let queued = dgpu.get_property::<i32>("QueuedGpuValue")? >= 0
-            || mux.get_property::<i32>("QueuedGpuValue")? >= 0;
-        Ok((current, queued))
+        let state = self.gpu_mode_state()?;
+        Ok((state.active_mode, state.restart_required))
     }
 
     pub fn queue_gpu_mode(&self, target: i32) -> Result<()> {
-        let (current, queued) = self.gpu_state()?;
-        if queued {
+        let state = self.gpu_mode_state()?;
+        if state.restart_required {
             return Err(failure(
                 "Cancel or apply the already queued GPU change first",
             ));
         }
-        let (attribute, value) = gpu_transition(current, target)?;
+        let (attribute, value) = gpu_transition(state.active_mode, target)?;
         if target == 0 {
             let outputs = crate::graphics::NvidiaRuntime::read().and_then(|gpu| gpu.outputs);
             if !outputs.is_some_and(|outputs| outputs.is_empty()) {
@@ -458,7 +826,7 @@ impl AsusDbusClient {
             }
         }
         let proxy = self.armoury(attribute)?;
-        let possible: Vec<i32> = proxy.get_property("PossibleValues")?;
+        let possible = read_optional_armoury_possible(&proxy)?;
         if !possible.contains(&value) {
             return Err(failure(
                 "The firmware does not support the requested GPU mode",
@@ -469,13 +837,20 @@ impl AsusDbusClient {
     }
 
     pub fn cancel_gpu_change(&self) -> Result<()> {
+        let mut saw_attr = false;
         for attribute in ["dgpu_disable", "gpu_mux_mode"] {
-            let proxy = self.armoury(attribute)?;
+            let Some(proxy) = self.armoury_optional(attribute)? else {
+                continue;
+            };
+            saw_attr = true;
             if proxy.get_property::<i32>("QueuedGpuValue")? >= 0 {
                 let value: i32 = proxy.get_property("CurrentValue")?;
                 proxy.set_property("CurrentValue", value)?;
                 confirmed(proxy.get_property::<i32>("QueuedGpuValue")?, -1)?;
             }
+        }
+        if !saw_attr {
+            return Err(failure("GPU mode switching is unavailable on this device"));
         }
         Ok(())
     }
@@ -485,36 +860,81 @@ impl AsusDbusClient {
     }
 
     pub fn set_ppt_enabled(&self, enabled: bool) -> Result<()> {
+        self.set_ppt_enabled_in_context(enabled, TuningContext::default())
+            .map(|_| ())
+    }
+
+    /// Toggles `EnablePptGroup` after validating the observed `profile` and `ac_online` context,
+    /// reporting a post-write context change when profile or power source switches mid-call.
+    pub fn set_ppt_enabled_in_context(
+        &self,
+        enabled: bool,
+        context: TuningContext,
+    ) -> Result<Option<String>> {
+        self.set_ppt_enabled_with(enabled, context, kernel_fan_modes, current_ac_online)
+    }
+
+    fn set_ppt_enabled_with(
+        &self,
+        enabled: bool,
+        context: TuningContext,
+        read_modes: impl Fn() -> Result<[u8; 2]>,
+        read_ac: impl Fn() -> Option<bool>,
+    ) -> Result<Option<String>> {
+        self.verify_tuning_context(context, &read_ac)?;
         if enabled {
             if !self.active_custom_fans()? {
                 return Err(failure(
                     "asusd requires a custom fan curve before enabling CPU tuning",
                 ));
             }
-            confirmed(kernel_fan_modes()?, [1, 1])?;
+            confirmed(read_modes()?, [1, 1])?;
         }
         let platform = self.platform()?;
         platform.set_property("EnablePptGroup", enabled)?;
-        confirmed(platform.get_property("EnablePptGroup")?, enabled)
+        confirmed(platform.get_property("EnablePptGroup")?, enabled)?;
+        Ok(self.detect_context_shift(context, &read_ac))
     }
 
     pub fn set_spl_limit(&self, watts: i32) -> Result<()> {
-        self.set_spl_limit_with(watts, kernel_fan_modes)
+        self.set_spl_limit_with(watts, TuningContext::default(), kernel_fan_modes, current_ac_online)
+            .map(|_| ())
+    }
+
+    /// Sets `ppt_pl1_spl` within firmware bounds, step increments, `<= SPPT`, and verified context.
+    pub fn set_spl_limit_in_context(
+        &self,
+        watts: i32,
+        context: TuningContext,
+    ) -> Result<PptWriteResult> {
+        self.set_spl_limit_with(watts, context, kernel_fan_modes, current_ac_online)
     }
 
     fn set_spl_limit_with(
         &self,
         watts: i32,
+        context: TuningContext,
         read_modes: impl Fn() -> Result<[u8; 2]>,
-    ) -> Result<()> {
+        read_ac: impl Fn() -> Option<bool>,
+    ) -> Result<PptWriteResult> {
+        self.verify_tuning_context(context, &read_ac)?;
         self.verify_ppt_and_fans(&read_modes)?;
-        let boost_limit: i32 = self.armoury_property("ppt_pl2_sppt", "CurrentValue")?;
-        if watts > boost_limit {
-            return Err(failure(
-                "Sustained CPU power cannot exceed the current slow boost limit",
-            ));
+        match self.get_sppt_limit() {
+            Ok(boost_limit) if watts > boost_limit => {
+                return Err(failure(
+                    "Sustained CPU power cannot exceed the current slow boost limit",
+                ));
+            }
+            Ok(_) => {}
+            Err(err) if is_missing_dbus_target(&err) || err.to_string().contains("unavailable on this device") => {}
+            Err(err) => return Err(err),
         }
-        self.set_bounded_armoury("ppt_pl1_spl", watts)
+        self.set_bounded_armoury("ppt_pl1_spl", watts)?;
+        self.verify_ppt_and_fans(&read_modes)?;
+        Ok(PptWriteResult {
+            value: watts,
+            partial_detail: self.detect_context_shift(context, &read_ac),
+        })
     }
 
     /// Reads the CPU slow package power tracking limit (`ppt_pl2_sppt`) in watts.
@@ -524,7 +944,44 @@ impl AsusDbusClient {
 
     /// Sets the CPU slow package power tracking limit (`ppt_pl2_sppt`) within firmware defaults.
     pub fn set_sppt_limit(&self, watts: i32) -> Result<()> {
-        self.set_ppt_armoury_with("ppt_pl2_sppt", watts, kernel_fan_modes)
+        self.set_sppt_limit_with(watts, TuningContext::default(), kernel_fan_modes, current_ac_online)
+            .map(|_| ())
+    }
+
+    /// Sets `ppt_pl2_sppt` within firmware bounds, step increments, `>= SPL`, and verified context.
+    pub fn set_sppt_limit_in_context(
+        &self,
+        watts: i32,
+        context: TuningContext,
+    ) -> Result<PptWriteResult> {
+        self.set_sppt_limit_with(watts, context, kernel_fan_modes, current_ac_online)
+    }
+
+    fn set_sppt_limit_with(
+        &self,
+        watts: i32,
+        context: TuningContext,
+        read_modes: impl Fn() -> Result<[u8; 2]>,
+        read_ac: impl Fn() -> Option<bool>,
+    ) -> Result<PptWriteResult> {
+        self.verify_tuning_context(context, &read_ac)?;
+        self.verify_ppt_and_fans(&read_modes)?;
+        match self.get_spl_limit() {
+            Ok(spl_limit) if watts < spl_limit => {
+                return Err(failure(
+                    "Slow boost limit cannot be below the current sustained CPU power limit",
+                ));
+            }
+            Ok(_) => {}
+            Err(err) if is_missing_dbus_target(&err) || err.to_string().contains("unavailable on this device") => {}
+            Err(err) => return Err(err),
+        }
+        self.set_bounded_armoury("ppt_pl2_sppt", watts)?;
+        self.verify_ppt_and_fans(&read_modes)?;
+        Ok(PptWriteResult {
+            value: watts,
+            partial_detail: self.detect_context_shift(context, &read_ac),
+        })
     }
 
     /// Reads the CPU fast package power tracking limit (`ppt_pl3_fppt`) in watts.
@@ -534,7 +991,29 @@ impl AsusDbusClient {
 
     /// Sets the CPU fast package power tracking limit (`ppt_pl3_fppt`) within firmware defaults.
     pub fn set_fppt_limit(&self, watts: i32) -> Result<()> {
-        self.set_ppt_armoury_with("ppt_pl3_fppt", watts, kernel_fan_modes)
+        self.set_ppt_armoury_with(
+            "ppt_pl3_fppt",
+            watts,
+            TuningContext::default(),
+            kernel_fan_modes,
+            current_ac_online,
+        )
+        .map(|_| ())
+    }
+
+    /// Sets `ppt_pl3_fppt` using firmware-established bounds/increments and verified context.
+    pub fn set_fppt_limit_in_context(
+        &self,
+        watts: i32,
+        context: TuningContext,
+    ) -> Result<PptWriteResult> {
+        self.set_ppt_armoury_with(
+            "ppt_pl3_fppt",
+            watts,
+            context,
+            kernel_fan_modes,
+            current_ac_online,
+        )
     }
 
     /// Reads the NVIDIA Dynamic Boost power budget (`nv_dynamic_boost`) in watts.
@@ -552,6 +1031,12 @@ impl AsusDbusClient {
     }
 
     pub fn tuning_bounds(&self, attribute: &str) -> Result<(i32, i32)> {
+        let (min, max, _) = self.tuning_spec(attribute)?;
+        Ok((min, max))
+    }
+
+    /// Returns `(min, max, step)` bounded by `DefaultValue` and `ScalarIncrement` (defaulting to `1`).
+    pub fn tuning_spec(&self, attribute: &str) -> Result<(i32, i32, i32)> {
         let proxy = self.armoury(attribute)?;
         let read = |prop| {
             proxy
@@ -561,10 +1046,96 @@ impl AsusDbusClient {
         let min = read("MinValue")?;
         let max = read("MaxValue")?;
         let default = read("DefaultValue")?;
-        if min < 0 || max < min || default < min {
+        let step = match proxy.get_property::<i32>("ScalarIncrement") {
+            Ok(inc) => inc,
+            Err(err) if is_missing_dbus_target(&err) => 1,
+            Err(err) => {
+                return Err(map_missing_error(
+                    &format!("Armoury attribute '{attribute}'"),
+                    err,
+                ));
+            }
+        };
+        if min < 0 || max < min || default < min || step <= 0 {
             return Err(failure("Firmware did not expose a usable tuning range"));
         }
-        Ok((min, max.min(default)))
+        Ok((min, max.min(default), step))
+    }
+
+    fn verify_tuning_context(
+        &self,
+        context: TuningContext,
+        read_ac: &impl Fn() -> Option<bool>,
+    ) -> Result<()> {
+        if let Some(expected_profile) = context.profile {
+            let active: u32 = self.platform()?.get_property("PlatformProfile")?;
+            if active != expected_profile {
+                return Err(failure(
+                    "Platform profile changed; refresh before applying CPU tuning",
+                ));
+            }
+        }
+        if let Some(expected_ac) = context.ac_online {
+            match read_ac() {
+                Some(actual_ac) if actual_ac == expected_ac => {}
+                Some(_) => {
+                    return Err(failure(
+                        "Power source changed; refresh before applying CPU tuning",
+                    ));
+                }
+                None => {
+                    return Err(failure(
+                        "Power source could not be confirmed; refresh before applying CPU tuning",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn detect_context_shift(
+        &self,
+        context: TuningContext,
+        read_ac: &impl Fn() -> Option<bool>,
+    ) -> Option<String> {
+        let mut shifts = Vec::new();
+        if let Some(expected_profile) = context.profile {
+            match self
+                .platform()
+                .and_then(|p| p.get_property::<u32>("PlatformProfile"))
+            {
+                Ok(actual) if actual != expected_profile => {
+                    shifts.push(format!(
+                        "platform profile changed from {} to {}",
+                        profile_label(expected_profile),
+                        profile_label(actual)
+                    ));
+                }
+                Err(_) => shifts.push("active platform profile could not be reconfirmed".into()),
+                _ => {}
+            }
+        }
+        if let Some(expected_ac) = context.ac_online {
+            match read_ac() {
+                Some(actual) if actual != expected_ac => {
+                    shifts.push(format!(
+                        "power source changed from {} to {}",
+                        if expected_ac { "AC" } else { "Battery" },
+                        if actual { "AC" } else { "Battery" }
+                    ));
+                }
+                None => shifts.push("power source state became unknown".into()),
+                _ => {}
+            }
+        }
+        if shifts.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "Setting applied, but {} across the call; verify active tuning",
+                shifts.join(" and ")
+            ))
+        }
     }
 
     fn verify_ppt_and_fans(&self, read_modes: &impl Fn() -> Result<[u8; 2]>) -> Result<()> {
@@ -580,16 +1151,29 @@ impl AsusDbusClient {
         &self,
         attribute: &str,
         watts: i32,
+        context: TuningContext,
         read_modes: impl Fn() -> Result<[u8; 2]>,
-    ) -> Result<()> {
+        read_ac: impl Fn() -> Option<bool>,
+    ) -> Result<PptWriteResult> {
+        self.verify_tuning_context(context, &read_ac)?;
         self.verify_ppt_and_fans(&read_modes)?;
-        self.set_bounded_armoury(attribute, watts)
+        self.set_bounded_armoury(attribute, watts)?;
+        self.verify_ppt_and_fans(&read_modes)?;
+        Ok(PptWriteResult {
+            value: watts,
+            partial_detail: self.detect_context_shift(context, &read_ac),
+        })
     }
 
     fn set_bounded_armoury(&self, attribute: &str, value: i32) -> Result<()> {
-        let (min, max) = self.tuning_bounds(attribute)?;
+        let (min, max, step) = self.tuning_spec(attribute)?;
         if !(min..=max).contains(&value) {
             return Err(failure("The requested value is outside the firmware range"));
+        }
+        if (value - min) % step != 0 {
+            return Err(failure(&format!(
+                "The requested value must step by {step} from {min}"
+            )));
         }
         let proxy = self.armoury(attribute)?;
         let map_err = |err| map_missing_error(&format!("Armoury attribute '{attribute}'"), err);
@@ -733,6 +1317,82 @@ impl AsusDbusClient {
         confirmed(read_platform_prop::<u32>(&platform, property)?, target)
     }
 
+    fn apply_power_source_automation(
+        &self,
+        source_label: &str,
+        target_prop: &str,
+        enable_prop: &str,
+        enabled: bool,
+        target: u32,
+        extract: impl Fn(&PlatformAutomationState) -> (bool, u32),
+    ) -> Result<AutomationApplyReport> {
+        if !enabled {
+            self.set_platform_bool(enable_prop, false)?;
+            return Ok(AutomationApplyReport {
+                state: self.platform_automation_state()?,
+                partial_detail: None,
+            });
+        }
+
+        let target = self.resolve_profile_target(target)?;
+        let prev = self.platform_automation_state()?;
+        let (_, prev_target) = extract(&prev);
+        let changed_target = prev_target != target;
+        if changed_target {
+            self.set_platform_profile_property(target_prop, target)?;
+        }
+
+        match self.set_platform_bool(enable_prop, true) {
+            Ok(()) => Ok(AutomationApplyReport {
+                state: self.platform_automation_state()?,
+                partial_detail: None,
+            }),
+            Err(enable_err) => {
+                let observed = self.platform_automation_state()?;
+                let (cur_enabled, cur_target) = extract(&observed);
+                let safe_to_restore = changed_target
+                    && !cur_enabled
+                    && cur_target == target
+                    && self.resolve_profile_target(prev_target).is_ok();
+                if safe_to_restore && self.set_platform_profile_property(target_prop, prev_target).is_ok() {
+                    let restored = self.platform_automation_state()?;
+                    let (restored_enabled, restored_target) = extract(&restored);
+                    return Err(failure(&format!(
+                        "{source_label} automation enable failed ({enable_err}); restored target profile to {} (observed enabled={}, target={})",
+                        profile_label(restored_target),
+                        restored_enabled,
+                        profile_label(restored_target),
+                    )));
+                }
+                if changed_target {
+                    return Ok(AutomationApplyReport {
+                        state: observed,
+                        partial_detail: Some(format!(
+                            "{source_label} profile target changed to {}, but enabling automation failed ({enable_err}); observed enabled={}, target={}",
+                            profile_label(cur_target),
+                            cur_enabled,
+                            profile_label(cur_target),
+                        )),
+                    });
+                }
+                Err(failure(&format!(
+                    "{source_label} automation enable failed ({enable_err}); observed enabled={}, target={}",
+                    cur_enabled,
+                    profile_label(cur_target),
+                )))
+            }
+        }
+    }
+
+    fn armoury_optional(&self, attr: &str) -> Result<Option<Proxy<'_>>> {
+        let proxy = self.armoury(attr)?;
+        match proxy.get_property::<i32>("CurrentValue") {
+            Ok(_) => Ok(Some(proxy)),
+            Err(err) if is_missing_dbus_target(&err) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
     fn platform(&self) -> Result<Proxy<'_>> {
         self.proxy(PLATFORM_PATH, PLATFORM)
     }
@@ -768,6 +1428,43 @@ impl AsusDbusClient {
             .cache_properties(CacheProperties::No)
             .build()
     }
+}
+
+fn decode_gpu_mode(dgpu_disable: i32, gpu_mux_mode: i32) -> Result<i32> {
+    match (dgpu_disable, gpu_mux_mode) {
+        (1, 1) => Ok(0),
+        (0, 1) => Ok(1),
+        (0, 0) => Ok(2),
+        _ => Err(failure("Unrecognized GPU state")),
+    }
+}
+
+fn gpu_mode_name(mode: i32) -> &'static str {
+    match mode {
+        0 => "Integrated GPU only",
+        1 => "Hybrid",
+        _ => "Dedicated GPU",
+    }
+}
+
+fn read_optional_armoury_possible(proxy: &Proxy<'_>) -> Result<Vec<i32>> {
+    match proxy.get_property::<Vec<i32>>("PossibleValues") {
+        Ok(values) => Ok(values),
+        Err(err) if is_missing_dbus_target(&err) => {
+            let min: i32 = proxy.get_property("MinValue")?;
+            let max: i32 = proxy.get_property("MaxValue")?;
+            Ok((min..=max).collect())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn current_ac_online() -> Option<bool> {
+    crate::battery::BatteryScanner::new().ac_online()
+}
+
+fn profile_label(id: u32) -> &'static str {
+    Profile::from_u32(id).map_or("Unknown", |p| p.as_str())
 }
 
 fn gpu_transition(current: i32, target: i32) -> Result<(&'static str, i32)> {
@@ -822,8 +1519,12 @@ fn point_tuple([a, b, c, d, e, f, g, h]: [u8; 8]) -> Points {
 }
 
 fn kernel_fan_modes() -> Result<[u8; 2]> {
+    kernel_fan_modes_at(std::path::Path::new("/sys/class/hwmon"))
+}
+
+fn kernel_fan_modes_at(root: &std::path::Path) -> Result<[u8; 2]> {
     use std::fs;
-    for entry in fs::read_dir("/sys/class/hwmon")?.flatten() {
+    for entry in fs::read_dir(root)?.flatten() {
         let path = entry.path();
         if fs::read_to_string(path.join("name"))
             .ok()
@@ -832,6 +1533,11 @@ fn kernel_fan_modes() -> Result<[u8; 2]> {
             != Some("asus_custom_fan_curve")
         {
             continue;
+        }
+        if path.join("pwm3_enable").exists() {
+            return Err(failure(
+                "Custom fan control is unavailable for this unverified 3-fan kernel layout",
+            ));
         }
         let read = |file| {
             fs::read_to_string(path.join(file))
@@ -885,6 +1591,127 @@ fn raw_from_curve(curve: &FanCurveProfile, enabled: bool) -> FanCurveRaw {
         point_tuple(curve.temp),
         enabled,
     )
+}
+
+fn is_supported_two_fan_pair(saved: &[FanCurveRaw]) -> bool {
+    saved.len() == 2
+        && saved.iter().filter(|curve| curve.0 == "CPU").count() == 1
+        && saved.iter().filter(|curve| curve.0 == "GPU").count() == 1
+}
+
+fn verify_unique_raw_names(saved: &[FanCurveRaw]) -> Result<()> {
+    let mut seen = Vec::with_capacity(saved.len());
+    for curve in saved {
+        let name = curve.0.as_str();
+        if name.trim().is_empty() {
+            return Err(failure("Fan curve name cannot be empty"));
+        }
+        if seen.contains(&name) {
+            return Err(failure("Duplicate fan curve name"));
+        }
+        seen.push(name);
+    }
+    Ok(())
+}
+
+fn verify_unique_curve_profiles(curves: &[FanCurveProfile]) -> Result<()> {
+    let mut seen = Vec::with_capacity(curves.len());
+    for curve in curves {
+        let name = curve.fan_name.as_str();
+        if name.trim().is_empty() {
+            return Err(failure("Fan curve name cannot be empty"));
+        }
+        if seen.contains(&name) {
+            return Err(failure("Duplicate fan curve name"));
+        }
+        seen.push(name);
+    }
+    Ok(())
+}
+
+fn verify_supported_two_fan_raw(saved: &[FanCurveRaw]) -> Result<bool> {
+    verify_unique_raw_names(saved)?;
+    if !is_supported_two_fan_pair(saved) {
+        return Err(failure(
+            "Custom fan control is unavailable for this unverified fan layout",
+        ));
+    }
+    let all_enabled = saved.iter().all(|curve| curve.3);
+    let all_disabled = saved.iter().all(|curve| !curve.3);
+    if !all_enabled && !all_disabled {
+        return Err(failure(
+            "Fan control state is inconsistent; custom changes are unavailable",
+        ));
+    }
+    Ok(all_enabled)
+}
+
+fn validate_fan_edits(baseline: &[FanCurveProfile], edits: &[FanCurveEdit]) -> Result<()> {
+    let mut seen = Vec::with_capacity(edits.len());
+    for edit in edits {
+        let name = edit.fan_name.as_str();
+        if name.trim().is_empty() {
+            return Err(failure("Fan curve edit name cannot be empty"));
+        }
+        if !seen.contains(&name) {
+            seen.push(name);
+        } else {
+            return Err(failure("Duplicate fan curve edit name"));
+        }
+        if !baseline.iter().any(|b| b.fan_name == name) {
+            return Err(failure("Fan curve edit references an unknown fan"));
+        }
+    }
+    Ok(())
+}
+
+fn verify_baseline_matches_saved(
+    baseline: &[FanCurveProfile],
+    saved: &[FanCurveProfile],
+) -> Result<()> {
+    if baseline.len() != saved.len() {
+        return Err(failure(
+            "Fan curve identities changed externally; refresh before applying",
+        ));
+    }
+    for base in baseline {
+        let Some(current) = saved.iter().find(|s| s.fan_name == base.fan_name) else {
+            return Err(failure(
+                "Fan curve identities changed externally; refresh before applying",
+            ));
+        };
+        if current.temp != base.temp || current.pwm != base.pwm || current.enabled != base.enabled
+        {
+            return Err(failure(
+                "Fan curves changed externally since the draft was loaded; refresh before applying",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn merge_baseline_with_edits(
+    saved: &[FanCurveProfile],
+    edits: &[FanCurveEdit],
+) -> Vec<FanCurveProfile> {
+    saved
+        .iter()
+        .map(|base| {
+            let edit = edits.iter().find(|e| e.fan_name == base.fan_name);
+            let mut next = base.clone();
+            if let Some(edit) = edit {
+                for i in 0..8 {
+                    if let Some(t) = edit.points[i].0 {
+                        next.temp[i] = t;
+                    }
+                    if let Some(p) = edit.points[i].1 {
+                        next.pwm[i] = p;
+                    }
+                }
+            }
+            next
+        })
+        .collect()
 }
 
 fn validate_fan_curves(curves: &[FanCurveProfile]) -> Result<()> {
