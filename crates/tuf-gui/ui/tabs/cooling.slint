@@ -16,6 +16,8 @@ export component CoolingTab inherits VerticalLayout {
     in property <bool> fan_available;
     in property <bool> custom_fans;
     in property <bool> fan_curves_available;
+    in property <bool> fan_reset_available: false;
+    in property <string> fan_read_only_reason;
     in property <[int]> cpu_curve_temps;
     in property <[int]> cpu_curve_pwms;
     in property <[int]> gpu_curve_temps;
@@ -101,9 +103,14 @@ export component CoolingTab inherits VerticalLayout {
                     horizontal-stretch: 1;
                     text: "Responsive Preset";
                     active: root.custom_fans;
-                    available: !root.busy && !root.custom_fans;
+                    available: !root.busy && root.fan_curves_available && !root.custom_fans && !root.ppt_enabled;
                     clicked => { root.fan_preset(true); }
                 }
+            }
+            if !root.fan_curves_available && root.fan_read_only_reason != "" : RowDivider {}
+            if !root.fan_curves_available && root.fan_read_only_reason != "" : ActionRow {
+                title: "Custom Curves Read-Only";
+                subtitle: root.fan_read_only_reason;
             }
         }
     }
@@ -144,8 +151,8 @@ export component CoolingTab inherits VerticalLayout {
                 SegmentButton {
                     horizontal-stretch: 1;
                     compact: true;
-                    text: "Reset to Defaults";
-                    available: !root.busy && root.fan_curves_available && !root.ppt_enabled;
+                    text: "Restore Firmware Curves";
+                    available: !root.busy && root.fan_curves_available && root.fan_reset_available && !root.ppt_enabled;
                     clicked => {
                         cpu_grid.reset_dirty();
                         gpu_grid.reset_dirty();
@@ -239,7 +246,7 @@ export component CoolingTab inherits VerticalLayout {
             if (root.ppt_available || (root.ppt_enabled && (root.cpu_range != "" || root.sppt_available))) && root.ppt_enabled && root.fppt_available : RowDivider {}
             if root.ppt_enabled && root.fppt_available : ControlBlock {
                 title: "Peak CPU Boost (FPPT)";
-                subtitle: root.fppt_range != "" ? "Allowed range: " + root.fppt_range : "Fast PPT PL3 peak boost limit";
+                subtitle: root.fppt_range != "" ? "Firmware range: " + root.fppt_range : "Fast PPT PL3 boost limit within firmware bounds";
                 detail: root.fppt_watts;
                 fppt_input := LineEdit {
                     horizontal-stretch: 1;

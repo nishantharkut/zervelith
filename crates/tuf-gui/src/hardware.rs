@@ -6,7 +6,10 @@ use std::time::{Duration, Instant};
 #[cfg(test)]
 use tuf_core::dbus::display::DdcAccessStatus;
 use tuf_core::{
-    dbus::asus_client::{FanCurveProfile, PlatformAutomationState},
+    dbus::asus_client::{
+        AutomationApplyReport, FanCurveEdit, FanCurveProfile, FanLayoutSupport, GpuModeState,
+        PlatformAutomationState, TuningContext,
+    },
     dbus::display::{DisplayClient, ExternalDisplaySnapshot, MonitorCapabilities},
     platform::PowerProfilesClient,
     AsusDbusClient, KeyboardState, Profile,
@@ -197,6 +200,7 @@ pub struct HardwareQueue {
     settings: Arc<Mutex<controls::AppSettings>>,
     charge_available: Arc<AtomicBool>,
     profile_available: Arc<AtomicBool>,
+    fan_baseline: Arc<Mutex<Option<(u32, Vec<FanCurveProfile>)>>>,
 }
 
 impl HardwareQueue {
@@ -266,6 +270,65 @@ impl HardwareQueue {
         let settings = self.settings_snapshot();
         let cache = self.display_cache.lock().unwrap_or_else(|e| e.into_inner());
         apply_display_cache_to_ui(app, &cache, &settings);
+    }
+
+    pub fn build_fan_curve_edits(
+        &self,
+        profile: u32,
+        cpu_temps: &[i32],
+        cpu_pwms: &[i32],
+        gpu_temps: &[i32],
+        gpu_pwms: &[i32],
+    ) -> Result<(Vec<FanCurveProfile>, Vec<FanCurveEdit>), String> {
+        let (parsed_cpu_t, parsed_cpu_p) = controls::parse_fan_curve_points(cpu_temps, cpu_pwms)?;
+        let (parsed_gpu_t, parsed_gpu_p) = controls::parse_fan_curve_points(gpu_temps, gpu_pwms)?;
+
+        let guard = self.fan_baseline.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((base_profile, ref baseline)) = *guard else {
+            return Err("Refresh fan curves for the active profile before applying".into());
+        };
+        if base_profile != profile {
+            return Err("Platform profile changed; refresh fan curves before applying".into());
+        }
+        let edits = ["CPU", "GPU"]
+            .into_iter()
+            .filter_map(|name| {
+                let base = baseline.iter().find(|c| c.fan_name == name)?;
+                let (temps, pwms, raw_temps, raw_pwms) = if name == "CPU" {
+                    (cpu_temps, cpu_pwms, parsed_cpu_t, parsed_cpu_p)
+                } else {
+                    (gpu_temps, gpu_pwms, parsed_gpu_t, parsed_gpu_p)
+                };
+                let mut points = [(None, None); 8];
+                let mut any = false;
+                for i in 0..8 {
+                    if temps[i] != i32::from(base.temp[i]) {
+                        points[i].0 = Some(raw_temps[i]);
+                        any = true;
+                    }
+                    if pwms[i] != controls::pwm_to_percent(base.pwm[i]) {
+                        points[i].1 = Some(raw_pwms[i]);
+                        any = true;
+                    }
+                }
+                any.then(|| FanCurveEdit {
+                    fan_name: name.into(),
+                    points,
+                })
+            })
+            .collect();
+        Ok((baseline.clone(), edits))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fan_baseline_for_test(&self, profile: u32, curves: Vec<FanCurveProfile>) {
+        self.set_fan_baseline(Some((profile, curves)));
+    }
+
+    fn set_fan_baseline(&self, next: Option<(u32, Vec<FanCurveProfile>)>) {
+        if let Ok(mut guard) = self.fan_baseline.lock() {
+            *guard = next;
+        }
     }
 
     pub fn topology_backend(&self) -> &'static str {
@@ -767,18 +830,29 @@ pub enum Action {
     FanPreset(u32, bool),
     ApplyFanCurves {
         profile: u32,
-        cpu_temps: [u8; 8],
-        cpu_pwms: [u8; 8],
-        gpu_temps: [u8; 8],
-        gpu_pwms: [u8; 8],
+        baseline: Vec<FanCurveProfile>,
+        edits: Vec<FanCurveEdit>,
+        enable: bool,
     },
     ResetFanCurves(u32),
     GpuMode(i32),
     CancelGpu,
-    CpuTuning(bool),
-    CpuLimit(i32),
-    SpptLimit(i32),
-    FpptLimit(i32),
+    CpuTuning {
+        enabled: bool,
+        context: TuningContext,
+    },
+    CpuLimit {
+        watts: i32,
+        context: TuningContext,
+    },
+    SpptLimit {
+        watts: i32,
+        context: TuningContext,
+    },
+    FpptLimit {
+        watts: i32,
+        context: TuningContext,
+    },
     GpuTemperature(i32),
     NvBoost(i32),
     BuiltinBrightness(i32),
@@ -878,22 +952,22 @@ impl Action {
             Self::LinkedEpp(enabled) => client.set_platform_profile_linked_epp(*enabled),
             Self::Profile(profile) => client.set_profile(*profile),
             Self::FanPreset(profile, enabled) => client.set_responsive_fans(*profile, *enabled),
-            Self::ApplyFanCurves {
-                profile,
-                cpu_temps,
-                cpu_pwms,
-                gpu_temps,
-                gpu_pwms,
-            } => apply_custom_fan_curves(
-                client, *profile, *cpu_temps, *cpu_pwms, *gpu_temps, *gpu_pwms,
-            ),
+            Self::ApplyFanCurves { .. } => unreachable!("handled directly by hardware worker"),
             Self::ResetFanCurves(profile) => client.reset_fan_curves_to_defaults(*profile),
             Self::GpuMode(mode) => client.queue_gpu_mode(*mode),
             Self::CancelGpu => client.cancel_gpu_change(),
-            Self::CpuTuning(enabled) => client.set_ppt_enabled(*enabled),
-            Self::CpuLimit(watts) => client.set_spl_limit(*watts),
-            Self::SpptLimit(watts) => client.set_sppt_limit(*watts),
-            Self::FpptLimit(watts) => client.set_fppt_limit(*watts),
+            Self::CpuTuning { enabled, context } => {
+                client.set_ppt_enabled_in_context(*enabled, *context).map(|_| ())
+            }
+            Self::CpuLimit { watts, context } => {
+                client.set_spl_limit_in_context(*watts, *context).map(|_| ())
+            }
+            Self::SpptLimit { watts, context } => {
+                client.set_sppt_limit_in_context(*watts, *context).map(|_| ())
+            }
+            Self::FpptLimit { watts, context } => {
+                client.set_fppt_limit_in_context(*watts, *context).map(|_| ())
+            }
             Self::GpuTemperature(degrees) => client.set_nv_temp_target(*degrees),
             Self::NvBoost(watts) => client.set_nv_dynamic_boost(*watts),
             Self::BuiltinBrightness(_)
@@ -957,10 +1031,10 @@ impl Action {
             Self::LinkedEpp(_)
             | Self::GpuMode(_)
             | Self::CancelGpu
-            | Self::CpuTuning(_)
-            | Self::CpuLimit(_)
-            | Self::SpptLimit(_)
-            | Self::FpptLimit(_)
+            | Self::CpuTuning { .. }
+            | Self::CpuLimit { .. }
+            | Self::SpptLimit { .. }
+            | Self::FpptLimit { .. }
             | Self::GpuTemperature(_)
             | Self::NvBoost(_) => ActionTarget::Global,
         }
@@ -1015,60 +1089,27 @@ impl Action {
     }
 }
 
-fn apply_custom_fan_curves(
-    client: &AsusDbusClient,
-    profile: u32,
-    cpu_temps: [u8; 8],
-    cpu_pwms: [u8; 8],
-    gpu_temps: [u8; 8],
-    gpu_pwms: [u8; 8],
-) -> zbus::Result<()> {
-    let existing = client.get_fan_curves(profile)?;
-    if select_cpu_gpu_curves(Some(&existing)).is_none() {
-        return Err(zbus::Error::Failure(
-            "Custom fan control is unavailable for this unverified fan layout".into(),
-        ));
-    }
-    let curves: Vec<FanCurveProfile> = existing
-        .into_iter()
-        .map(|curve| {
-            let is_cpu = curve.fan_name == "CPU";
-            let (temp, pwm) = if is_cpu {
-                (cpu_temps, cpu_pwms)
-            } else {
-                (gpu_temps, gpu_pwms)
-            };
-            FanCurveProfile {
-                fan_name: curve.fan_name,
-                pwm,
-                temp,
-                enabled: true,
-            }
-        })
-        .collect();
-    client.set_custom_fan_curves(profile, &curves)
-}
-
 #[derive(Default)]
 struct Snapshot {
     profile: Option<Profile>,
     choices: Vec<u32>,
+    asus_present: bool,
     power_profiles_only: bool,
     automation: Option<PlatformAutomationState>,
-    gpu_state: Option<(i32, bool)>,
+    gpu_state: Option<GpuModeState>,
     ppt_enabled: Option<bool>,
-    cpu_bounds: Option<(i32, i32)>,
-    sppt_bounds: Option<(i32, i32)>,
-    fppt_bounds: Option<(i32, i32)>,
-    gpu_bounds: Option<(i32, i32)>,
-    nv_boost_bounds: Option<(i32, i32)>,
+    cpu_spec: Option<(i32, i32, i32)>,
+    sppt_spec: Option<(i32, i32, i32)>,
+    fppt_spec: Option<(i32, i32, i32)>,
+    gpu_spec: Option<(i32, i32, i32)>,
+    nv_boost_spec: Option<(i32, i32, i32)>,
     builtin_available: bool,
     builtin_name: Option<String>,
     builtin_brightness: Option<i32>,
     builtin_refresh: Option<(i32, i32, i32)>,
     custom_fans: Option<bool>,
     fan_curves: Option<Vec<FanCurveProfile>>,
-    graphics: Option<&'static str>,
+    fan_support: Option<FanLayoutSupport>,
     spl: Option<i32>,
     sppt: Option<i32>,
     fppt: Option<i32>,
@@ -1081,27 +1122,34 @@ struct Snapshot {
 
 impl Snapshot {
     fn read(client: &AsusDbusClient) -> Self {
-        let profile = client.get_active_profile().ok();
+        let active_result = client.get_active_profile();
+        let profile = active_result.as_ref().ok().copied();
+        let asus_present = match &active_result {
+            Ok(_) => true,
+            Err(err) => !AsusDbusClient::is_service_unavailable(err),
+        };
         let fan_curves = profile.and_then(|p| client.get_fan_curves(p as u32).ok());
+        let fan_support = profile.map(|p| client.fan_layout_support(p as u32));
         Self {
             profile,
             choices: client.choices().unwrap_or_default(),
+            asus_present,
             power_profiles_only: false,
             automation: client.platform_automation_state().ok(),
-            gpu_state: client.gpu_state().ok(),
+            gpu_state: client.gpu_mode_state().ok(),
             ppt_enabled: client.ppt_enabled().ok(),
-            cpu_bounds: client.tuning_bounds("ppt_pl1_spl").ok(),
-            sppt_bounds: client.tuning_bounds("ppt_pl2_sppt").ok(),
-            fppt_bounds: client.tuning_bounds("ppt_pl3_fppt").ok(),
-            gpu_bounds: client.tuning_bounds("nv_temp_target").ok(),
-            nv_boost_bounds: client.tuning_bounds("nv_dynamic_boost").ok(),
+            cpu_spec: client.tuning_spec("ppt_pl1_spl").ok(),
+            sppt_spec: client.tuning_spec("ppt_pl2_sppt").ok(),
+            fppt_spec: client.tuning_spec("ppt_pl3_fppt").ok(),
+            gpu_spec: client.tuning_spec("nv_temp_target").ok(),
+            nv_boost_spec: client.tuning_spec("nv_dynamic_boost").ok(),
             builtin_available: false,
             builtin_name: None,
             builtin_brightness: None,
             builtin_refresh: None,
             custom_fans: client.active_custom_fans().ok(),
             fan_curves,
-            graphics: client.graphics_summary().ok(),
+            fan_support,
             spl: client.get_spl_limit().ok().filter(|value| *value >= 0),
             sppt: client.get_sppt_limit().ok().filter(|value| *value >= 0),
             fppt: client.get_fppt_limit().ok().filter(|value| *value >= 0),
@@ -1117,8 +1165,11 @@ impl Snapshot {
         asus: &mut Option<AsusDbusClient>,
         ppd: &mut Option<PowerProfilesClient>,
     ) -> Self {
-        let mut snap = connect(asus).map_or_else(|_| Self::default(), Self::read);
-        if snap.profile.is_none() {
+        let mut snap = match connect(asus) {
+            Ok(c) => Self::read(c),
+            Err(_) => Self::default(),
+        };
+        if snap.profile.is_none() && !snap.asus_present {
             if let Ok(p) = power_profiles_client(ppd) {
                 snap.profile = p.active_profile().ok();
                 snap.choices = p
@@ -1142,6 +1193,13 @@ impl Snapshot {
         app.set_profile(self.profile.map_or("Unavailable", |p| p.as_str()).into());
         app.set_profile_id(self.profile.map_or(-1, |p| p as i32));
         app.set_profile_choices(choice_mask(&self.choices, &[0, 1, 2, 3]));
+        let (opt_ids, opt_labels) = ordered_profile_options(&self.choices);
+        update_int_model_if_changed(app.get_profile_option_ids(), &opt_ids, |m| {
+            app.set_profile_option_ids(m)
+        });
+        update_str_model_if_changed(app.get_profile_option_labels(), &opt_labels, |m| {
+            app.set_profile_option_labels(m)
+        });
         app.set_power_profiles_available(self.profile.is_some() || !self.choices.is_empty());
         app.set_fan_available(self.custom_fans.is_some());
         app.set_custom_fans(self.custom_fans == Some(true));
@@ -1155,51 +1213,53 @@ impl Snapshot {
             app.set_linked_epp(auto.linked_epp);
         }
 
-        let (mode, queued) = self.gpu_state.unwrap_or((-1, false));
-        app.set_gpu_mode(mode);
-        app.set_gpu_queued(queued);
+        apply_gpu_state_to_ui(app, self.gpu_state.as_ref());
         app.set_ppt_available(self.ppt_enabled.is_some());
         app.set_ppt_enabled(self.ppt_enabled == Some(true));
-        app.set_cpu_range(format_range(self.cpu_bounds, " W"));
-        app.set_sppt_available(self.sppt_bounds.is_some());
-        app.set_sppt_range(format_range(self.sppt_bounds, " W"));
+        app.set_cpu_range(format_spec_range(self.cpu_spec, " W"));
+        app.set_sppt_available(self.sppt_spec.is_some());
+        app.set_sppt_range(format_spec_range(self.sppt_spec, " W"));
         app.set_sppt_watts(value_with_unit(self.sppt, " W"));
-        app.set_fppt_available(self.fppt_bounds.is_some());
-        app.set_fppt_range(format_range(self.fppt_bounds, " W"));
+        app.set_fppt_available(self.fppt_spec.is_some());
+        app.set_fppt_range(format_spec_range(self.fppt_spec, " W"));
         app.set_fppt_watts(value_with_unit(self.fppt, " W"));
-        app.set_gpu_range(format_range(self.gpu_bounds, "°C"));
-        app.set_nv_boost_available(self.nv_boost_bounds.is_some());
-        app.set_nv_boost_range(format_range(self.nv_boost_bounds, " W"));
+        app.set_gpu_range(format_spec_range(self.gpu_spec, "°C"));
+        app.set_nv_boost_available(self.nv_boost_spec.is_some());
+        app.set_nv_boost_range(format_spec_range(self.nv_boost_spec, " W"));
         app.set_nv_boost_watts(value_with_unit(self.nv_boost, " W"));
 
-        if let Some((cpu_curve, gpu_curve)) = select_cpu_gpu_curves(self.fan_curves.as_deref()) {
-            let cpu_t: Vec<i32> = cpu_curve.temp.iter().map(|&t| i32::from(t)).collect();
-            let cpu_p: Vec<i32> = cpu_curve
-                .pwm
-                .iter()
-                .map(|&p| controls::pwm_to_percent(p))
-                .collect();
-            let gpu_t: Vec<i32> = gpu_curve.temp.iter().map(|&t| i32::from(t)).collect();
-            let gpu_p: Vec<i32> = gpu_curve
-                .pwm
-                .iter()
-                .map(|&p| controls::pwm_to_percent(p))
-                .collect();
+        let fan_support = self.fan_support.as_ref();
+        let supported_2fan = matches!(fan_support, Some(FanLayoutSupport::Supported2Fan { .. }));
+        let reset_supported = matches!(
+            fan_support,
+            Some(FanLayoutSupport::Supported2Fan {
+                reset_supported: true,
+                ..
+            })
+        );
+        let read_only_reason = match fan_support {
+            Some(FanLayoutSupport::ReadOnly { reason }) => reason.as_str(),
+            _ => "",
+        };
+
+        if let (true, Some((cpu_curve, gpu_curve))) =
+            (supported_2fan, select_cpu_gpu_curves(self.fan_curves.as_deref()))
+        {
             app.set_fan_curves_available(true);
-            update_int_model_if_changed(app.get_cpu_curve_temps(), &cpu_t, |m| {
-                app.set_cpu_curve_temps(m)
-            });
-            update_int_model_if_changed(app.get_cpu_curve_pwms(), &cpu_p, |m| {
-                app.set_cpu_curve_pwms(m)
-            });
-            update_int_model_if_changed(app.get_gpu_curve_temps(), &gpu_t, |m| {
-                app.set_gpu_curve_temps(m)
-            });
-            update_int_model_if_changed(app.get_gpu_curve_pwms(), &gpu_p, |m| {
-                app.set_gpu_curve_pwms(m)
-            });
+            app.set_fan_reset_available(reset_supported);
+            app.set_fan_read_only_reason("".into());
+            apply_fan_pair_to_ui(app, cpu_curve, gpu_curve);
         } else {
             app.set_fan_curves_available(false);
+            app.set_fan_reset_available(false);
+            app.set_fan_read_only_reason(
+                if self.custom_fans.is_some() {
+                    read_only_reason
+                } else {
+                    ""
+                }
+                .into(),
+            );
         }
 
         app.set_builtin_available(self.builtin_available);
@@ -1217,7 +1277,6 @@ impl Snapshot {
 
         apply_display_cache_to_ui(app, cache, settings);
 
-        app.set_graphics(self.graphics.unwrap_or("Unavailable").into());
         app.set_fans(
             match self.custom_fans {
                 Some(true) => "Custom curves configured in asusd",
@@ -1513,11 +1572,115 @@ fn update_str_model_if_changed(
     }
 }
 
-fn format_range(bounds: Option<(i32, i32)>, unit: &str) -> SharedString {
-    match bounds {
-        Some((min, max)) if min >= 0 => format!("{min}–{max}{unit}").into(),
+fn format_spec_range(spec: Option<(i32, i32, i32)>, unit: &str) -> SharedString {
+    match spec {
+        Some((min, max, step)) if min >= 0 && step > 1 => {
+            format!("{min}–{max}{unit} (step {step})").into()
+        }
+        Some((min, max, _)) if min >= 0 => format!("{min}–{max}{unit}").into(),
         _ => "".into(),
     }
+}
+
+fn ordered_profile_options(choices: &[u32]) -> (Vec<i32>, Vec<String>) {
+    let mut ids = Vec::with_capacity(4);
+    for id in [3u32, 2, 0, 1] {
+        if choices.contains(&id) && !ids.contains(&(id as i32)) {
+            ids.push(id as i32);
+        }
+    }
+    let labels = ids
+        .iter()
+        .filter_map(|&id| Profile::from_u32(id as u32).map(|p| p.as_str().to_string()))
+        .collect();
+    (ids, labels)
+}
+
+fn gpu_mode_short_label(mode: i32) -> &'static str {
+    match mode {
+        0 => "Eco",
+        1 => "Hybrid",
+        2 => "Ultimate",
+        _ => "Unknown",
+    }
+}
+
+fn apply_gpu_state_to_ui(app: &AppWindow, state: Option<&GpuModeState>) {
+    let Some(state) = state else {
+        app.set_gpu_mode(-1);
+        app.set_gpu_queued(false);
+        app.set_gpu_queued_mode(-1);
+        app.set_gpu_supported_modes(0);
+        app.set_gpu_pending_label("".into());
+        app.set_graphics("Unavailable".into());
+        return;
+    };
+    app.set_gpu_mode(state.active_mode);
+    app.set_gpu_queued(state.restart_required);
+    app.set_gpu_queued_mode(state.queued_mode.unwrap_or(-1));
+    let mask = state.supported_modes.iter().fold(0, |acc, &mode| {
+        if matches!(mode, 0..=2) {
+            acc | (1 << mode)
+        } else {
+            acc
+        }
+    });
+    app.set_gpu_supported_modes(mask);
+    let pending = if state.restart_required {
+        match state.queued_mode {
+            Some(target) => format!(
+                "Active: {} · Queued for restart: {}",
+                gpu_mode_short_label(state.active_mode),
+                gpu_mode_short_label(target)
+            ),
+            None => format!(
+                "Active: {} · Change queued for restart",
+                gpu_mode_short_label(state.active_mode)
+            ),
+        }
+    } else {
+        String::new()
+    };
+    app.set_gpu_pending_label(pending.into());
+    if state.restart_required {
+        app.set_graphics("Change queued by asusd for shutdown".into());
+    } else {
+        app.set_graphics(
+            match state.active_mode {
+                0 => "Integrated GPU only",
+                1 => "Hybrid",
+                _ => "Dedicated GPU",
+            }
+            .into(),
+        );
+    }
+}
+
+fn apply_fan_pair_to_ui(app: &AppWindow, cpu_curve: &FanCurveProfile, gpu_curve: &FanCurveProfile) {
+    let cpu_t: Vec<i32> = cpu_curve.temp.iter().map(|&t| i32::from(t)).collect();
+    let cpu_p: Vec<i32> = cpu_curve
+        .pwm
+        .iter()
+        .map(|&p| controls::pwm_to_percent(p))
+        .collect();
+    let gpu_t: Vec<i32> = gpu_curve.temp.iter().map(|&t| i32::from(t)).collect();
+    let gpu_p: Vec<i32> = gpu_curve
+        .pwm
+        .iter()
+        .map(|&p| controls::pwm_to_percent(p))
+        .collect();
+    update_int_model_if_changed(app.get_cpu_curve_temps(), &cpu_t, |m| {
+        app.set_cpu_curve_temps(m)
+    });
+    update_int_model_if_changed(app.get_cpu_curve_pwms(), &cpu_p, |m| {
+        app.set_cpu_curve_pwms(m)
+    });
+    update_int_model_if_changed(app.get_gpu_curve_temps(), &gpu_t, |m| {
+        app.set_gpu_curve_temps(m)
+    });
+    update_int_model_if_changed(app.get_gpu_curve_pwms(), &gpu_p, |m| {
+        app.set_gpu_curve_pwms(m)
+    });
 }
 
 fn vcp_preset_to_ui(vcp: u16) -> i32 {
@@ -1573,13 +1736,10 @@ impl Action {
             Self::ResetFanCurves(_) => Some("Default fan curves"),
             Self::GpuMode(_) => Some("GPU mode"),
             Self::CancelGpu => Some("GPU change cancellation"),
-            Self::CpuTuning(bool_val) => {
-                let _ = bool_val;
-                Some("CPU tuning")
-            }
-            Self::CpuLimit(_) => Some("CPU sustained limit"),
-            Self::SpptLimit(_) => Some("CPU SPPT boost limit"),
-            Self::FpptLimit(_) => Some("CPU FPPT boost limit"),
+            Self::CpuTuning { enabled: _, .. } => Some("CPU tuning"),
+            Self::CpuLimit { .. } => Some("CPU sustained limit"),
+            Self::SpptLimit { .. } => Some("CPU SPPT boost limit"),
+            Self::FpptLimit { .. } => Some("CPU FPPT boost limit"),
             Self::GpuTemperature(_) => Some("NVIDIA thermal target"),
             Self::NvBoost(_) => Some("NVIDIA dynamic boost"),
             Self::BuiltinBrightness(_) => Some("Laptop brightness"),
@@ -1623,32 +1783,129 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                 let label = action.label().unwrap_or("Hardware change");
                 let mut outcome = ActionOutcome::Done;
                 let mut linked_result: Option<(Option<i32>, Vec<(String, i32)>, Vec<String>)> = None;
+                let mut automation_readback: Option<PlatformAutomationState> = None;
+                let mut fan_readback: Option<Vec<FanCurveProfile>> = None;
+                let mut gpu_refresh: Option<GpuModeState> = None;
                 let result = match &action {
-                    Action::CycleProfile => {
-                        match connect(&mut client).and_then(|c| c.cycle_profile()) {
+                    Action::CycleProfile => match connect(&mut client) {
+                        Ok(c) => match c.cycle_profile() {
                             Ok(profile) => {
                                 outcome = ActionOutcome::Profile(profile);
                                 Ok(())
                             }
-                            Err(asus_err) => match cycle_power_profile(&mut ppd) {
-                                Ok(profile) => {
-                                    outcome = ActionOutcome::Profile(profile);
-                                    Ok(())
+                            Err(asus_err) if AsusDbusClient::is_service_unavailable(&asus_err) => {
+                                match cycle_power_profile(&mut ppd) {
+                                    Ok(profile) => {
+                                        outcome = ActionOutcome::Profile(profile);
+                                        Ok(())
+                                    }
+                                    Err(_) => Err(asus_err),
                                 }
-                                Err(_) => Err(asus_err),
-                            },
+                            }
+                            Err(asus_err) => Err(asus_err),
+                        },
+                        Err(asus_err) => match cycle_power_profile(&mut ppd) {
+                            Ok(profile) => {
+                                outcome = ActionOutcome::Profile(profile);
+                                Ok(())
+                            }
+                            Err(_) => Err(asus_err),
+                        },
+                    },
+                    Action::Profile(profile) => match connect(&mut client) {
+                        Ok(c) => match c.set_profile(*profile) {
+                            Ok(()) => Ok(()),
+                            Err(asus_err) if AsusDbusClient::is_service_unavailable(&asus_err) => {
+                                match Profile::from_u32(*profile) {
+                                    Some(prof) => power_profiles_client(&mut ppd)
+                                        .and_then(|p| p.set_profile(prof))
+                                        .or(Err(asus_err)),
+                                    None => Err(asus_err),
+                                }
+                            }
+                            Err(asus_err) => Err(asus_err),
+                        },
+                        Err(asus_err) => match Profile::from_u32(*profile) {
+                            Some(prof) => power_profiles_client(&mut ppd)
+                                .and_then(|p| p.set_profile(prof))
+                                .or(Err(asus_err)),
+                            None => Err(asus_err),
+                        },
+                    },
+                    Action::AcAutomation(enabled, target)
+                    | Action::BatteryAutomation(enabled, target) => {
+                        let is_ac = matches!(action, Action::AcAutomation(_, _));
+                        match connect(&mut client) {
+                            Ok(c) => {
+                                let res = if is_ac {
+                                    c.apply_ac_automation(*enabled, *target)
+                                } else {
+                                    c.apply_battery_automation(*enabled, *target)
+                                };
+                                match res {
+                                    Ok(AutomationApplyReport {
+                                        state,
+                                        partial_detail,
+                                    }) => {
+                                        automation_readback = Some(state);
+                                        if let Some(detail) = partial_detail {
+                                            outcome = ActionOutcome::PartiallyApplied { detail };
+                                        }
+                                        Ok(())
+                                    }
+                                    Err(err) => {
+                                        automation_readback = c.platform_automation_state().ok();
+                                        Err(err)
+                                    }
+                                }
+                            }
+                            Err(err) => Err(err),
                         }
                     }
-                    Action::Profile(profile) => {
-                        match connect(&mut client).and_then(|c| c.set_profile(*profile)) {
-                            Ok(()) => Ok(()),
-                            Err(asus_err) => match Profile::from_u32(*profile) {
-                                Some(prof) => power_profiles_client(&mut ppd)
-                                    .and_then(|p| p.set_profile(prof))
-                                    .or(Err(asus_err)),
-                                None => Err(asus_err),
-                            },
+                    Action::ApplyFanCurves {
+                        profile,
+                        baseline,
+                        edits,
+                        enable,
+                    } => connect(&mut client).and_then(|c| {
+                        let res = c.apply_fan_curve_edits(*profile, baseline, edits, *enable)?;
+                        queue.set_fan_baseline(Some((*profile, res.curves.clone())));
+                        fan_readback = Some(res.curves);
+                        Ok(())
+                    }),
+                    Action::CpuTuning { enabled, context } => connect(&mut client).and_then(|c| {
+                        if let Some(detail) = c.set_ppt_enabled_in_context(*enabled, *context)? {
+                            outcome = ActionOutcome::PartiallyApplied { detail };
                         }
+                        Ok(())
+                    }),
+                    Action::CpuLimit { watts, context } => connect(&mut client).and_then(|c| {
+                        let res = c.set_spl_limit_in_context(*watts, *context)?;
+                        if let Some(detail) = res.partial_detail {
+                            outcome = ActionOutcome::PartiallyApplied { detail };
+                        }
+                        Ok(())
+                    }),
+                    Action::SpptLimit { watts, context } => connect(&mut client).and_then(|c| {
+                        let res = c.set_sppt_limit_in_context(*watts, *context)?;
+                        if let Some(detail) = res.partial_detail {
+                            outcome = ActionOutcome::PartiallyApplied { detail };
+                        }
+                        Ok(())
+                    }),
+                    Action::FpptLimit { watts, context } => connect(&mut client).and_then(|c| {
+                        let res = c.set_fppt_limit_in_context(*watts, *context)?;
+                        if let Some(detail) = res.partial_detail {
+                            outcome = ActionOutcome::PartiallyApplied { detail };
+                        }
+                        Ok(())
+                    }),
+                    Action::GpuMode(_) | Action::CancelGpu => {
+                        let res = connect(&mut client).and_then(|c| action.apply(c));
+                        gpu_refresh = connect(&mut client)
+                            .and_then(|c| c.gpu_mode_state())
+                            .ok();
+                        res
                     }
                     Action::StepMonitorBrightness(delta) => {
                         display_client(&mut display).and_then(|d| {
@@ -1786,6 +2043,21 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                         linked_result.as_ref().and_then(|(b, _, _)| *b),
                         &report,
                     );
+                    if let Some(auto) = automation_readback {
+                        app.set_change_profile_on_ac(auto.change_on_ac);
+                        app.set_profile_on_ac(auto.profile_on_ac as i32);
+                        app.set_change_profile_on_battery(auto.change_on_battery);
+                        app.set_profile_on_battery(auto.profile_on_battery as i32);
+                    }
+                    if let Some(ref curves) = fan_readback {
+                        app.set_custom_fans(curves.iter().all(|c| c.enabled));
+                        if let Some((cpu_curve, gpu_curve)) = select_cpu_gpu_curves(Some(curves)) {
+                            apply_fan_pair_to_ui(&app, cpu_curve, gpu_curve);
+                        }
+                    }
+                    if let Some(ref gpu_state) = gpu_refresh {
+                        apply_gpu_state_to_ui(&app, Some(gpu_state));
+                    }
                     if !queue_for_ui.has_pending_actions() {
                         app.set_busy(false);
                     }
@@ -1805,9 +2077,12 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                             | Action::FanPreset(_, _)
                             | Action::ApplyFanCurves { .. }
                             | Action::ResetFanCurves(_)
-                            | Action::CpuLimit(_)
-                            | Action::SpptLimit(_)
-                            | Action::FpptLimit(_)
+                            | Action::GpuMode(_)
+                            | Action::CancelGpu
+                            | Action::CpuTuning { .. }
+                            | Action::CpuLimit { .. }
+                            | Action::SpptLimit { .. }
+                            | Action::FpptLimit { .. }
                             | Action::GpuTemperature(_)
                             | Action::NvBoost(_) => {
                                 queue_for_ui.request_poll();
@@ -1830,6 +2105,13 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                 let disp_result =
                     display_client(&mut display).and_then(|d| d.snapshot(force_ddc));
                 let mut snapshot = Snapshot::read_with_fallback(&mut client, &mut ppd);
+                if let (Some(profile), Some(curves)) =
+                    (snapshot.profile, snapshot.fan_curves.as_ref())
+                {
+                    queue.set_fan_baseline(Some((profile as u32, curves.clone())));
+                } else if snapshot.profile.is_some() {
+                    queue.set_fan_baseline(None);
+                }
                 let mut auto_refresh_notice = None;
                 if let Ok(mut disp) = disp_result {
                     snapshot.builtin_available = disp.builtin_available;
@@ -2048,6 +2330,14 @@ fn classify_error_outcome(error: &zbus::Error) -> OutcomeState {
         || lower.contains("ambiguous")
         || lower.contains("cancel or apply")
         || lower.contains("switch to automatic")
+        || lower.contains("not monotonic")
+        || lower.contains("changed externally")
+        || lower.contains("step by")
+        || lower.contains("outside the firmware range")
+        || lower.contains("cannot exceed")
+        || lower.contains("cannot be below")
+        || lower.contains("profile changed")
+        || lower.contains("power source changed")
         || lower.contains("invalid")
     {
         return OutcomeState::RejectedBeforeWrite;
@@ -2331,32 +2621,17 @@ impl Action {
             }
             Self::DisableNvidiaOnBattery(enabled) => app.set_disable_nvidia_on_battery(*enabled),
             Self::LinkedEpp(enabled) => app.set_linked_epp(*enabled),
-            Self::ApplyFanCurves {
-                cpu_temps,
-                cpu_pwms,
-                gpu_temps,
-                gpu_pwms,
-                ..
-            } => {
-                app.set_custom_fans(true);
-                let ct: Vec<i32> = cpu_temps.iter().map(|&t| i32::from(t)).collect();
-                let cp: Vec<i32> = cpu_pwms
-                    .iter()
-                    .map(|&p| controls::pwm_to_percent(p))
-                    .collect();
-                let gt: Vec<i32> = gpu_temps.iter().map(|&t| i32::from(t)).collect();
-                let gp: Vec<i32> = gpu_pwms
-                    .iter()
-                    .map(|&p| controls::pwm_to_percent(p))
-                    .collect();
-                app.set_cpu_curve_temps(ModelRc::new(VecModel::from(ct)));
-                app.set_cpu_curve_pwms(ModelRc::new(VecModel::from(cp)));
-                app.set_gpu_curve_temps(ModelRc::new(VecModel::from(gt)));
-                app.set_gpu_curve_pwms(ModelRc::new(VecModel::from(gp)));
+            Self::ApplyFanCurves { enable, .. } => {
+                app.set_custom_fans(*enable);
             }
             Self::ResetFanCurves(_) => app.set_custom_fans(false),
-            Self::SpptLimit(watts) => app.set_sppt_watts(value_with_unit(Some(*watts), " W")),
-            Self::FpptLimit(watts) => app.set_fppt_watts(value_with_unit(Some(*watts), " W")),
+            Self::CpuLimit { watts, .. } => app.set_spl(value_with_unit(Some(*watts), " W")),
+            Self::SpptLimit { watts, .. } => {
+                app.set_sppt_watts(value_with_unit(Some(*watts), " W"))
+            }
+            Self::FpptLimit { watts, .. } => {
+                app.set_fppt_watts(value_with_unit(Some(*watts), " W"))
+            }
             Self::NvBoost(watts) => app.set_nv_boost_watts(value_with_unit(Some(*watts), " W")),
             Self::PanelOverdrive(enabled) => app.set_overdrive(*enabled),
             Self::Brightness(level) => app.set_brightness(i32::try_from(*level).unwrap_or(-1)),
@@ -2370,7 +2645,7 @@ impl Action {
             }
             Self::GpuMode(_) => app.set_gpu_queued(true),
             Self::CancelGpu => app.set_gpu_queued(false),
-            Self::CpuTuning(enabled) => app.set_ppt_enabled(*enabled),
+            Self::CpuTuning { enabled, .. } => app.set_ppt_enabled(*enabled),
             Self::BuiltinBrightness(value) => app.set_builtin_brightness(*value),
             Self::DisplayBrightness { value, .. } => app.set_display_brightness(*value),
             Self::DisplayContrast { value, .. } => app.set_display_contrast(*value),
@@ -2401,7 +2676,6 @@ impl Action {
             | Self::OneShotCharge
             | Self::Profile(_)
             | Self::FanPreset(_, _)
-            | Self::CpuLimit(_)
             | Self::GpuTemperature(_)
             | Self::BuiltinRefresh(_)
             | Self::DisplayRefresh { .. }
@@ -2931,5 +3205,100 @@ mod tests {
         cache.topology_backend = "GNOME Mutter";
         assert_eq!(format_status_summary(&cache), "Mutter · 1/1 DDC");
         assert!(format_ddc_permission_hint(&cache).is_empty());
+    }
+
+    #[test]
+    fn ordered_profile_options_keep_quiet_and_low_power_distinct() {
+        assert_eq!(
+            ordered_profile_options(&[0, 1, 3]),
+            (
+                vec![3, 0, 1],
+                vec![
+                    "Low power".into(),
+                    "Balanced".into(),
+                    "Performance".into(),
+                ]
+            )
+        );
+        assert_eq!(
+            ordered_profile_options(&[0, 1, 2, 3]),
+            (
+                vec![3, 2, 0, 1],
+                vec![
+                    "Low power".into(),
+                    "Quiet".into(),
+                    "Balanced".into(),
+                    "Performance".into(),
+                ]
+            )
+        );
+    }
+
+    #[test]
+    fn build_fan_curve_edits_preserves_untouched_raw_pwm_22() {
+        let queue = HardwareQueue::new();
+        let baseline = vec![
+            FanCurveProfile {
+                fan_name: "GPU".into(),
+                pwm: [10, 22, 42, 65, 95, 135, 185, 240],
+                temp: [44, 51, 58, 65, 72, 80, 87, 94],
+                enabled: false,
+            },
+            FanCurveProfile {
+                fan_name: "CPU".into(),
+                pwm: [8, 22, 40, 62, 90, 130, 180, 235],
+                temp: [42, 49, 56, 63, 71, 79, 86, 93],
+                enabled: false,
+            },
+        ];
+        queue.set_fan_baseline_for_test(0, baseline.clone());
+        let cpu_t: Vec<i32> = baseline[1].temp.iter().map(|&t| i32::from(t)).collect();
+        let mut cpu_p: Vec<i32> = baseline[1]
+            .pwm
+            .iter()
+            .map(|&p| controls::pwm_to_percent(p))
+            .collect();
+        let gpu_t: Vec<i32> = baseline[0].temp.iter().map(|&t| i32::from(t)).collect();
+        let gpu_p: Vec<i32> = baseline[0]
+            .pwm
+            .iter()
+            .map(|&p| controls::pwm_to_percent(p))
+            .collect();
+
+        // Change ONLY CPU index 4 duty percentage, leaving index 1 (raw PWM 22) untouched.
+        cpu_p[4] = 45;
+        let (captured, edits) = queue
+            .build_fan_curve_edits(0, &cpu_t, &cpu_p, &gpu_t, &gpu_p)
+            .unwrap();
+        assert_eq!(captured, baseline);
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].fan_name, "CPU");
+        assert_eq!(edits[0].points[1], (None, None));
+        assert_eq!(edits[0].points[4], (None, Some(controls::percent_to_pwm(45))));
+
+        // Mismatched profile rejects before queuing.
+        assert!(queue
+            .build_fan_curve_edits(1, &cpu_t, &cpu_p, &gpu_t, &gpu_p)
+            .is_err());
+    }
+
+    #[test]
+    fn apply_gpu_state_to_ui_sets_queued_target_and_supported_mask() {
+        i_slint_backend_testing::init_no_event_loop();
+        let app = AppWindow::new().unwrap();
+        let state = GpuModeState {
+            active_mode: 1,
+            queued_mode: Some(0),
+            queued_dgpu_disable: Some(1),
+            queued_gpu_mux_mode: None,
+            supported_modes: vec![0, 1],
+            restart_required: true,
+        };
+        apply_gpu_state_to_ui(&app, Some(&state));
+        assert_eq!(app.get_gpu_mode(), 1);
+        assert!(app.get_gpu_queued());
+        assert_eq!(app.get_gpu_queued_mode(), 0);
+        assert_eq!(app.get_gpu_supported_modes(), 0b011);
+        assert!(app.get_gpu_pending_label().contains("Queued for restart: Eco"));
     }
 }

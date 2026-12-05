@@ -9,9 +9,12 @@ import {
 export component QuickPanel inherits VerticalLayout {
     in property <string> profile;
     in property <int> profile-id;
-    in property <int> profile-choices;
+    in property <[int]> profile-option-ids;
+    in property <[string]> profile-option-labels;
     in property <bool> fan-available;
+    in property <bool> fan-curves-available: true;
     in property <bool> custom-fans;
+    in property <string> gpu-pending-label;
     in property <bool> power-profiles-available;
     in property <bool> aura-available;
     in property <bool> battery-present: true;
@@ -150,16 +153,12 @@ export component QuickPanel inherits VerticalLayout {
             if root.power-profiles-available : ControlBlock {
                 title: "Operating Mode";
                 detail: root.profile;
-                for mode[i] in [
-                    { label: "Quiet", id: 2, bit: 4 },
-                    { label: "Balanced", id: 0, bit: 1 },
-                    { label: "Performance", id: 1, bit: 2 }
-                ] : SegmentButton {
+                for label[i] in root.profile-option-labels : SegmentButton {
                     horizontal-stretch: 1;
-                    text: mode.label;
-                    active: root.profile-id == mode.id || (i == 0 && root.profile-id == 3);
-                    available: !root.busy && (root.supported(root.profile-choices, mode.bit) || (i == 0 && root.supported(root.profile-choices, 8)));
-                    clicked => { root.select-profile(i == 0 && !root.supported(root.profile-choices, 4) ? 3 : mode.id); }
+                    text: label;
+                    active: root.profile-id == root.profile-option-ids[i];
+                    available: !root.busy;
+                    clicked => { root.select-profile(root.profile-option-ids[i]); }
                 }
             }
             if root.power-profiles-available && root.fan-available : RowDivider {}
@@ -179,7 +178,7 @@ export component QuickPanel inherits VerticalLayout {
                     compact: true;
                     text: "Responsive";
                     active: root.custom-fans;
-                    available: root.fan-available && !root.busy && !root.custom-fans;
+                    available: root.fan-curves-available && !root.busy && !root.custom-fans;
                     clicked => { root.fan-preset(true); }
                 }
                 SegmentButton {
@@ -202,7 +201,9 @@ export component QuickPanel inherits VerticalLayout {
         PreferencesCard {
             ActionRow {
                 title: "Active GPU Mode";
-                subtitle: "NVIDIA runtime: " + root.nvidia_runtime;
+                subtitle: root.gpu-pending-label != ""
+                    ? root.gpu-pending-label
+                    : "NVIDIA runtime: " + root.nvidia_runtime;
                 ValueBadge {
                     text: root.graphics;
                     highlight: root.graphics == "Ultimate";

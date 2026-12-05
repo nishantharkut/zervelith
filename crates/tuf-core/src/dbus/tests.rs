@@ -59,6 +59,9 @@ struct Platform {
     linked_epp: bool,
     ignore_automation_writes: bool,
     fail_automation_writes: bool,
+    fail_automation_enable_writes: bool,
+    fail_second_automation_target_write: bool,
+    automation_target_writes: usize,
 }
 
 impl Platform {
@@ -79,6 +82,9 @@ impl Platform {
             linked_epp: true,
             ignore_automation_writes: false,
             fail_automation_writes: false,
+            fail_automation_enable_writes: false,
+            fail_second_automation_target_write: false,
+            automation_target_writes: 0,
         }
     }
 
@@ -164,7 +170,7 @@ impl Platform {
             &mut self.change_on_ac,
             enabled,
             self.ignore_automation_writes,
-            self.fail_automation_writes,
+            self.fail_automation_writes || self.fail_automation_enable_writes,
         )
     }
 
@@ -179,7 +185,7 @@ impl Platform {
             &mut self.change_on_battery,
             enabled,
             self.ignore_automation_writes,
-            self.fail_automation_writes,
+            self.fail_automation_writes || self.fail_automation_enable_writes,
         )
     }
 
@@ -190,6 +196,10 @@ impl Platform {
 
     #[zbus(property)]
     fn set_platform_profile_on_ac(&mut self, profile: u32) -> zbus::fdo::Result<()> {
+        self.automation_target_writes += 1;
+        if self.fail_second_automation_target_write && self.automation_target_writes >= 2 {
+            return Err(zbus::fdo::Error::Failed("restore write rejected".into()));
+        }
         Self::write_automation_u32(
             &mut self.profile_on_ac,
             profile,
@@ -205,6 +215,10 @@ impl Platform {
 
     #[zbus(property)]
     fn set_platform_profile_on_battery(&mut self, profile: u32) -> zbus::fdo::Result<()> {
+        self.automation_target_writes += 1;
+        if self.fail_second_automation_target_write && self.automation_target_writes >= 2 {
+            return Err(zbus::fdo::Error::Failed("restore write rejected".into()));
+        }
         Self::write_automation_u32(
             &mut self.profile_on_battery,
             profile,
@@ -249,6 +263,8 @@ struct Armoury {
     min: i32,
     max: i32,
     default: i32,
+    step: Option<i32>,
+    possible_values: Option<Vec<i32>>,
     queued_gpu: i32,
     ignore_writes: bool,
     reject_writes: bool,
@@ -261,6 +277,8 @@ impl Armoury {
             min: 0,
             max: 1,
             default: 1,
+            step: None,
+            possible_values: Some(vec![0, 1]),
             queued_gpu: 1,
             ignore_writes: false,
             reject_writes: false,
@@ -273,6 +291,8 @@ impl Armoury {
             min,
             max,
             default,
+            step: None,
+            possible_values: None,
             queued_gpu: -1,
             ignore_writes: false,
             reject_writes: false,
@@ -288,6 +308,19 @@ impl Armoury {
     }
 
     #[zbus(property)]
+    fn possible_values(&self) -> Vec<i32> {
+        self.possible_values
+            .clone()
+            .unwrap_or_else(|| (self.min..=self.max).collect())
+    }
+
+    #[zbus(property)]
+    fn scalar_increment(&self) -> zbus::fdo::Result<i32> {
+        self.step
+            .ok_or_else(|| zbus::fdo::Error::UnknownProperty("ScalarIncrement".into()))
+    }
+
+    #[zbus(property)]
     fn current_value(&self) -> i32 {
         self.current
     }
@@ -298,7 +331,11 @@ impl Armoury {
             return Err(zbus::fdo::Error::Failed("armoury write rejected".into()));
         }
         if !self.ignore_writes {
-            self.current = value;
+            if self.queued_gpu >= 0 && value == self.current {
+                self.queued_gpu = -1;
+            } else {
+                self.current = value;
+            }
         }
         Ok(())
     }
@@ -475,12 +512,14 @@ struct FanService {
     curves: Vec<FanCurveRaw>,
     default_curves: Vec<FanCurveRaw>,
     fail_next_gpu_write: bool,
+    fail_recovery_curve_write: bool,
     fail_enable: bool,
     ignore_enable: bool,
     ignore_curve_writes: bool,
     fail_reset: bool,
     reset_calls: Vec<u32>,
     write_calls: usize,
+    call_log: Vec<String>,
     reject_curve_when_enabled: bool,
 }
 
@@ -490,12 +529,14 @@ impl FanService {
             default_curves: curves.clone(),
             curves,
             fail_next_gpu_write: false,
+            fail_recovery_curve_write: false,
             fail_enable: false,
             ignore_enable: false,
             ignore_curve_writes: false,
             fail_reset: false,
             reset_calls: vec![],
             write_calls: 0,
+            call_log: vec![],
             reject_curve_when_enabled: false,
         }
     }
@@ -507,10 +548,15 @@ impl FanService {
         self.curves.clone()
     }
 
-    fn set_fan_curve(&mut self, _profile: u32, curve: FanCurveRaw) -> zbus::fdo::Result<()> {
+    fn set_fan_curve(&mut self, profile: u32, curve: FanCurveRaw) -> zbus::fdo::Result<()> {
         self.write_calls += 1;
+        self.call_log
+            .push(format!("SetFanCurve({profile},{},{})", curve.0, curve.3));
         if self.reject_curve_when_enabled && self.curves.iter().any(|curve| curve.3) {
             return Err(zbus::fdo::Error::Failed("staged while custom mode active".into()));
+        }
+        if self.fail_recovery_curve_write && curve.1 == self.default_curves[0].1 {
+            return Err(zbus::fdo::Error::Failed("recovery curve rejected".into()));
         }
         if curve.0 == "GPU" && self.fail_next_gpu_write {
             self.fail_next_gpu_write = false;
@@ -527,8 +573,10 @@ impl FanService {
         Ok(())
     }
 
-    fn set_fan_curves_enabled(&mut self, _profile: u32, enabled: bool) -> zbus::fdo::Result<()> {
+    fn set_fan_curves_enabled(&mut self, profile: u32, enabled: bool) -> zbus::fdo::Result<()> {
         self.write_calls += 1;
+        self.call_log
+            .push(format!("SetFanCurvesEnabled({profile},{enabled})"));
         if self.fail_enable {
             return Err(zbus::fdo::Error::Failed("fan enable rejected".into()));
         }
@@ -539,6 +587,7 @@ impl FanService {
     }
 
     fn set_curves_to_defaults(&mut self, profile: u32) -> zbus::fdo::Result<()> {
+        self.call_log.push(format!("SetCurvesToDefaults({profile})"));
         if self.fail_reset {
             return Err(zbus::fdo::Error::Failed("fan reset rejected".into()));
         }
@@ -1068,7 +1117,13 @@ fn extended_armoury_tdp_and_boost_enforce_bounds_ppt_fans_and_missing_objects() 
         .to_string()
         .contains("Enable CPU tuning"));
     let err = client
-        .set_ppt_armoury_with("ppt_pl2_sppt", 60, || Ok([1, 1]))
+        .set_ppt_armoury_with(
+            "ppt_pl2_sppt",
+            60,
+            TuningContext::default(),
+            || Ok([1, 1]),
+            || None,
+        )
         .unwrap_err();
     assert!(err.to_string().contains("Enable CPU tuning"));
     assert_eq!(client.get_sppt_limit().unwrap(), 75);
@@ -1080,30 +1135,72 @@ fn extended_armoury_tdp_and_boost_enforce_bounds_ppt_fans_and_missing_objects() 
     platform_iface.get_mut().enable_ppt_group = true;
 
     let err = client
-        .set_ppt_armoury_with("ppt_pl2_sppt", 60, || Ok([2, 2]))
+        .set_ppt_armoury_with(
+            "ppt_pl2_sppt",
+            60,
+            TuningContext::default(),
+            || Ok([2, 2]),
+            || None,
+        )
         .unwrap_err();
     assert!(err.to_string().contains("readback"));
     assert!(client
-        .set_ppt_armoury_with("ppt_pl3_fppt", 60, || Ok([1, 2]))
+        .set_ppt_armoury_with(
+            "ppt_pl3_fppt",
+            60,
+            TuningContext::default(),
+            || Ok([1, 2]),
+            || None,
+        )
         .is_err());
     assert_eq!(client.get_sppt_limit().unwrap(), 75);
 
     // Reject out-of-range values (< MinValue or > DefaultValue even when <= MaxValue).
     assert!(client
-        .set_ppt_armoury_with("ppt_pl2_sppt", 34, || Ok([1, 1]))
+        .set_ppt_armoury_with(
+            "ppt_pl2_sppt",
+            34,
+            TuningContext::default(),
+            || Ok([1, 1]),
+            || None,
+        )
         .is_err());
     assert!(client
-        .set_ppt_armoury_with("ppt_pl2_sppt", 81, || Ok([1, 1]))
+        .set_ppt_armoury_with(
+            "ppt_pl2_sppt",
+            81,
+            TuningContext::default(),
+            || Ok([1, 1]),
+            || None,
+        )
         .is_err());
     assert!(client
-        .set_ppt_armoury_with("ppt_pl3_fppt", 85, || Ok([1, 1]))
+        .set_ppt_armoury_with(
+            "ppt_pl3_fppt",
+            85,
+            TuningContext::default(),
+            || Ok([1, 1]),
+            || None,
+        )
         .is_err());
 
     client
-        .set_ppt_armoury_with("ppt_pl2_sppt", 60, || Ok([1, 1]))
+        .set_ppt_armoury_with(
+            "ppt_pl2_sppt",
+            60,
+            TuningContext::default(),
+            || Ok([1, 1]),
+            || None,
+        )
         .unwrap();
     client
-        .set_ppt_armoury_with("ppt_pl3_fppt", 65, || Ok([1, 1]))
+        .set_ppt_armoury_with(
+            "ppt_pl3_fppt",
+            65,
+            TuningContext::default(),
+            || Ok([1, 1]),
+            || None,
+        )
         .unwrap();
     assert_eq!(client.get_sppt_limit().unwrap(), 60);
     assert_eq!(client.get_fppt_limit().unwrap(), 65);
@@ -1115,7 +1212,13 @@ fn extended_armoury_tdp_and_boost_enforce_bounds_ppt_fans_and_missing_objects() 
         .unwrap();
     sppt_iface.get_mut().ignore_writes = true;
     assert!(client
-        .set_ppt_armoury_with("ppt_pl2_sppt", 50, || Ok([1, 1]))
+        .set_ppt_armoury_with(
+            "ppt_pl2_sppt",
+            50,
+            TuningContext::default(),
+            || Ok([1, 1]),
+            || None,
+        )
         .unwrap_err()
         .to_string()
         .contains("readback"));
@@ -1329,4 +1432,435 @@ fn custom_fan_curves_apply_atomically_roll_back_on_failure_and_reset_to_defaults
     assert!(err
         .to_string()
         .contains("automatic cooling could not be confirmed"));
+}
+
+#[test]
+fn fan_baseline_edits_preserve_pwm_22_skip_noop_and_check_identities() {
+    let bus = PrivateBus::start();
+    // Reordered pair with raw PWM 22 at index 1.
+    let initial_raw: Vec<FanCurveRaw> = vec![
+        (
+            "GPU".into(),
+            (10, 22, 42, 65, 95, 135, 185, 240),
+            (44, 51, 58, 65, 72, 80, 87, 94),
+            false,
+        ),
+        (
+            "CPU".into(),
+            (8, 22, 40, 62, 90, 130, 180, 235),
+            (42, 49, 56, 63, 71, 79, 86, 93),
+            false,
+        ),
+    ];
+    let server = bus
+        .connection()
+        .name(SERVICE)
+        .unwrap()
+        .serve_at(PLATFORM_PATH, Platform::new(0, 75))
+        .unwrap()
+        .serve_at(PLATFORM_PATH, FanService::new(initial_raw.clone()))
+        .unwrap()
+        .build()
+        .unwrap();
+    let client = AsusDbusClient {
+        conn: bus.connection().build().unwrap(),
+    };
+
+    let baseline = client.get_fan_curves(0).unwrap();
+    let mode = || {
+        Ok(if client.active_custom_fans()? {
+            [1, 1]
+        } else {
+            [2, 2]
+        })
+    };
+
+    assert_eq!(
+        client.fan_layout_support_with(0, mode),
+        FanLayoutSupport::Supported2Fan {
+            active_custom: false,
+            reset_supported: true,
+        }
+    );
+    assert!(matches!(
+        client.fan_layout_support_with(0, || Err(failure("missing hwmon"))),
+        FanLayoutSupport::ReadOnly { .. }
+    ));
+
+    // Reject stale baseline before any write.
+    let mut stale_baseline = baseline.clone();
+    stale_baseline[0].pwm[1] = 23;
+    let edit_cpu = vec![FanCurveEdit {
+        fan_name: "CPU".into(),
+        points: [
+            (None, None),
+            (None, None),
+            (None, None),
+            (None, Some(77)),
+            (None, None),
+            (None, None),
+            (None, None),
+            (None, None),
+        ],
+    }];
+    assert!(client
+        .apply_fan_curve_edits_with(0, &stale_baseline, &edit_cpu, true, mode)
+        .unwrap_err()
+        .to_string()
+        .contains("changed externally"));
+    let fan_iface = server
+        .object_server()
+        .interface::<_, FanService>(PLATFORM_PATH)
+        .unwrap();
+    assert_eq!(fan_iface.get().write_calls, 0);
+
+    // Apply edit on CPU[3] while keeping untouched raw PWM 22 verbatim on both GPU and CPU.
+    let res = client
+        .apply_fan_curve_edits_with(0, &baseline, &edit_cpu, true, mode)
+        .unwrap();
+    assert!(res.written);
+    assert_eq!(res.curves[0].fan_name, "GPU");
+    assert_eq!(res.curves[0].pwm[1], 22);
+    assert_eq!(res.curves[1].fan_name, "CPU");
+    assert_eq!(res.curves[1].pwm[1], 22);
+    assert_eq!(res.curves[1].pwm[3], 77);
+    assert!(res.curves.iter().all(|c| c.enabled));
+
+    // Already active with zero effective edits skips Apply with zero D-Bus writes.
+    let calls_before_noop = fan_iface.get().write_calls;
+    let noop = client
+        .apply_fan_curve_edits_with(0, &res.curves, &[], true, mode)
+        .unwrap();
+    assert!(!noop.written);
+    assert_eq!(fan_iface.get().write_calls, calls_before_noop);
+
+    // Verify ordered call sequence when re-editing an active curve (disable -> stage GPU -> stage CPU -> enable).
+    fan_iface.get_mut().call_log.clear();
+    let edit_cpu2 = vec![FanCurveEdit {
+        fan_name: "CPU".into(),
+        points: [
+            (None, None),
+            (None, None),
+            (None, None),
+            (None, Some(82)),
+            (None, None),
+            (None, None),
+            (None, None),
+            (None, None),
+        ],
+    }];
+    let updated = client
+        .apply_fan_curve_edits_with(0, &res.curves, &edit_cpu2, true, mode)
+        .unwrap();
+    assert!(updated.written);
+    assert_eq!(
+        fan_iface.get().call_log,
+        vec![
+            "SetFanCurvesEnabled(0,false)",
+            "SetFanCurve(0,GPU,false)",
+            "SetFanCurve(0,CPU,false)",
+            "SetFanCurvesEnabled(0,true)",
+        ]
+    );
+
+    // Reject duplicate daemon identities before any write.
+    fan_iface.get_mut().curves = vec![initial_raw[1].clone(), initial_raw[1].clone()];
+    let calls_before_dup = fan_iface.get().write_calls;
+    assert!(client
+        .apply_fan_curve_edits_with(0, &updated.curves, &edit_cpu, true, mode)
+        .is_err());
+    assert_eq!(fan_iface.get().write_calls, calls_before_dup);
+    assert!(matches!(
+        client.fan_layout_support_with(0, mode),
+        FanLayoutSupport::ReadOnly { .. }
+    ));
+}
+
+#[test]
+fn kernel_hwmon_rejects_hidden_pwm3_enable() {
+    let dir = std::env::temp_dir().join(format!("tuf-hwmon-test-{}", std::process::id()));
+    let hwmon0 = dir.join("hwmon0");
+    std::fs::create_dir_all(&hwmon0).unwrap();
+    std::fs::write(hwmon0.join("name"), "asus_custom_fan_curve\n").unwrap();
+    std::fs::write(hwmon0.join("pwm1_enable"), "2\n").unwrap();
+    std::fs::write(hwmon0.join("pwm2_enable"), "2\n").unwrap();
+    assert_eq!(kernel_fan_modes_at(&dir).unwrap(), [2, 2]);
+
+    std::fs::write(hwmon0.join("pwm3_enable"), "2\n").unwrap();
+    let err = kernel_fan_modes_at(&dir).unwrap_err();
+    assert!(err.to_string().contains("3-fan"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fan_reset_and_recovery_report_observed_cooling_state_without_writing_wrong_profile() {
+    let bus = PrivateBus::start();
+    let initial: Vec<FanCurveRaw> = ["CPU", "GPU"]
+        .into_iter()
+        .map(|name| {
+            (
+                name.into(),
+                (10, 22, 40, 60, 85, 120, 170, 220),
+                (45, 50, 55, 65, 72, 80, 86, 92),
+                false,
+            )
+        })
+        .collect();
+    let mut fan_service = FanService::new(initial.clone());
+    fan_service.fail_reset = true;
+    let server = bus
+        .connection()
+        .name(SERVICE)
+        .unwrap()
+        .serve_at(PLATFORM_PATH, Platform::new(0, 75))
+        .unwrap()
+        .serve_at(PLATFORM_PATH, fan_service)
+        .unwrap()
+        .build()
+        .unwrap();
+    let client = AsusDbusClient {
+        conn: bus.connection().build().unwrap(),
+    };
+    let mode = || {
+        Ok(if client.active_custom_fans()? {
+            [1, 1]
+        } else {
+            [2, 2]
+        })
+    };
+
+    let err = client
+        .reset_fan_curves_to_defaults_with(0, mode)
+        .unwrap_err();
+    assert!(err.to_string().contains("observed cooling state"));
+    assert!(err.to_string().contains("BIOS auto"));
+
+    let fan_iface = server
+        .object_server()
+        .interface::<_, FanService>(PLATFORM_PATH)
+        .unwrap();
+    fan_iface.get_mut().fail_reset = false;
+    fan_iface.get_mut().fail_next_gpu_write = true;
+    fan_iface.get_mut().fail_recovery_curve_write = true;
+    let custom = vec![
+        FanCurveProfile {
+            fan_name: "CPU".into(),
+            pwm: [15, 30, 45, 70, 100, 140, 185, 255],
+            temp: [42, 48, 55, 62, 70, 78, 86, 94],
+            enabled: false,
+        },
+        FanCurveProfile {
+            fan_name: "GPU".into(),
+            pwm: [15, 30, 45, 70, 100, 140, 185, 255],
+            temp: [42, 48, 55, 62, 70, 78, 86, 94],
+            enabled: false,
+        },
+    ];
+    let err = client
+        .set_custom_fan_curves_with(0, &custom, mode)
+        .unwrap_err();
+    assert!(err.to_string().contains("could not be restored"));
+}
+
+#[test]
+fn ppt_context_bidirectional_spl_sppt_and_scalar_increment_checks() {
+    let bus = PrivateBus::start();
+    let mut platform = Platform::new(1, 80);
+    platform.enable_ppt_group = true;
+    let mut spl = Armoury::new(45, 25, 80, 65);
+    spl.step = Some(5);
+    let mut sppt = Armoury::new(65, 35, 115, 80);
+    sppt.step = Some(5);
+    let mut fppt = Armoury::new(80, 35, 90, 80);
+    fppt.step = Some(5);
+
+    let server = bus
+        .connection()
+        .name(SERVICE)
+        .unwrap()
+        .serve_at(PLATFORM_PATH, platform)
+        .unwrap()
+        .serve_at("/xyz/ljones/asus_armoury/ppt_pl1_spl", spl)
+        .unwrap()
+        .serve_at("/xyz/ljones/asus_armoury/ppt_pl2_sppt", sppt)
+        .unwrap()
+        .serve_at("/xyz/ljones/asus_armoury/ppt_pl3_fppt", fppt)
+        .unwrap()
+        .build()
+        .unwrap();
+    let client = AsusDbusClient {
+        conn: bus.connection().build().unwrap(),
+    };
+
+    assert_eq!(client.tuning_spec("ppt_pl1_spl").unwrap(), (25, 65, 5));
+
+    // Reject off-step wattage before write.
+    assert!(client
+        .set_spl_limit_with(
+            48,
+            TuningContext {
+                profile: Some(1),
+                ac_online: Some(true),
+            },
+            || Ok([1, 1]),
+            || Some(true),
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("step by 5"));
+    assert_eq!(client.get_spl_limit().unwrap(), 45);
+
+    // Reject pre-write profile or AC mismatch cleanly before writing.
+    assert!(client
+        .set_spl_limit_with(
+            50,
+            TuningContext {
+                profile: Some(0),
+                ac_online: Some(true),
+            },
+            || Ok([1, 1]),
+            || Some(true),
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("profile changed"));
+    assert!(client
+        .set_spl_limit_with(
+            50,
+            TuningContext {
+                profile: Some(1),
+                ac_online: Some(false),
+            },
+            || Ok([1, 1]),
+            || Some(true),
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("Power source changed"));
+    assert_eq!(client.get_spl_limit().unwrap(), 45);
+
+    // Enforce SPL <= SPPT in both directions (SPL > SPPT AND SPPT < SPL rejected).
+    assert!(client
+        .set_sppt_limit_with(
+            40,
+            TuningContext {
+                profile: Some(1),
+                ac_online: Some(true),
+            },
+            || Ok([1, 1]),
+            || Some(true),
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("below the current sustained"));
+    assert_eq!(client.get_sppt_limit().unwrap(), 65);
+
+    // FPPT only checks firmware MinValue..=DefaultValue and ScalarIncrement (no fabricated SPPT <= FPPT check).
+    client
+        .set_ppt_armoury_with(
+            "ppt_pl3_fppt",
+            55,
+            TuningContext {
+                profile: Some(1),
+                ac_online: Some(true),
+            },
+            || Ok([1, 1]),
+            || Some(true),
+        )
+        .unwrap();
+    assert_eq!(client.get_fppt_limit().unwrap(), 55);
+
+    // Context shift across the call surfaces partial_detail instead of hiding it.
+    let ac_flag = std::cell::Cell::new(Some(true));
+    let _platform_iface = server
+        .object_server()
+        .interface::<_, Platform>(PLATFORM_PATH)
+        .unwrap();
+    let res = client
+        .set_spl_limit_with(
+            50,
+            TuningContext {
+                profile: Some(1),
+                ac_online: Some(true),
+            },
+            || {
+                ac_flag.set(Some(false));
+                Ok([1, 1])
+            },
+            || ac_flag.get(),
+        )
+        .unwrap();
+    assert_eq!(res.value, 50);
+    assert!(res.partial_detail.unwrap().contains("AC to Battery"));
+}
+
+#[test]
+fn ac_battery_automation_reports_partial_and_compensates_when_safe() {
+    let bus = PrivateBus::start();
+    let server = bus
+        .connection()
+        .name(SERVICE)
+        .unwrap()
+        .serve_at(PLATFORM_PATH, Platform::new(0, 80))
+        .unwrap()
+        .build()
+        .unwrap();
+    let client = AsusDbusClient {
+        conn: bus.connection().build().unwrap(),
+    };
+
+    // Fail enabling AC automation after changing target 1 -> 0: safely restores target back to 1.
+    let platform_iface = server
+        .object_server()
+        .interface::<_, Platform>(PLATFORM_PATH)
+        .unwrap();
+    platform_iface.get_mut().fail_automation_enable_writes = true;
+    let err = client.apply_ac_automation(true, 0).unwrap_err();
+    assert!(err.to_string().contains("restored target"));
+    assert_eq!(client.platform_automation_state().unwrap().profile_on_ac, 1);
+    assert!(!client.platform_automation_state().unwrap().change_on_ac);
+
+    // If compensation write itself fails, report partial observed state accurately.
+    platform_iface.get_mut().automation_target_writes = 0;
+    platform_iface.get_mut().fail_second_automation_target_write = true;
+    let partial = client.apply_ac_automation(true, 0).unwrap();
+    assert_eq!(partial.state.profile_on_ac, 0);
+    assert!(!partial.state.change_on_ac);
+    assert!(partial.partial_detail.unwrap().contains("Balanced"));
+}
+
+#[test]
+fn gpu_mode_state_reads_queued_pairs_possible_values_and_muxless_support() {
+    let bus = PrivateBus::start();
+    let mut dgpu = Armoury::new(0, 0, 1, 1);
+    dgpu.possible_values = Some(vec![0, 1]);
+    dgpu.queued_gpu = 1; // Eco queued for shutdown!
+    let _server = bus
+        .connection()
+        .name(SERVICE)
+        .unwrap()
+        .serve_at(PLATFORM_PATH, Platform::new(0, 80))
+        .unwrap()
+        .serve_at("/xyz/ljones/asus_armoury/dgpu_disable", dgpu)
+        .unwrap()
+        .build()
+        .unwrap();
+    let client = AsusDbusClient {
+        conn: bus.connection().build().unwrap(),
+    };
+
+    // MUX-less laptop: only dgpu_disable exists -> active Hybrid (1), queued Eco (0), Ultimate (2) unsupported.
+    let state = client.gpu_mode_state().unwrap();
+    assert_eq!(state.active_mode, 1);
+    assert_eq!(state.queued_mode, Some(0));
+    assert_eq!(state.queued_dgpu_disable, Some(1));
+    assert_eq!(state.queued_gpu_mux_mode, None);
+    assert_eq!(state.supported_modes, vec![0, 1]);
+    assert!(state.restart_required);
+
+    // Canceling queued change clears QueuedGpuValue on available attribute(s).
+    client.cancel_gpu_change().unwrap();
+    let after = client.gpu_mode_state().unwrap();
+    assert_eq!(after.queued_mode, None);
+    assert!(!after.restart_required);
 }

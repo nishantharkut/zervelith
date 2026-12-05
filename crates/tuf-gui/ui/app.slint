@@ -46,11 +46,18 @@ export component AppWindow inherits Window {
     in-out property <string> profile: "Unavailable";
     in-out property <int> profile_id: -1;
     in-out property <int> profile_choices;
+    in-out property <[int]> profile_option_ids: [3, 0, 1];
+    in-out property <[string]> profile_option_labels: ["Low power", "Balanced", "Performance"];
     in-out property <bool> power_profiles_available: false;
     in-out property <bool> fan_available;
     in-out property <bool> custom_fans;
+    in-out property <bool> fan_reset_available: false;
+    in-out property <string> fan_read_only_reason;
     in-out property <int> gpu_mode: -1;
     in-out property <bool> gpu_queued;
+    in-out property <int> gpu_queued_mode: -1;
+    in-out property <int> gpu_supported_modes: 7;
+    in-out property <string> gpu_pending_label;
     in-out property <bool> ppt_available;
     in-out property <bool> ppt_enabled;
     in-out property <string> cpu_range;
@@ -345,10 +352,13 @@ export component AppWindow inherits Window {
                         if root.tab == 0 : QuickPanel {
                             profile: root.profile;
                             profile-id: root.profile_id;
-                            profile-choices: root.profile_choices;
+                            profile-option-ids: root.profile_option_ids;
+                            profile-option-labels: root.profile_option_labels;
                             power-profiles-available: root.power_profiles_available;
                             fan-available: root.fan_available;
+                            fan-curves-available: root.fan_curves_available;
                             custom-fans: root.custom_fans;
+                            gpu-pending-label: root.gpu_pending_label;
                             aura-available: root.aura_available;
                             battery-present: root.battery_present;
                             refresh-switch-supported: root.refresh_switch_supported;
@@ -412,12 +422,16 @@ export component AppWindow inherits Window {
                         if root.tab == 1 : SystemTab {
                             profile: root.profile;
                             profile_id: root.profile_id;
-                            profile_choices: root.profile_choices;
+                            profile_option_ids: root.profile_option_ids;
+                            profile_option_labels: root.profile_option_labels;
                             power_profiles_available: root.power_profiles_available;
                             spl: root.spl;
                             graphics: root.graphics;
                             gpu_mode: root.gpu_mode;
                             gpu_queued: root.gpu_queued;
+                            gpu_queued_mode: root.gpu_queued_mode;
+                            gpu_supported_modes: root.gpu_supported_modes;
+                            gpu_pending_label: root.gpu_pending_label;
                             nvidia_runtime: root.nvidia_runtime;
                             nvidia_outputs: root.nvidia_outputs;
                             hardware_available: root.hardware_available;
@@ -439,6 +453,8 @@ export component AppWindow inherits Window {
                             fan_available: root.fan_available;
                             custom_fans: root.custom_fans;
                             fan_curves_available: root.fan_curves_available;
+                            fan_reset_available: root.fan_reset_available;
+                            fan_read_only_reason: root.fan_read_only_reason;
                             cpu_curve_temps: root.cpu_curve_temps;
                             cpu_curve_pwms: root.cpu_curve_pwms;
                             gpu_curve_temps: root.gpu_curve_temps;
@@ -569,7 +585,8 @@ export component AppWindow inherits Window {
                             change_profile_on_battery: root.change_profile_on_battery;
                             profile_on_ac: root.profile_on_ac;
                             profile_on_battery: root.profile_on_battery;
-                            profile_choices: root.profile_choices;
+                            profile_option_ids: root.profile_option_ids;
+                            profile_option_labels: root.profile_option_labels;
                             disable_nvidia_on_battery: root.disable_nvidia_on_battery;
                             linked_epp: root.linked_epp;
                             autostart_enabled: root.autostart_enabled;
