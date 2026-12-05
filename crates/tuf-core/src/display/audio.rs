@@ -9,19 +9,35 @@ pub fn read_os_audio_volume() -> Result<(i32, bool)> {
         .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
         .output()
         .map_err(|e| Error::Failure(format!("Failed to run wpctl: {e}")))?;
-    let text = String::from_utf8_lossy(&output.stdout);
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        return Err(Error::Failure(if detail.is_empty() {
+            "Could not query default audio sink via wpctl".into()
+        } else {
+            format!("wpctl default audio sink failed: {detail}")
+        }));
+    }
+    parse_wpctl_volume_output(&String::from_utf8_lossy(&output.stdout))
+}
+
+pub fn parse_wpctl_volume_output(text: &str) -> Result<(i32, bool)> {
     let muted = text.contains("[MUTED]");
     let mut parts = text.split_whitespace();
     while let Some(word) = parts.next() {
         if word == "Volume:" {
             if let Some(val_str) = parts.next() {
                 if let Ok(val) = val_str.parse::<f64>() {
-                    return Ok((((val * 100.0).round() as i32).clamp(0, 100), muted));
+                    if val.is_finite() && val >= 0.0 {
+                        return Ok((((val * 100.0).round() as i32).clamp(0, 100), muted));
+                    }
                 }
             }
         }
     }
-    Ok((100, false))
+    Err(Error::Failure(
+        "Could not parse default audio sink volume from wpctl output".into(),
+    ))
 }
 
 pub fn set_os_audio_volume(percent: i32) -> Result<()> {

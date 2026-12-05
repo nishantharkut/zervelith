@@ -10,7 +10,13 @@ use tuf_core::{
         AutomationApplyReport, FanCurveEdit, FanCurveProfile, FanLayoutSupport, GpuModeState,
         PlatformAutomationState, TuningContext,
     },
-    dbus::display::{DisplayClient, ExternalDisplaySnapshot, MonitorCapabilities},
+    dbus::display::{
+        DisplayClient, DisplayTarget, ExternalDisplaySnapshot, MonitorCapabilities, RgbChannel,
+        VcpWriteStatus,
+    },
+    ddcci_linux::{
+        VCP_CONTRAST, VCP_GAIN_B, VCP_GAIN_G, VCP_GAIN_R, VCP_INPUT_SOURCE, VCP_POWER_MODE,
+    },
     platform::PowerProfilesClient,
     AsusDbusClient, KeyboardState, Profile,
 };
@@ -41,6 +47,9 @@ pub enum ActionOutcome {
     Brightness(i32),
     BuiltinBrightness(i32),
     PartiallyApplied {
+        detail: String,
+    },
+    AcceptedUnverified {
         detail: String,
     },
 }
@@ -99,11 +108,14 @@ pub enum PropKey {
     DisplayContrast(Option<String>),
     DisplayColorPreset(Option<String>),
     DisplayRgb(Option<String>),
+    DisplayRgbChannel(String, RgbChannel),
     DisplayInput(Option<String>),
     DisplayScaling(Option<String>),
     DisplayOrientation(Option<String>),
-    DisplayVolume,
-    DisplayMute,
+    MonitorVolume(Option<DisplayTarget>),
+    MonitorMute(DisplayTarget),
+    SystemVolume,
+    SystemMute,
     Profile,
     ChargeLimit,
     FanCurves(u32),
@@ -176,8 +188,22 @@ struct DisplaySelectionState {
     selected_connector: Option<String>,
     ddc_polled: bool,
     mirrored: bool,
-    ddc_audio: bool,
-    volume: Option<(i32, bool)>,
+    system_audio: Option<(i32, bool)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingConfirmationKind {
+    InputSwitch,
+    Standby,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingConfirmation {
+    kind: PendingConfirmationKind,
+    target: DisplayTarget,
+    value: u16,
+    caps_fingerprint: String,
+    deadline: Instant,
 }
 
 impl DisplaySelectionState {
@@ -188,6 +214,10 @@ impl DisplaySelectionState {
             }
         }
         0
+    }
+
+    fn selected_external(&self) -> Option<&ExternalDisplaySnapshot> {
+        self.externals.get(self.selected_index())
     }
 }
 
@@ -201,6 +231,8 @@ pub struct HardwareQueue {
     charge_available: Arc<AtomicBool>,
     profile_available: Arc<AtomicBool>,
     fan_baseline: Arc<Mutex<Option<(u32, Vec<FanCurveProfile>)>>>,
+    pending_confirmation: Arc<Mutex<Option<PendingConfirmation>>>,
+    failed_brightness_draft: Arc<Mutex<Option<(DisplayTarget, i32)>>>,
 }
 
 impl HardwareQueue {
@@ -229,47 +261,293 @@ impl HardwareQueue {
     }
 
     pub fn update_settings(&self, f: impl FnOnce(&mut controls::AppSettings)) {
-        let auto = {
+        let _ = self.update_settings_returning_changed(|s| {
+            f(s);
+            false
+        });
+    }
+
+    pub fn update_settings_returning_changed(
+        &self,
+        f: impl FnOnce(&mut controls::AppSettings) -> bool,
+    ) -> bool {
+        let (changed, auto) = {
             let mut s = self.settings.lock().unwrap_or_else(|e| e.into_inner());
-            f(&mut s);
-            s.auto_refresh
+            let changed = f(&mut s);
+            (changed, s.auto_refresh)
         };
         self.auto_refresh.store(auto, Ordering::Relaxed);
+        changed
     }
 
     pub fn settings_snapshot(&self) -> controls::AppSettings {
         self.settings.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    pub fn monitor_floor_for(&self, connector: Option<&str>) -> i32 {
-        let key = {
-            let cache = self.display_cache.lock().unwrap_or_else(|e| e.into_inner());
-            let idx = connector
-                .and_then(|conn| cache.externals.iter().position(|d| d.id == conn))
-                .unwrap_or_else(|| cache.selected_index());
-            cache.externals.get(idx).map(external_settings_key)
-        };
-        let Some(k) = key else {
-            return 0;
-        };
-        self.settings_snapshot()
-            .ddc_min_floor
-            .get(&k)
-            .copied()
-            .unwrap_or(0)
-            .clamp(0, 80)
+    pub fn floor_for_target(&self, target: &DisplayTarget) -> i32 {
+        controls::floor_for_target(&self.settings_snapshot(), target)
     }
 
     pub fn selected_monitor_settings_key(&self) -> Option<String> {
         let cache = self.display_cache.lock().unwrap_or_else(|e| e.into_inner());
         let ext = cache.externals.get(cache.selected_index())?;
-        Some(external_settings_key(ext))
+        Some(controls::monitor_target_settings_key(&ext.target()))
+    }
+
+    pub fn selected_target(&self, app: &AppWindow) -> Option<DisplayTarget> {
+        let conn = app.get_selected_external_connector();
+        let cache = self.display_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if !conn.is_empty() {
+            if let Some(ext) = cache.externals.iter().find(|e| e.id == conn.as_str()) {
+                return Some(ext.target());
+            }
+            return Some(DisplayTarget {
+                connector: conn.to_string(),
+                ..Default::default()
+            });
+        }
+        cache.selected_external().map(ExternalDisplaySnapshot::target)
     }
 
     pub fn refresh_selected_floor_ui(&self, app: &AppWindow) {
         let settings = self.settings_snapshot();
         let cache = self.display_cache.lock().unwrap_or_else(|e| e.into_inner());
-        apply_display_cache_to_ui(app, &cache, &settings);
+        let failed = self.failed_draft_for_selected(&cache);
+        apply_display_cache_to_ui(app, &cache, &settings, failed);
+    }
+
+    fn failed_draft_for_selected(&self, cache: &DisplaySelectionState) -> Option<i32> {
+        let sel = cache.selected_external()?.target();
+        self.failed_brightness_draft
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().filter(|(t, _)| *t == sel).map(|(_, v)| *v))
+    }
+
+    fn set_failed_brightness_draft(&self, target: Option<(DisplayTarget, i32)>) {
+        if let Ok(mut g) = self.failed_brightness_draft.lock() {
+            *g = target;
+        }
+    }
+
+    fn clear_failed_brightness_if_target(&self, target: &DisplayTarget) {
+        if let Ok(mut g) = self.failed_brightness_draft.lock() {
+            if g.as_ref().is_some_and(|(t, _)| t == target) {
+                *g = None;
+            }
+        }
+    }
+
+    pub fn matches_selected_target(&self, app: &AppWindow, target: &DisplayTarget) -> bool {
+        let cache = self.display_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ext) = cache.selected_external() {
+            return ext.target() == *target
+                && (app.get_selected_external_connector().is_empty()
+                    || app.get_selected_external_connector().as_str() == ext.id);
+        }
+        app.get_selected_external_connector().as_str() == target.connector
+            && target.drm_device.is_none()
+            && target.revision == 0
+            && target.edid.is_none()
+    }
+
+    pub fn disarm_display_confirmations(&self, app: &AppWindow) {
+        if let Ok(mut g) = self.pending_confirmation.lock() {
+            *g = None;
+        }
+        app.set_display_input_armed(false);
+        app.set_display_sleep_armed(false);
+        app.set_display_pending_input_label("".into());
+    }
+
+    fn sync_confirmations_after_snapshot(&self, app: &AppWindow, cache: &DisplaySelectionState) {
+        let valid = {
+            let mut g = self
+                .pending_confirmation
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let keep = g.as_ref().is_some_and(|pending| {
+                if Instant::now() > pending.deadline {
+                    return false;
+                }
+                let Some(ext) = cache.selected_external() else {
+                    return false;
+                };
+                if !ext.ddc_available || ext.target() != pending.target {
+                    return false;
+                }
+                caps_fingerprint(ext.capabilities.as_ref()) == pending.caps_fingerprint
+                    && ext
+                        .capabilities
+                        .as_ref()
+                        .is_some_and(|c| match pending.kind {
+                            PendingConfirmationKind::InputSwitch => {
+                                c.supports_discrete_value(VCP_INPUT_SOURCE, pending.value)
+                            }
+                            PendingConfirmationKind::Standby => {
+                                c.supports_discrete_value(VCP_POWER_MODE, pending.value)
+                            }
+                        })
+            });
+            if !keep {
+                *g = None;
+            }
+            keep
+        };
+        if !valid {
+            app.set_display_input_armed(false);
+            app.set_display_sleep_armed(false);
+            app.set_display_pending_input_label("".into());
+        }
+    }
+
+    pub fn trigger_input_confirmation(&self, app: &AppWindow, code: i32) -> Option<Action> {
+        let Ok(vcp) = u16::try_from(code) else {
+            self.disarm_display_confirmations(app);
+            return None;
+        };
+        let (target, fp, label) = {
+            let cache = self.display_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(ext) = cache.selected_external().filter(|e| e.ddc_available) else {
+                drop(cache);
+                self.disarm_display_confirmations(app);
+                app.set_status_error(true);
+                app.set_action_outcome_state("rejected".into());
+                app.set_status("No external monitor with active DDC/CI selected".into());
+                return None;
+            };
+            let Some(caps) = ext.capabilities.as_ref() else {
+                drop(cache);
+                self.disarm_display_confirmations(app);
+                app.set_status_error(true);
+                app.set_action_outcome_state("rejected".into());
+                app.set_status("Monitor input capabilities could not be verified".into());
+                return None;
+            };
+            if !caps.supports_discrete_value(VCP_INPUT_SOURCE, vcp) {
+                drop(cache);
+                self.disarm_display_confirmations(app);
+                app.set_status_error(true);
+                app.set_action_outcome_state("rejected".into());
+                app.set_status("Selected input source is not advertised by this monitor".into());
+                return None;
+            }
+            let lbl = caps
+                .input_sources
+                .iter()
+                .find(|(c, _)| *c == vcp)
+                .map_or_else(|| format!("Input 0x{vcp:02X}"), |(_, l)| l.clone());
+            (ext.target(), caps_fingerprint(Some(caps)), lbl)
+        };
+
+        let now = Instant::now();
+        let mut guard = self
+            .pending_confirmation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let confirmed = guard.as_ref().is_some_and(|p| {
+            now <= p.deadline
+                && p.kind == PendingConfirmationKind::InputSwitch
+                && p.value == vcp
+                && p.target == target
+                && p.caps_fingerprint == fp
+        });
+        if confirmed {
+            *guard = None;
+            drop(guard);
+            self.disarm_display_confirmations(app);
+            return Some(Action::DisplayInput {
+                target: Some(target),
+                vcp,
+            });
+        }
+        *guard = Some(PendingConfirmation {
+            kind: PendingConfirmationKind::InputSwitch,
+            target,
+            value: vcp,
+            caps_fingerprint: fp,
+            deadline: now + Duration::from_secs(4),
+        });
+        drop(guard);
+        app.set_display_sleep_armed(false);
+        app.set_display_input_armed(true);
+        app.set_display_pending_input_label(label.into());
+        None
+    }
+
+    pub fn trigger_standby_confirmation(&self, app: &AppWindow) -> Option<Action> {
+        let (target, fp) = {
+            let cache = self.display_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(ext) = cache.selected_external().filter(|e| e.ddc_available) else {
+                drop(cache);
+                self.disarm_display_confirmations(app);
+                app.set_status_error(true);
+                app.set_action_outcome_state("rejected".into());
+                app.set_status("No external monitor with active DDC/CI selected".into());
+                return None;
+            };
+            let Some(caps) = ext
+                .capabilities
+                .as_ref()
+                .filter(|c| c.supports_discrete_value(VCP_POWER_MODE, 4))
+            else {
+                drop(cache);
+                self.disarm_display_confirmations(app);
+                app.set_status_error(true);
+                app.set_action_outcome_state("rejected".into());
+                app.set_status("Standby (VCP 0xD6) is not verified for this monitor".into());
+                return None;
+            };
+            (ext.target(), caps_fingerprint(Some(caps)))
+        };
+
+        let now = Instant::now();
+        let mut guard = self
+            .pending_confirmation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let confirmed = guard.as_ref().is_some_and(|p| {
+            now <= p.deadline
+                && p.kind == PendingConfirmationKind::Standby
+                && p.value == 4
+                && p.target == target
+                && p.caps_fingerprint == fp
+        });
+        if confirmed {
+            *guard = None;
+            drop(guard);
+            self.disarm_display_confirmations(app);
+            return Some(Action::DisplaySleep {
+                target: Some(target),
+            });
+        }
+        *guard = Some(PendingConfirmation {
+            kind: PendingConfirmationKind::Standby,
+            target,
+            value: 4,
+            caps_fingerprint: fp,
+            deadline: now + Duration::from_secs(4),
+        });
+        drop(guard);
+        app.set_display_input_armed(false);
+        app.set_display_sleep_armed(true);
+        app.set_display_pending_input_label("".into());
+        None
+    }
+
+    pub fn retry_failed_brightness_action(&self, app: &AppWindow) -> Option<Action> {
+        let target = self.selected_target(app)?;
+        let val = self
+            .failed_brightness_draft
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().filter(|(t, _)| *t == target).map(|(_, v)| *v))?;
+        Some(Action::DisplayBrightness { target, value: val })
+    }
+
+    pub fn discard_failed_brightness_draft(&self, app: &AppWindow) {
+        self.set_failed_brightness_draft(None);
+        app.set_display_failed_brightness_draft(-1);
     }
 
     pub fn build_fan_curve_edits(
@@ -360,33 +638,28 @@ impl HardwareQueue {
     }
 
     pub fn select_external_display(&self, app: &AppWindow, idx: usize) {
+        self.disarm_display_confirmations(app);
         let settings = self.settings_snapshot();
         let mut cache = self.display_cache.lock().unwrap_or_else(|e| e.into_inner());
         let Some(id) = cache.externals.get(idx).map(|ext| ext.id.clone()) else {
             return;
         };
         cache.selected_connector = Some(id);
-        apply_display_cache_to_ui(app, &cache, &settings);
+        let failed = self.failed_draft_for_selected(&cache);
+        apply_display_cache_to_ui(app, &cache, &settings, failed);
     }
 
-    fn update_cached_external(
+    fn update_cached_target(
         &self,
-        connector: Option<&str>,
+        target: &DisplayTarget,
         update: impl FnOnce(&mut ExternalDisplaySnapshot),
     ) {
         let mut cache = self.display_cache.lock().unwrap_or_else(|e| e.into_inner());
-        let idx = match connector {
-            Some(conn) => cache.externals.iter().position(|ext| ext.id == conn),
-            None => Some(cache.selected_index()),
-        };
-        if let Some(ext) = idx.and_then(|idx| cache.externals.get_mut(idx)) {
-            update(ext);
-        }
-    }
-
-    fn update_cached_primary(&self, update: impl FnOnce(&mut ExternalDisplaySnapshot)) {
-        let mut cache = self.display_cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ext) = cache.externals.first_mut() {
+        if let Some(ext) = cache
+            .externals
+            .iter_mut()
+            .find(|ext| ext.target() == *target)
+        {
             update(ext);
         }
     }
@@ -425,6 +698,11 @@ impl HardwareQueue {
     }
 
     pub fn is_latest_for_ui(&self, action: &Action, seq: u64) -> bool {
+        if let Action::DisplayRgbChannel { target, .. } = action {
+            if !self.can_apply_prop_at(&PropKey::DisplayRgb(Some(target.connector.clone())), seq) {
+                return false;
+            }
+        }
         let Some(prop) = action.prop_key() else {
             return true;
         };
@@ -807,10 +1085,11 @@ impl HardwareQueue {
 enum CoalesceKey {
     BuiltinBrightness,
     LinkedBrightness,
-    DisplayBrightness(Option<String>),
-    DisplayContrast(Option<String>),
-    DisplayRgb(Option<String>),
-    DisplayVolume,
+    DisplayBrightness(DisplayTarget),
+    DisplayContrast(DisplayTarget),
+    DisplayRgb(DisplayTarget, RgbChannel),
+    DisplayVolume(DisplayTarget),
+    SystemVolume,
 }
 
 #[derive(Clone)]
@@ -858,44 +1137,57 @@ pub enum Action {
     BuiltinBrightness(i32),
     BuiltinRefresh(i32),
     DisplayBrightness {
-        connector: Option<String>,
+        target: DisplayTarget,
         value: i32,
     },
     DisplayRefresh {
-        connector: Option<String>,
+        target: DisplayTarget,
         value: i32,
     },
     DisplayContrast {
-        connector: Option<String>,
+        target: DisplayTarget,
         value: i32,
     },
     DisplayColorPreset {
-        connector: Option<String>,
+        target: DisplayTarget,
         preset: i32,
     },
     DisplayColorPresetRaw {
-        connector: Option<String>,
+        target: DisplayTarget,
         vcp: u16,
     },
-    DisplayRgb {
-        connector: Option<String>,
+    DisplayRgbChannel {
+        target: DisplayTarget,
+        channel: RgbChannel,
+        value: i32,
+    },
+    DisplayRgbPreset {
+        target: DisplayTarget,
         rgb: (i32, i32, i32),
     },
     DisplayInput {
-        connector: Option<String>,
+        target: Option<DisplayTarget>,
         vcp: u16,
     },
     DisplayScaling {
-        connector: Option<String>,
+        target: DisplayTarget,
         vcp: u16,
     },
-    DisplayVolume(i32),
-    DisplayMute(bool),
+    MonitorVolume {
+        target: DisplayTarget,
+        value: i32,
+    },
+    MonitorMute {
+        target: DisplayTarget,
+        muted: bool,
+    },
+    SystemVolume(i32),
+    SystemMute(bool),
     DisplaySleep {
-        connector: Option<String>,
+        target: Option<DisplayTarget>,
     },
     DisplayOrientation {
-        connector: Option<String>,
+        target: DisplayTarget,
         value: i32,
     },
     PanelOverdrive(bool),
@@ -913,14 +1205,19 @@ impl Action {
         match self {
             Self::BuiltinBrightness(_) => Some(CoalesceKey::BuiltinBrightness),
             Self::LinkedBrightness(_) => Some(CoalesceKey::LinkedBrightness),
-            Self::DisplayBrightness { connector, .. } => {
-                Some(CoalesceKey::DisplayBrightness(connector.clone()))
+            Self::DisplayBrightness { target, .. } => {
+                Some(CoalesceKey::DisplayBrightness(target.clone()))
             }
-            Self::DisplayContrast { connector, .. } => {
-                Some(CoalesceKey::DisplayContrast(connector.clone()))
+            Self::DisplayContrast { target, .. } => {
+                Some(CoalesceKey::DisplayContrast(target.clone()))
             }
-            Self::DisplayRgb { connector, .. } => Some(CoalesceKey::DisplayRgb(connector.clone())),
-            Self::DisplayVolume(_) => Some(CoalesceKey::DisplayVolume),
+            Self::DisplayRgbChannel { target, channel, .. } => {
+                Some(CoalesceKey::DisplayRgb(target.clone(), *channel))
+            }
+            Self::MonitorVolume { target, .. } => {
+                Some(CoalesceKey::DisplayVolume(target.clone()))
+            }
+            Self::SystemVolume(_) => Some(CoalesceKey::SystemVolume),
             _ => None,
         }
     }
@@ -977,11 +1274,14 @@ impl Action {
             | Self::DisplayContrast { .. }
             | Self::DisplayColorPreset { .. }
             | Self::DisplayColorPresetRaw { .. }
-            | Self::DisplayRgb { .. }
+            | Self::DisplayRgbChannel { .. }
+            | Self::DisplayRgbPreset { .. }
             | Self::DisplayInput { .. }
             | Self::DisplayScaling { .. }
-            | Self::DisplayVolume(_)
-            | Self::DisplayMute(_)
+            | Self::MonitorVolume { .. }
+            | Self::MonitorMute { .. }
+            | Self::SystemVolume(_)
+            | Self::SystemMute(_)
             | Self::DisplaySleep { .. }
             | Self::DisplayOrientation { .. }
             | Self::CycleProfile
@@ -1009,19 +1309,27 @@ impl Action {
             | Self::PanelOverdrive(_) => ActionTarget::BuiltinDisplay,
             Self::LinkedBrightness(_) => ActionTarget::LinkedDisplays,
             Self::StepMonitorBrightness(_) => ActionTarget::ExternalMonitor("primary".into()),
-            Self::DisplayBrightness { connector, .. }
-            | Self::DisplayRefresh { connector, .. }
-            | Self::DisplayContrast { connector, .. }
-            | Self::DisplayColorPreset { connector, .. }
-            | Self::DisplayColorPresetRaw { connector, .. }
-            | Self::DisplayRgb { connector, .. }
-            | Self::DisplayInput { connector, .. }
-            | Self::DisplayScaling { connector, .. }
-            | Self::DisplaySleep { connector }
-            | Self::DisplayOrientation { connector, .. } => ActionTarget::ExternalMonitor(
-                connector.clone().unwrap_or_else(|| "primary".into()),
-            ),
-            Self::DisplayVolume(_) | Self::DisplayMute(_) => ActionTarget::Global,
+            Self::DisplayBrightness { target, .. }
+            | Self::DisplayRefresh { target, .. }
+            | Self::DisplayContrast { target, .. }
+            | Self::DisplayColorPreset { target, .. }
+            | Self::DisplayColorPresetRaw { target, .. }
+            | Self::DisplayRgbChannel { target, .. }
+            | Self::DisplayRgbPreset { target, .. }
+            | Self::DisplayScaling { target, .. }
+            | Self::MonitorVolume { target, .. }
+            | Self::MonitorMute { target, .. }
+            | Self::DisplayOrientation { target, .. } => {
+                ActionTarget::ExternalMonitor(target.connector.clone())
+            }
+            Self::DisplayInput { target, .. } | Self::DisplaySleep { target } => {
+                ActionTarget::ExternalMonitor(
+                    target
+                        .as_ref()
+                        .map_or_else(|| "primary".into(), |t| t.connector.clone()),
+                )
+            }
+            Self::SystemVolume(_) | Self::SystemMute(_) => ActionTarget::Global,
             Self::ChargeLimit(_)
             | Self::OneShotCharge
             | Self::AcAutomation(_, _)
@@ -1047,24 +1355,43 @@ impl Action {
             }
             Self::BuiltinRefresh(_) => Some(PropKey::BuiltinRefresh),
             Self::LinkedBrightness(_) => Some(PropKey::LinkedBrightness),
-            Self::DisplayBrightness { connector, .. } => {
-                Some(PropKey::DisplayBrightness(connector.clone()))
+            Self::DisplayBrightness { target, .. } => {
+                Some(PropKey::DisplayBrightness(Some(target.connector.clone())))
             }
             Self::StepMonitorBrightness(_) => Some(PropKey::DisplayBrightness(None)),
-            Self::DisplayRefresh { connector, .. } => Some(PropKey::DisplayRefresh(connector.clone())),
-            Self::DisplayContrast { connector, .. } => Some(PropKey::DisplayContrast(connector.clone())),
-            Self::DisplayColorPreset { connector, .. }
-            | Self::DisplayColorPresetRaw { connector, .. } => {
-                Some(PropKey::DisplayColorPreset(connector.clone()))
+            Self::DisplayRefresh { target, .. } => {
+                Some(PropKey::DisplayRefresh(Some(target.connector.clone())))
             }
-            Self::DisplayRgb { connector, .. } => Some(PropKey::DisplayRgb(connector.clone())),
-            Self::DisplayInput { connector, .. } => Some(PropKey::DisplayInput(connector.clone())),
-            Self::DisplayScaling { connector, .. } => Some(PropKey::DisplayScaling(connector.clone())),
-            Self::DisplayOrientation { connector, .. } => {
-                Some(PropKey::DisplayOrientation(connector.clone()))
+            Self::DisplayContrast { target, .. } => {
+                Some(PropKey::DisplayContrast(Some(target.connector.clone())))
             }
-            Self::DisplayVolume(_) => Some(PropKey::DisplayVolume),
-            Self::DisplayMute(_) => Some(PropKey::DisplayMute),
+            Self::DisplayColorPreset { target, .. } | Self::DisplayColorPresetRaw { target, .. } => {
+                Some(PropKey::DisplayColorPreset(Some(target.connector.clone())))
+            }
+            Self::DisplayRgbChannel {
+                target, channel, ..
+            } => Some(PropKey::DisplayRgbChannel(
+                target.connector.clone(),
+                *channel,
+            )),
+            Self::DisplayRgbPreset { target, .. } => {
+                Some(PropKey::DisplayRgb(Some(target.connector.clone())))
+            }
+            Self::DisplayInput { target, .. } => Some(PropKey::DisplayInput(
+                target.as_ref().map(|t| t.connector.clone()),
+            )),
+            Self::DisplayScaling { target, .. } => {
+                Some(PropKey::DisplayScaling(Some(target.connector.clone())))
+            }
+            Self::DisplayOrientation { target, .. } => {
+                Some(PropKey::DisplayOrientation(Some(target.connector.clone())))
+            }
+            Self::MonitorVolume { target, .. } => {
+                Some(PropKey::MonitorVolume(Some(target.clone())))
+            }
+            Self::MonitorMute { target, .. } => Some(PropKey::MonitorMute(target.clone())),
+            Self::SystemMute(_) => Some(PropKey::SystemMute),
+            Self::SystemVolume(_) => Some(PropKey::SystemVolume),
             Self::Profile(_) | Self::CycleProfile => Some(PropKey::Profile),
             Self::ChargeLimit(_) => Some(PropKey::ChargeLimit),
             Self::ApplyFanCurves { profile, .. } => Some(PropKey::FanCurves(*profile)),
@@ -1072,18 +1399,20 @@ impl Action {
         }
     }
 
-    fn target_connector(&self) -> Option<&str> {
+    fn action_target_obj(&self) -> Option<&DisplayTarget> {
         match self {
-            Self::DisplayBrightness { connector, .. }
-            | Self::DisplayRefresh { connector, .. }
-            | Self::DisplayContrast { connector, .. }
-            | Self::DisplayColorPreset { connector, .. }
-            | Self::DisplayColorPresetRaw { connector, .. }
-            | Self::DisplayRgb { connector, .. }
-            | Self::DisplayInput { connector, .. }
-            | Self::DisplayScaling { connector, .. }
-            | Self::DisplaySleep { connector }
-            | Self::DisplayOrientation { connector, .. } => connector.as_deref(),
+            Self::DisplayBrightness { target, .. }
+            | Self::DisplayRefresh { target, .. }
+            | Self::DisplayContrast { target, .. }
+            | Self::DisplayColorPreset { target, .. }
+            | Self::DisplayColorPresetRaw { target, .. }
+            | Self::DisplayRgbChannel { target, .. }
+            | Self::DisplayRgbPreset { target, .. }
+            | Self::DisplayScaling { target, .. }
+            | Self::MonitorVolume { target, .. }
+            | Self::MonitorMute { target, .. }
+            | Self::DisplayOrientation { target, .. } => Some(target),
+            Self::DisplayInput { target, .. } | Self::DisplaySleep { target } => target.as_ref(),
             _ => None,
         }
     }
@@ -1189,6 +1518,7 @@ impl Snapshot {
         app: &AppWindow,
         cache: &DisplaySelectionState,
         settings: &controls::AppSettings,
+        failed_brightness_draft: Option<i32>,
     ) {
         app.set_profile(self.profile.map_or("Unavailable", |p| p.as_str()).into());
         app.set_profile_id(self.profile.map_or(-1, |p| p as i32));
@@ -1275,7 +1605,7 @@ impl Snapshot {
         app.set_builtin_refresh_high(b_high);
         app.set_linked_brightness(settings.linked_brightness);
 
-        apply_display_cache_to_ui(app, cache, settings);
+        apply_display_cache_to_ui(app, cache, settings, failed_brightness_draft);
 
         app.set_fans(
             match self.custom_fans {
@@ -1351,10 +1681,6 @@ fn select_cpu_gpu_curves(
     Some((cpu, gpu))
 }
 
-fn external_settings_key(ext: &ExternalDisplaySnapshot) -> String {
-    controls::monitor_settings_key(&ext.edid_vendor, &ext.edid_model, &ext.edid_serial, &ext.id)
-}
-
 fn friendly_backend_name(raw: &str) -> &str {
     match raw {
         "GNOME Mutter" | "mutter" => "Mutter",
@@ -1403,6 +1729,7 @@ fn apply_display_cache_to_ui(
     app: &AppWindow,
     cache: &DisplaySelectionState,
     settings: &controls::AppSettings,
+    failed_brightness_draft: Option<i32>,
 ) {
     app.set_topology_backend_label(friendly_backend_name(cache.topology_backend).into());
     app.set_refresh_switch_supported(cache.supports_refresh_switch);
@@ -1416,12 +1743,18 @@ fn apply_display_cache_to_ui(
         app.set_external_display_names(m)
     });
 
+    app.set_system_audio_available(cache.system_audio.is_some());
+    let (sys_vol, sys_muted) = cache.system_audio.unwrap_or((-1, false));
+    app.set_system_volume(sys_vol);
+    app.set_system_muted(sys_muted);
+
     if cache.externals.is_empty() {
         app.set_display_is_external(false);
         app.set_display_name("External Monitor".into());
         app.set_selected_external_index(0);
         app.set_selected_external_connector("".into());
         app.set_ddc_min_floor(0);
+        app.set_display_failed_brightness_draft(-1);
         app.set_refresh_current(-1);
         app.set_refresh_low(-1);
         app.set_refresh_mid(-1);
@@ -1429,13 +1762,23 @@ fn apply_display_cache_to_ui(
         if cache.ddc_polled {
             app.set_display_ddc_available(false);
             app.set_display_ddc_audio(false);
+            app.set_display_ddc_audio_known(false);
             app.set_display_brightness(-1);
+            app.set_display_contrast(-1);
+            app.set_display_contrast_supported(false);
+            app.set_display_color_preset(-1);
             app.set_display_color_preset_raw(-1);
+            app.set_display_rgb_supported(false);
+            app.set_display_rgb_r_supported(false);
+            app.set_display_rgb_g_supported(false);
+            app.set_display_rgb_b_supported(false);
+            app.set_display_rgb_r(-1);
+            app.set_display_rgb_g(-1);
+            app.set_display_rgb_b(-1);
             app.set_display_input_current(-1);
             app.set_display_scaling_current(-1);
-            let (vol, muted) = cache.volume.unwrap_or((100, false));
-            app.set_display_volume(vol);
-            app.set_display_muted(muted);
+            app.set_display_volume(-1);
+            app.set_display_muted(false);
         }
         apply_capabilities_to_ui(app, None);
         return;
@@ -1443,40 +1786,55 @@ fn apply_display_cache_to_ui(
 
     let idx = cache.selected_index();
     let ext = &cache.externals[idx];
-    let floor = settings
-        .ddc_min_floor
-        .get(&external_settings_key(ext))
-        .copied()
-        .unwrap_or(0)
-        .clamp(0, 80);
+    let floor = controls::floor_for_target(settings, &ext.target());
     app.set_ddc_min_floor(floor);
     app.set_display_is_external(true);
     app.set_display_name(ext.name.clone().into());
     app.set_selected_external_index(idx as i32);
     app.set_selected_external_connector(ext.id.clone().into());
+    app.set_display_failed_brightness_draft(failed_brightness_draft.unwrap_or(-1));
     let (current, low, high) = ext.refresh.unwrap_or((-1, -1, -1));
     app.set_refresh_current(current);
     app.set_refresh_low(low);
     app.set_refresh_mid(ext.refresh_mid.unwrap_or(-1));
     app.set_refresh_high(high);
     apply_capabilities_to_ui(app, ext.capabilities.as_ref());
+
+    let supports_feature = |opcode: u8, has_readback: bool| -> bool {
+        match ext.capabilities.as_ref() {
+            Some(c) if !c.partial_or_missing_caps => c.supports_vcp(opcode),
+            Some(c) => c.supports_vcp(opcode) || has_readback,
+            None => has_readback,
+        }
+    };
+    let contrast_ok = supports_feature(VCP_CONTRAST, ext.contrast.is_some());
+    let (r, g, b) = ext.rgb_gain_channels;
+    let rgb_r_ok = supports_feature(VCP_GAIN_R, r.is_some());
+    let rgb_g_ok = supports_feature(VCP_GAIN_G, g.is_some());
+    let rgb_b_ok = supports_feature(VCP_GAIN_B, b.is_some());
+    app.set_display_contrast_supported(contrast_ok);
+    app.set_display_rgb_r_supported(rgb_r_ok);
+    app.set_display_rgb_g_supported(rgb_g_ok);
+    app.set_display_rgb_b_supported(rgb_b_ok);
+    app.set_display_rgb_supported(rgb_r_ok || rgb_g_ok || rgb_b_ok);
+
     if cache.ddc_polled {
         app.set_display_ddc_available(ext.ddc_available);
-        app.set_display_ddc_audio(cache.ddc_audio);
+        app.set_display_ddc_audio_known(ext.ddc_audio_supported.is_some());
+        app.set_display_ddc_audio(ext.ddc_audio_supported == Some(true));
         app.set_display_brightness(
             ext.brightness
                 .map_or(-1, |raw| controls::ddc_to_ui_brightness(raw, floor)),
         );
-        app.set_display_contrast(ext.contrast.unwrap_or(75));
+        app.set_display_contrast(ext.contrast.unwrap_or(-1));
         app.set_display_color_preset_raw(ext.color_preset.map_or(-1, i32::from));
-        app.set_display_color_preset(ext.color_preset.map_or(0, vcp_preset_to_ui));
-        let (r, g, b) = ext.rgb_gain.unwrap_or((100, 100, 100));
-        app.set_display_rgb_r(r);
-        app.set_display_rgb_g(g);
-        app.set_display_rgb_b(b);
+        app.set_display_color_preset(ext.color_preset.map_or(-1, vcp_preset_to_ui));
+        app.set_display_rgb_r(r.unwrap_or(-1));
+        app.set_display_rgb_g(g.unwrap_or(-1));
+        app.set_display_rgb_b(b.unwrap_or(-1));
         app.set_display_input_current(ext.input_source.map_or(-1, i32::from));
         app.set_display_scaling_current(ext.scaling_mode.map_or(-1, i32::from));
-        let (vol, muted) = cache.volume.unwrap_or((100, false));
+        let (vol, muted) = ext.ddc_volume.unwrap_or((-1, false));
         app.set_display_volume(vol);
         app.set_display_muted(muted);
     }
@@ -1500,7 +1858,36 @@ fn formatted_external_names(externals: &[ExternalDisplaySnapshot]) -> Vec<String
         .collect()
 }
 
+fn caps_fingerprint(caps: Option<&MonitorCapabilities>) -> String {
+    let Some(c) = caps else {
+        return "none".into();
+    };
+    let vcp: Vec<String> = c.supported_vcp.iter().map(|v| format!("{v:02x}")).collect();
+    let inputs: Vec<String> = c
+        .input_sources
+        .iter()
+        .map(|(code, lbl)| format!("{code:02x}:{lbl}"))
+        .collect();
+    let power: Vec<String> = c.power_modes.iter().map(|v| format!("{v:02x}")).collect();
+    format!(
+        "p={};v={};i={};d={};raw={}",
+        c.partial_or_missing_caps,
+        vcp.join(","),
+        inputs.join(","),
+        power.join(","),
+        c.raw.len()
+    )
+}
+
 fn apply_capabilities_to_ui(app: &AppWindow, caps: Option<&MonitorCapabilities>) {
+    let input_supported = caps.is_some_and(|c| {
+        !c.partial_or_missing_caps && c.supports_vcp(VCP_INPUT_SOURCE) && !c.input_sources.is_empty()
+    });
+    let standby_supported =
+        caps.is_some_and(|c| c.supports_discrete_value(VCP_POWER_MODE, 4));
+    app.set_display_input_supported(input_supported);
+    app.set_display_standby_supported(standby_supported);
+
     let (preset_codes, preset_labels): (Vec<i32>, Vec<String>) = caps
         .map(|c| {
             c.color_presets
@@ -1750,11 +2137,15 @@ impl Action {
             Self::DisplayColorPreset { .. } | Self::DisplayColorPresetRaw { .. } => {
                 Some("Display color preset")
             }
-            Self::DisplayRgb { .. } => Some("Display RGB balance"),
+            Self::DisplayRgbChannel { .. } | Self::DisplayRgbPreset { .. } => {
+                Some("Display RGB balance")
+            }
             Self::DisplayInput { .. } => Some("Display input source"),
             Self::DisplayScaling { .. } => Some("Display scaling mode"),
-            Self::DisplayVolume(_) => Some("Monitor volume"),
-            Self::DisplayMute(_) => Some("Monitor audio mute"),
+            Self::MonitorVolume { .. } => Some("Monitor volume"),
+            Self::MonitorMute { .. } => Some("Monitor audio mute"),
+            Self::SystemVolume(_) => Some("System audio volume"),
+            Self::SystemMute(_) => Some("System audio mute"),
             Self::DisplaySleep { .. } => Some("Display sleep"),
             Self::DisplayOrientation { .. } => Some("Display orientation"),
             Self::PanelOverdrive(_) => Some("Panel overdrive"),
@@ -1782,10 +2173,14 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
             }) => {
                 let label = action.label().unwrap_or("Hardware change");
                 let mut outcome = ActionOutcome::Done;
-                let mut linked_result: Option<(Option<i32>, Vec<(String, i32)>, Vec<String>)> = None;
+                let mut linked_result: Option<(Option<i32>, Vec<(DisplayTarget, i32)>, Vec<String>)> = None;
                 let mut automation_readback: Option<PlatformAutomationState> = None;
                 let mut fan_readback: Option<Vec<FanCurveProfile>> = None;
                 let mut gpu_refresh: Option<GpuModeState> = None;
+                let mut resolved_target: Option<DisplayTarget> = None;
+                let mut step_ext_update: Option<(DisplayTarget, i32)> = None;
+                let mut rgb_switched_user = false;
+                let mut rgb_preset_applied: Option<Vec<(&'static str, i32)>> = None;
                 let result = match &action {
                     Action::CycleProfile => match connect(&mut client) {
                         Ok(c) => match c.cycle_profile() {
@@ -1909,13 +2304,14 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                     }
                     Action::StepMonitorBrightness(delta) => {
                         display_client(&mut display).and_then(|d| {
-                            match d.step_external_brightness(*delta) {
-                                Ok(pct) => {
-                                    outcome = ActionOutcome::Brightness(pct);
-                                    Ok(())
-                                }
-                                Err(e) => Err(e),
-                            }
+                            let target = d.resolve_display_target(None)?;
+                            let floor = queue.floor_for_target(&target);
+                            let (resolved, new_ui, new_hw) =
+                                d.step_external_brightness_with_floor(&target, *delta, floor)?;
+                            resolved_target = Some(resolved.clone());
+                            step_ext_update = Some((resolved, new_hw));
+                            outcome = ActionOutcome::Brightness(new_ui);
+                            Ok(())
                         })
                     }
                     Action::StepLaptopBrightness(delta) => {
@@ -1931,16 +2327,17 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                     }
                     Action::LinkedBrightness(value) => {
                         match apply_linked_brightness(&queue, &mut display, *value) {
-                            Ok(updated) => {
-                                if !updated.2.is_empty() {
+                            Ok((builtin_pct, externals, succeeded_labels, failures)) => {
+                                if !failures.is_empty() {
                                     outcome = ActionOutcome::PartiallyApplied {
                                         detail: format!(
-                                            "Linked brightness partially applied ({})",
-                                            updated.2.join("; ")
+                                            "Linked brightness updated [{}]; failed [{}]",
+                                            succeeded_labels.join(", "),
+                                            failures.join("; ")
                                         ),
                                     };
                                 }
-                                linked_result = Some(updated);
+                                linked_result = Some((builtin_pct, externals, failures));
                                 Ok(())
                             }
                             Err(e) => Err(e),
@@ -1950,73 +2347,147 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                         .and_then(|display| display.set_builtin_brightness(*value)),
                     Action::BuiltinRefresh(value) => display_client(&mut display)
                         .and_then(|display| display.set_refresh_rate_target(true, *value)),
-                    Action::DisplayBrightness { connector, value } => {
-                        let floor = queue.monitor_floor_for(connector.as_deref());
+                    Action::DisplayBrightness { target, value } => {
+                        let floor = queue.floor_for_target(target);
                         let hw_val = controls::ui_brightness_to_ddc(*value, floor);
                         display_client(&mut display).and_then(|display| {
-                            display.set_external_brightness_for(connector.as_deref(), hw_val)
+                            display.set_external_brightness_targeted(target, hw_val)
                         })
                     }
-                    Action::DisplayRefresh { connector, value } => display_client(&mut display)
+                    Action::DisplayRefresh { target, value } => display_client(&mut display)
                         .and_then(|display| {
-                            display.set_external_refresh_rate_for(connector.as_deref(), *value)
+                            display.set_external_refresh_rate_for(Some(&target.connector), *value)
                         }),
-                    Action::DisplayContrast { connector, value } => {
+                    Action::DisplayContrast { target, value } => {
+                        display_client(&mut display)
+                            .and_then(|display| display.set_contrast_targeted(target, *value))
+                    }
+                    Action::DisplayColorPreset { target, preset } => {
                         display_client(&mut display).and_then(|display| {
-                            display.set_contrast_for(connector.as_deref(), *value)
+                            display.set_color_preset_raw_targeted(target, ui_preset_to_vcp(*preset))
                         })
                     }
-                    Action::DisplayColorPreset { connector, preset } => {
+                    Action::DisplayColorPresetRaw { target, vcp } => {
                         display_client(&mut display).and_then(|display| {
-                            if connector.is_none() {
-                                display.set_color_preset(*preset)
-                            } else {
-                                display.set_color_preset_raw_for(
-                                    connector.as_deref(),
-                                    ui_preset_to_vcp(*preset),
-                                )
-                            }
+                            display.set_color_preset_raw_targeted(target, *vcp)
                         })
                     }
-                    Action::DisplayColorPresetRaw { connector, vcp } => {
-                        display_client(&mut display).and_then(|display| {
-                            display.set_color_preset_raw_for(connector.as_deref(), *vcp)
-                        })
-                    }
-                    Action::DisplayRgb {
-                        connector,
+                    Action::DisplayRgbChannel {
+                        target,
+                        channel,
+                        value,
+                    } => display_client(&mut display).and_then(|display| {
+                        let switched = display.set_rgb_channel_targeted(target, *channel, *value)?;
+                        rgb_switched_user = switched;
+                        Ok(())
+                    }),
+                    Action::DisplayRgbPreset {
+                        target,
                         rgb: (r, g, b),
                     } => display_client(&mut display).and_then(|display| {
-                        display.set_rgb_gain_for(connector.as_deref(), *r, *g, *b)
+                        let batch = display.set_rgb_gains_targeted(
+                            target,
+                            Some(*r),
+                            Some(*g),
+                            Some(*b),
+                        )?;
+                        rgb_switched_user = batch.switched_to_user_preset;
+                        if batch.applied.is_empty() && !batch.failed.is_empty() {
+                            let errs: Vec<String> = batch
+                                .failed
+                                .iter()
+                                .map(|(ch, e)| format!("{ch}: {e}"))
+                                .collect();
+                            return Err(zbus::Error::Failure(format!(
+                                "RGB preset failed ({})",
+                                errs.join("; ")
+                            )));
+                        }
+                        if !batch.failed.is_empty() {
+                            let ok: Vec<String> = batch
+                                .applied
+                                .iter()
+                                .map(|(ch, v)| format!("{ch} {v}%"))
+                                .collect();
+                            let bad: Vec<String> = batch
+                                .failed
+                                .iter()
+                                .map(|(ch, e)| format!("{ch}: {e}"))
+                                .collect();
+                            outcome = ActionOutcome::PartiallyApplied {
+                                detail: format!(
+                                    "RGB preset partially applied (updated: {}; failed: {})",
+                                    ok.join(", "),
+                                    bad.join("; ")
+                                ),
+                            };
+                        }
+                        rgb_preset_applied = Some(batch.applied);
+                        Ok(())
                     }),
-                    Action::DisplayInput { connector, vcp } => display_client(&mut display)
-                        .and_then(|display| display.set_input_source(connector.as_deref(), *vcp)),
-                    Action::DisplayScaling { connector, vcp } => display_client(&mut display)
-                        .and_then(|display| display.set_scaling_mode(connector.as_deref(), *vcp)),
-                    Action::DisplayVolume(value) => {
-                        display_client(&mut display).and_then(|display| display.set_volume(*value))
-                    }
-                    Action::DisplayMute(value) => {
-                        display_client(&mut display).and_then(|display| display.set_mute(*value))
-                    }
-                    Action::DisplaySleep { connector } => display_client(&mut display)
-                        .and_then(|display| display.sleep_display_for(connector.as_deref())),
-                    Action::DisplayOrientation { connector, value } => {
+                    Action::DisplayInput { target, vcp } => display_client(&mut display)
+                        .and_then(|display| {
+                            let resolved = match target.as_ref() {
+                                Some(t) => t.clone(),
+                                None => display.resolve_display_target(None)?,
+                            };
+                            let status = display.set_input_source_targeted(&resolved, *vcp)?;
+                            resolved_target = Some(resolved);
+                            if let VcpWriteStatus::AcceptedUnverified { detail } = status {
+                                outcome = ActionOutcome::AcceptedUnverified { detail };
+                            }
+                            Ok(())
+                        }),
+                    Action::DisplayScaling { target, vcp } => display_client(&mut display)
+                        .and_then(|display| display.set_scaling_mode_targeted(target, *vcp)),
+                    Action::MonitorVolume { target, value } => display_client(&mut display)
+                        .and_then(|display| display.set_monitor_volume_targeted(target, *value)),
+                    Action::MonitorMute { target, muted } => display_client(&mut display)
+                        .and_then(|display| display.set_monitor_mute_targeted(target, *muted)),
+                    Action::SystemVolume(value) => display_client(&mut display)
+                        .and_then(|display| display.set_system_volume(*value)),
+                    Action::SystemMute(muted) => display_client(&mut display)
+                        .and_then(|display| display.set_system_mute(*muted)),
+                    Action::DisplaySleep { target } => display_client(&mut display)
+                        .and_then(|display| {
+                            let resolved = match target.as_ref() {
+                                Some(t) => t.clone(),
+                                None => display.resolve_display_target(None)?,
+                            };
+                            let status = display.sleep_display_targeted(&resolved)?;
+                            resolved_target = Some(resolved);
+                            if let VcpWriteStatus::AcceptedUnverified { detail } = status {
+                                outcome = ActionOutcome::AcceptedUnverified { detail };
+                            }
+                            Ok(())
+                        }),
+                    Action::DisplayOrientation { target, value } => {
                         display_client(&mut display).and_then(|display| {
-                            display.set_orientation_for(connector.as_deref(), *value)
+                            display.set_orientation_for(Some(&target.connector), *value)
                         })
                     }
                     _ => connect(&mut client).and_then(|client| action.apply(client)),
                 };
                 if result.is_ok() {
                     if let Some((_, ref updated_externals, _)) = linked_result {
-                        for (conn, hw_val) in updated_externals {
-                            queue.update_cached_external(Some(conn.as_str()), |ext| {
+                        for (target, hw_val) in updated_externals {
+                            queue.update_cached_target(target, |ext| {
                                 ext.brightness = Some(*hw_val);
                             });
                         }
+                    } else if let Some((ref target, hw_val)) = step_ext_update {
+                        queue.update_cached_target(target, |ext| {
+                            ext.brightness = Some(hw_val);
+                        });
                     } else {
-                        update_display_cache_after_action(&queue, &action, &outcome);
+                        update_display_cache_after_action(
+                            &queue,
+                            &action,
+                            &outcome,
+                            resolved_target.as_ref(),
+                            rgb_switched_user,
+                            rgb_preset_applied.as_deref(),
+                        );
                     }
                 }
                 let report = build_action_report(
@@ -2040,6 +2511,7 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                         &action,
                         sequence,
                         &outcome,
+                        rgb_switched_user,
                         linked_result.as_ref().and_then(|(b, _, _)| *b),
                         &report,
                     );
@@ -2114,6 +2586,15 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                 }
                 let mut auto_refresh_notice = None;
                 if let Ok(mut disp) = disp_result {
+                    let migrated = queue.update_settings_returning_changed(|s| {
+                        controls::migrate_legacy_ddc_floors(s, &disp.external_displays)
+                    });
+                    if migrated {
+                        let settings_to_save = queue.settings_snapshot();
+                        if let Err(err) = controls::save_settings(&settings_to_save) {
+                            eprintln!("Warning: could not save migrated display settings: {err}");
+                        }
+                    }
                     snapshot.builtin_available = disp.builtin_available;
                     snapshot.builtin_name = disp.builtin_name.take();
                     snapshot.builtin_brightness = disp.builtin_brightness;
@@ -2192,7 +2673,9 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                             .can_apply_prop_at(&PropKey::DisplayBrightness(selected), refresh_seq);
                         let prev_builtin_bri = app.get_builtin_brightness();
                         let prev_ext_bri = app.get_display_brightness();
-                        snapshot.display(&app, &cache, &settings);
+                        let failed_draft = queue_for_ui.failed_draft_for_selected(&cache);
+                        snapshot.display(&app, &cache, &settings, failed_draft);
+                        queue_for_ui.sync_confirmations_after_snapshot(&app, &cache);
                         if preserve_builtin_bri && prev_builtin_bri >= 0 {
                             app.set_builtin_brightness(prev_builtin_bri);
                         }
@@ -2248,45 +2731,48 @@ fn apply_linked_brightness(
     queue: &HardwareQueue,
     display: &mut Option<DisplayClient>,
     value: i32,
-) -> zbus::Result<(Option<i32>, Vec<(String, i32)>, Vec<String>)> {
+) -> zbus::Result<(Option<i32>, Vec<(DisplayTarget, i32)>, Vec<String>, Vec<String>)> {
     let settings = queue.settings_snapshot();
-    let externals: Vec<(String, String, bool)> = {
+    let externals: Vec<(DisplayTarget, bool)> = {
         let cache = queue.display_cache.lock().unwrap_or_else(|e| e.into_inner());
         cache
             .externals
             .iter()
-            .map(|ext| (ext.id.clone(), external_settings_key(ext), ext.ddc_available))
+            .map(|ext| (ext.target(), ext.ddc_available))
             .collect()
     };
     let client = display_client(display)?;
     let builtin_pct = value.clamp(5, 100);
     let mut builtin_ok = None;
     let mut last_err = None;
+    let mut succeeded_labels = Vec::new();
     let mut failures = Vec::new();
     match client.set_builtin_brightness(builtin_pct) {
-        Ok(()) => builtin_ok = Some(builtin_pct),
+        Ok(()) => {
+            builtin_ok = Some(builtin_pct);
+            succeeded_labels.push(format!("Laptop {builtin_pct}%"));
+        }
         Err(err) => {
-            failures.push(format!("laptop: {err}"));
+            failures.push(format!("Laptop: {err}"));
             last_err = Some(err);
         }
     }
 
     let mut updated_externals = Vec::new();
-    for (conn, key, ddc_available) in externals {
+    for (target, ddc_available) in externals {
         if !ddc_available {
             continue;
         }
-        let floor = settings
-            .ddc_min_floor
-            .get(&key)
-            .copied()
-            .unwrap_or(0)
-            .clamp(0, 80);
+        let floor = controls::floor_for_target(&settings, &target);
         let hw_val = controls::ui_brightness_to_ddc(value, floor);
-        match client.set_external_brightness_for(Some(&conn), hw_val) {
-            Ok(()) => updated_externals.push((conn, hw_val)),
+        let label = target.display_label();
+        match client.set_external_brightness_targeted(&target, hw_val) {
+            Ok(()) => {
+                succeeded_labels.push(format!("{label} {value}%"));
+                updated_externals.push((target, hw_val));
+            }
             Err(err) => {
-                failures.push(format!("{conn}: {err}"));
+                failures.push(format!("{label}: {err}"));
                 last_err = Some(err);
             }
         }
@@ -2297,7 +2783,7 @@ fn apply_linked_brightness(
             zbus::Error::Failure("No controllable display available for linked brightness".into())
         }));
     }
-    Ok((builtin_ok, updated_externals, failures))
+    Ok((builtin_ok, updated_externals, succeeded_labels, failures))
 }
 
 fn classify_error_outcome(error: &zbus::Error) -> OutcomeState {
@@ -2325,6 +2811,11 @@ fn classify_error_outcome(error: &zbus::Error) -> OutcomeState {
         || lower.contains("must include")
         || lower.contains("must be")
         || lower.contains("expired before execution")
+        || lower.contains("does not match")
+        || lower.contains("switched before write")
+        || lower.contains("unsupported")
+        || lower.contains("does not advertise")
+        || lower.contains("not advertised")
         || lower.contains("not supported")
         || lower.contains("no matching")
         || lower.contains("ambiguous")
@@ -2381,6 +2872,16 @@ fn build_action_report(
         };
     }
 
+    if let ActionOutcome::AcceptedUnverified { detail } = outcome {
+        return ActionResultReport {
+            sequence,
+            target,
+            state: OutcomeState::OutcomeUnknown,
+            label,
+            message: detail.clone(),
+        };
+    }
+
     let message = if matches!(action, Action::GpuMode(_)) {
         "GPU change queued. Restart required.".into()
     } else if matches!(
@@ -2417,14 +2918,36 @@ fn apply_action_result_to_ui(
     action: &Action,
     sequence: u64,
     outcome: &ActionOutcome,
+    rgb_switched_user: bool,
     linked_builtin: Option<i32>,
     report: &ActionResultReport,
 ) {
     let allow_ui_value_update = queue.is_latest_for_ui(action, sequence);
+    if let Action::DisplayBrightness { target, value } = action {
+        match report.state {
+            OutcomeState::Confirmed | OutcomeState::PartiallyApplied => {
+                queue.clear_failed_brightness_if_target(target);
+                if queue.matches_selected_target(app, target) {
+                    app.set_display_failed_brightness_draft(-1);
+                }
+            }
+            OutcomeState::RejectedBeforeWrite | OutcomeState::OutcomeUnknown => {
+                if allow_ui_value_update && queue.matches_selected_target(app, target) {
+                    queue.set_failed_brightness_draft(Some((target.clone(), *value)));
+                    app.set_display_failed_brightness_draft(*value);
+                }
+            }
+        }
+    }
     match report.state {
         OutcomeState::Confirmed | OutcomeState::PartiallyApplied => {
             if allow_ui_value_update {
-                action.show_confirmed_value(app);
+                if !matches!(
+                    (action, outcome),
+                    (Action::DisplayRgbPreset { .. }, ActionOutcome::PartiallyApplied { .. })
+                ) {
+                    action.show_confirmed_value(app, queue, rgb_switched_user);
+                }
                 if matches!(outcome, ActionOutcome::PartiallyApplied { .. })
                     || linked_builtin.is_some()
                 {
@@ -2436,23 +2959,25 @@ fn apply_action_result_to_ui(
                         .display_cache
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    apply_display_cache_to_ui(app, &cache, &settings);
+                    let failed = queue.failed_draft_for_selected(&cache);
+                    apply_display_cache_to_ui(app, &cache, &settings, failed);
                 }
                 match outcome {
                     ActionOutcome::Profile(profile) => {
                         app.set_profile(profile.as_str().into());
                         app.set_profile_id(*profile as i32);
                     }
-                    ActionOutcome::Brightness(pct) => {
+                    ActionOutcome::Brightness(ui_pct) => {
                         if app.get_selected_external_index() <= 0 {
-                            let floor = queue.monitor_floor_for(None);
-                            app.set_display_brightness(controls::ddc_to_ui_brightness(*pct, floor));
+                            app.set_display_brightness(*ui_pct);
                         }
                     }
                     ActionOutcome::BuiltinBrightness(pct) => {
                         app.set_builtin_brightness(*pct);
                     }
-                    ActionOutcome::Done | ActionOutcome::PartiallyApplied { .. } => {}
+                    ActionOutcome::Done
+                    | ActionOutcome::PartiallyApplied { .. }
+                    | ActionOutcome::AcceptedUnverified { .. } => {}
                 }
             }
             app.set_status_error(matches!(report.state, OutcomeState::PartiallyApplied));
@@ -2483,6 +3008,17 @@ fn auto_refresh_target(
     Some(if ac_online? { high } else { low })
 }
 
+fn snapshot_same_monitor(prev: &ExternalDisplaySnapshot, next: &ExternalDisplaySnapshot) -> bool {
+    prev.id == next.id
+        && prev.drm_device == next.drm_device
+        && prev.attachment_revision == next.attachment_revision
+        && prev.edid_vendor == next.edid_vendor
+        && prev.edid_model == next.edid_model
+        && prev.edid_serial == next.edid_serial
+        && prev.edid_product_code == next.edid_product_code
+        && prev.edid_serial_binary == next.edid_serial_binary
+}
+
 fn merge_display_snapshot(
     cache: &mut DisplaySelectionState,
     disp: tuf_core::dbus::display::DisplaySnapshot,
@@ -2492,27 +3028,24 @@ fn merge_display_snapshot(
     cache.supports_refresh_switch = disp.supports_refresh_switch;
     cache.supports_rotation = disp.supports_rotation;
     cache.mirrored = disp.mirrored;
+    cache.system_audio = disp.system_audio;
     if force_ddc {
         cache.ddc_polled = true;
-        cache.ddc_audio = disp.ddc_audio_supported;
-        cache.volume = disp.volume;
         cache.externals = disp.external_displays;
     } else {
         let mut next = disp.external_displays;
         for ext in &mut next {
-            if let Some(prev) = cache.externals.iter().find(|p| {
-                p.id == ext.id
-                    && p.edid_vendor == ext.edid_vendor
-                    && p.edid_model == ext.edid_model
-                    && p.edid_serial == ext.edid_serial
-            }) {
+            if let Some(prev) = cache.externals.iter().find(|p| snapshot_same_monitor(p, ext)) {
                 ext.bus = prev.bus;
                 ext.ddc_available = prev.ddc_available;
                 ext.ddc_status = prev.ddc_status.clone();
+                ext.ddc_audio_supported = prev.ddc_audio_supported;
+                ext.ddc_volume = prev.ddc_volume;
                 ext.brightness = prev.brightness;
                 ext.contrast = prev.contrast;
                 ext.color_preset = prev.color_preset;
                 ext.rgb_gain = prev.rgb_gain;
+                ext.rgb_gain_channels = prev.rgb_gain_channels;
                 ext.input_source = prev.input_source;
                 ext.scaling_mode = prev.scaling_mode;
                 if ext.capabilities.is_none() {
@@ -2535,40 +3068,100 @@ fn update_display_cache_after_action(
     queue: &HardwareQueue,
     action: &Action,
     outcome: &ActionOutcome,
+    resolved_target: Option<&DisplayTarget>,
+    rgb_switched_user: bool,
+    rgb_preset_applied: Option<&[(&'static str, i32)]>,
 ) {
-    let connector = action.target_connector();
     match action {
-        Action::StepMonitorBrightness(_) => {
-            if let ActionOutcome::Brightness(pct) = outcome {
-                queue.update_cached_primary(|ext| ext.brightness = Some(*pct));
-            }
+        Action::DisplayBrightness { target, value } => {
+            let hw_val = controls::ui_brightness_to_ddc(*value, queue.floor_for_target(target));
+            queue.update_cached_target(target, |ext| ext.brightness = Some(hw_val));
         }
-        Action::DisplayBrightness { value, .. } => {
-            let hw_val = controls::ui_brightness_to_ddc(*value, queue.monitor_floor_for(connector));
-            queue.update_cached_external(connector, |ext| ext.brightness = Some(hw_val));
+        Action::DisplayContrast { target, value } => {
+            queue.update_cached_target(target, |ext| ext.contrast = Some(*value));
         }
-        Action::DisplayContrast { value, .. } => {
-            queue.update_cached_external(connector, |ext| ext.contrast = Some(*value));
-        }
-        Action::DisplayColorPreset { preset, .. } => {
-            queue.update_cached_external(connector, |ext| {
+        Action::DisplayColorPreset { target, preset } => {
+            queue.update_cached_target(target, |ext| {
                 ext.color_preset = Some(ui_preset_to_vcp(*preset))
             });
         }
-        Action::DisplayColorPresetRaw { vcp, .. } => {
-            queue.update_cached_external(connector, |ext| ext.color_preset = Some(*vcp));
+        Action::DisplayColorPresetRaw { target, vcp } => {
+            queue.update_cached_target(target, |ext| ext.color_preset = Some(*vcp));
         }
-        Action::DisplayRgb { rgb, .. } => {
-            queue.update_cached_external(connector, |ext| {
-                ext.color_preset = Some(0x0b);
-                ext.rgb_gain = Some(*rgb);
+        Action::DisplayRgbChannel {
+            target,
+            channel,
+            value,
+        } => {
+            queue.update_cached_target(target, |ext| {
+                if rgb_switched_user {
+                    ext.color_preset = Some(0x0b);
+                }
+                match channel {
+                    RgbChannel::Red => ext.rgb_gain_channels.0 = Some(*value),
+                    RgbChannel::Green => ext.rgb_gain_channels.1 = Some(*value),
+                    RgbChannel::Blue => ext.rgb_gain_channels.2 = Some(*value),
+                }
+                ext.rgb_gain = match ext.rgb_gain_channels {
+                    (Some(r), Some(g), Some(b)) => Some((r, g, b)),
+                    _ => None,
+                };
             });
         }
-        Action::DisplayInput { vcp, .. } => {
-            queue.update_cached_external(connector, |ext| ext.input_source = Some(*vcp));
+        Action::DisplayRgbPreset { target, .. } => {
+            queue.update_cached_target(target, |ext| {
+                if rgb_switched_user {
+                    ext.color_preset = Some(0x0b);
+                }
+                if let Some(applied) = rgb_preset_applied {
+                    for &(ch, val) in applied {
+                        match ch {
+                            "Red" => ext.rgb_gain_channels.0 = Some(val),
+                            "Green" => ext.rgb_gain_channels.1 = Some(val),
+                            "Blue" => ext.rgb_gain_channels.2 = Some(val),
+                            _ => {}
+                        }
+                    }
+                    ext.rgb_gain = match ext.rgb_gain_channels {
+                        (Some(r), Some(g), Some(b)) => Some((r, g, b)),
+                        _ => None,
+                    };
+                }
+            });
         }
-        Action::DisplayScaling { vcp, .. } => {
-            queue.update_cached_external(connector, |ext| ext.scaling_mode = Some(*vcp));
+        Action::DisplayInput { target, vcp } => {
+            if !matches!(outcome, ActionOutcome::AcceptedUnverified { .. }) {
+                if let Some(t) = target.as_ref().or(resolved_target) {
+                    queue.update_cached_target(t, |ext| ext.input_source = Some(*vcp));
+                }
+            }
+        }
+        Action::DisplayScaling { target, vcp } => {
+            queue.update_cached_target(target, |ext| ext.scaling_mode = Some(*vcp));
+        }
+        Action::MonitorVolume { target, value } => {
+            queue.update_cached_target(target, |ext| {
+                let muted = ext.ddc_volume.is_some_and(|(_, m)| m);
+                ext.ddc_volume = Some((*value, muted));
+            });
+        }
+        Action::MonitorMute { target, muted } => {
+            queue.update_cached_target(target, |ext| {
+                if let Some((vol, _)) = ext.ddc_volume {
+                    ext.ddc_volume = Some((vol, *muted));
+                }
+            });
+        }
+        Action::SystemVolume(value) => {
+            let mut cache = queue.display_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let muted = cache.system_audio.is_some_and(|(_, m)| m);
+            cache.system_audio = Some((*value, muted));
+        }
+        Action::SystemMute(muted) => {
+            let mut cache = queue.display_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((vol, _)) = cache.system_audio {
+                cache.system_audio = Some((vol, *muted));
+            }
         }
         _ => {}
     }
@@ -2599,9 +3192,9 @@ fn power_profiles_client(
 
 impl Action {
     /// Apply the result only to the display whose controls are currently visible.
-    fn show_confirmed_value(&self, app: &AppWindow) {
-        if let Some(connector) = self.target_connector() {
-            if app.get_selected_external_connector().as_str() != connector {
+    fn show_confirmed_value(&self, app: &AppWindow, queue: &HardwareQueue, rgb_switched_user: bool) {
+        if let Some(target) = self.action_target_obj() {
+            if !queue.matches_selected_target(app, target) {
                 return;
             }
         }
@@ -2657,7 +3250,18 @@ impl Action {
                 app.set_display_color_preset_raw(i32::from(*vcp));
                 app.set_display_color_preset(vcp_preset_to_ui(*vcp));
             }
-            Self::DisplayRgb { rgb: (r, g, b), .. } => {
+            Self::DisplayRgbChannel { channel, value, .. } => {
+                if rgb_switched_user {
+                    app.set_display_color_preset(4);
+                    app.set_display_color_preset_raw(0x0b);
+                }
+                match channel {
+                    RgbChannel::Red => app.set_display_rgb_r(*value),
+                    RgbChannel::Green => app.set_display_rgb_g(*value),
+                    RgbChannel::Blue => app.set_display_rgb_b(*value),
+                }
+            }
+            Self::DisplayRgbPreset { rgb: (r, g, b), .. } => {
                 app.set_display_color_preset(4);
                 app.set_display_color_preset_raw(0x0b);
                 app.set_display_rgb_r(*r);
@@ -2666,8 +3270,10 @@ impl Action {
             }
             Self::DisplayInput { vcp, .. } => app.set_display_input_current(i32::from(*vcp)),
             Self::DisplayScaling { vcp, .. } => app.set_display_scaling_current(i32::from(*vcp)),
-            Self::DisplayVolume(value) => app.set_display_volume(*value),
-            Self::DisplayMute(value) => app.set_display_muted(*value),
+            Self::MonitorVolume { value, .. } => app.set_display_volume(*value),
+            Self::MonitorMute { muted, .. } => app.set_display_muted(*muted),
+            Self::SystemVolume(value) => app.set_system_volume(*value),
+            Self::SystemMute(muted) => app.set_system_muted(*muted),
             Self::Refresh
             | Self::CycleProfile
             | Self::StepMonitorBrightness(_)
@@ -2688,6 +3294,34 @@ impl Action {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tuf_core::ddcci_linux::EdidSummary;
+
+    fn target(connector: &str) -> DisplayTarget {
+        DisplayTarget {
+            connector: connector.into(),
+            ..Default::default()
+        }
+    }
+
+    fn rich_target(
+        connector: &str,
+        drm_device: &str,
+        revision: u64,
+        serial_binary: u32,
+    ) -> DisplayTarget {
+        DisplayTarget {
+            connector: connector.into(),
+            drm_device: Some(drm_device.into()),
+            revision,
+            edid: Some(EdidSummary {
+                vendor: "DEL".into(),
+                product_code: 0x4210,
+                serial_binary,
+                model: "U2723QE".into(),
+                serial: String::new(),
+            }),
+        }
+    }
 
     #[test]
     fn refresh_queue_coalesces_full_and_never_stacks_poll_behind_refresh() {
@@ -2942,6 +3576,8 @@ mod tests {
 
     #[test]
     fn step_monitor_brightness_updates_primary_only_without_corrupting_secondary() {
+        i_slint_backend_testing::init_no_event_loop();
+        let app = AppWindow::new().unwrap();
         let queue = HardwareQueue::new();
         let mon1 = ExternalDisplaySnapshot {
             id: "HDMI-A-1".into(),
@@ -2955,20 +3591,24 @@ mod tests {
             brightness: Some(75),
             ..Default::default()
         };
+        let t1 = mon1.target();
         {
             let mut cache = queue.display_cache.lock().unwrap();
             cache.externals = vec![mon1, mon2];
             cache.selected_connector = Some("DP-2".into());
         }
 
-        update_display_cache_after_action(
-            &queue,
-            &Action::StepMonitorBrightness(10),
-            &ActionOutcome::Brightness(50),
-        );
+        // Emulate worker updating verified resolved target with hardware pct 70 and calibrated UI 50%.
+        queue.update_cached_target(&t1, |ext| ext.brightness = Some(70));
+        let action = Action::StepMonitorBrightness(10);
+        let outcome = ActionOutcome::Brightness(50);
+        let report = build_action_report(1, &action, &outcome, None, false);
+        app.set_selected_external_index(0);
+        apply_action_result_to_ui(&app, &queue, &action, 1, &outcome, false, None, &report);
 
+        assert_eq!(app.get_display_brightness(), 50);
         let cache = queue.display_cache.lock().unwrap();
-        assert_eq!(cache.externals[0].brightness, Some(50));
+        assert_eq!(cache.externals[0].brightness, Some(70));
         assert_eq!(cache.externals[1].brightness, Some(75));
     }
 
@@ -2976,17 +3616,20 @@ mod tests {
     fn monitor_result_does_not_overwrite_another_selected_monitor() {
         i_slint_backend_testing::init_no_event_loop();
         let app = AppWindow::new().unwrap();
+        let queue = HardwareQueue::new();
         app.set_selected_external_connector("DP-2".into());
         app.set_display_brightness(75);
         Action::DisplayBrightness {
-            connector: Some("DP-1".into()),
+            target: target("DP-1"),
             value: 20,
-        }.show_confirmed_value(&app);
+        }
+        .show_confirmed_value(&app, &queue, false);
         assert_eq!(app.get_display_brightness(), 75);
         Action::DisplayBrightness {
-            connector: Some("DP-2".into()),
+            target: target("DP-2"),
             value: 60,
-        }.show_confirmed_value(&app);
+        }
+        .show_confirmed_value(&app, &queue, false);
         assert_eq!(app.get_display_brightness(), 60);
     }
 
@@ -3020,7 +3663,7 @@ mod tests {
             }];
             cache.selected_connector = Some("DP-2".into());
         }
-        queue.update_cached_external(Some("DP-1"), |ext| ext.brightness = Some(20));
+        queue.update_cached_target(&target("DP-1"), |ext| ext.brightness = Some(20));
         let cache = queue.display_cache.lock().unwrap();
         assert_eq!(cache.externals[0].brightness, Some(75));
     }
@@ -3029,21 +3672,21 @@ mod tests {
     fn slider_coalescing_does_not_cross_barriers() {
         let queue = HardwareQueue::new();
         let brightness = |value| Action::DisplayBrightness {
-            connector: Some("DP-1".into()),
+            target: target("DP-1"),
             value,
         };
         queue.enqueue_action(brightness(20)).unwrap();
         queue.enqueue_action(Action::DisplayInput {
-            connector: Some("DP-1".into()),
+            target: Some(target("DP-1")),
             vcp: 0x11,
         }).unwrap();
         queue.enqueue_action(brightness(80)).unwrap();
         queue.enqueue_action(Action::DisplaySleep {
-            connector: Some("DP-1".into()),
+            target: Some(target("DP-1")),
         }).unwrap();
         queue.enqueue_action(brightness(60)).unwrap();
         queue.enqueue_action(Action::DisplayRefresh {
-            connector: Some("DP-1".into()),
+            target: target("DP-1"),
             value: 144,
         }).unwrap();
         queue.enqueue_action(brightness(40)).unwrap();
@@ -3070,7 +3713,7 @@ mod tests {
         let (_, seq) = queue
             .push_action(
                 Action::DisplayBrightness {
-                    connector: Some("DP-1".into()),
+                    target: target("DP-1"),
                     value: 30,
                 },
                 None,
@@ -3081,12 +3724,12 @@ mod tests {
         queue.mark_draft_edited(PropKey::DisplayBrightness(Some("DP-1".into())));
 
         let action = Action::DisplayBrightness {
-            connector: Some("DP-1".into()),
+            target: target("DP-1"),
             value: 30,
         };
         let outcome = ActionOutcome::Done;
         let report = build_action_report(seq, &action, &outcome, None, true);
-        apply_action_result_to_ui(&app, &queue, &action, seq, &outcome, None, &report);
+        apply_action_result_to_ui(&app, &queue, &action, seq, &outcome, false, None, &report);
 
         assert_eq!(app.get_display_brightness(), 85);
         assert_eq!(app.get_action_outcome_state().as_str(), "confirmed");
@@ -3135,19 +3778,19 @@ mod tests {
         let queue = HardwareQueue::new();
         queue
             .enqueue_action(Action::DisplayBrightness {
-                connector: Some("HDMI-A-1".into()),
+                target: target("HDMI-A-1"),
                 value: 20,
             })
             .unwrap();
         queue
             .enqueue_action(Action::DisplayBrightness {
-                connector: Some("DP-1".into()),
+                target: target("DP-1"),
                 value: 45,
             })
             .unwrap();
         queue
             .enqueue_action(Action::DisplayBrightness {
-                connector: Some("HDMI-A-1".into()),
+                target: target("HDMI-A-1"),
                 value: 80,
             })
             .unwrap();
@@ -3161,15 +3804,15 @@ mod tests {
         let (actions, _) = queue.drain_test_state();
         assert_eq!(actions.len(), 4);
         match &actions[0] {
-            Action::DisplayBrightness { connector, value } => {
-                assert_eq!(connector.as_deref(), Some("HDMI-A-1"));
+            Action::DisplayBrightness { target, value } => {
+                assert_eq!(target.connector, "HDMI-A-1");
                 assert_eq!(*value, 20);
             }
             _ => panic!("expected HDMI-A-1 display brightness"),
         }
         match &actions[1] {
-            Action::DisplayBrightness { connector, value } => {
-                assert_eq!(connector.as_deref(), Some("DP-1"));
+            Action::DisplayBrightness { target, value } => {
+                assert_eq!(target.connector, "DP-1");
                 assert_eq!(*value, 45);
             }
             _ => panic!("expected DP-1 display brightness"),
@@ -3300,5 +3943,303 @@ mod tests {
         assert_eq!(app.get_gpu_queued_mode(), 0);
         assert_eq!(app.get_gpu_supported_modes(), 0b011);
         assert!(app.get_gpu_pending_label().contains("Queued for restart: Eco"));
+    }
+
+    #[test]
+    fn two_monitors_with_identical_model_and_distinct_binary_serials_stay_isolated() {
+        let queue = HardwareQueue::new();
+        let t_a = rich_target("DP-1", "card1", 1, 0x1111_1111);
+        let t_b = rich_target("DP-2", "card1", 1, 0x2222_2222);
+        let key_a = controls::monitor_target_settings_key(&t_a);
+        let key_b = controls::monitor_target_settings_key(&t_b);
+        assert_ne!(key_a, key_b);
+
+        queue.update_settings(|s| {
+            s.ddc_min_floor.insert(key_a.clone(), 30);
+            s.ddc_min_floor.insert(key_b.clone(), 55);
+        });
+        assert_eq!(queue.floor_for_target(&t_a), 30);
+        assert_eq!(queue.floor_for_target(&t_b), 55);
+
+        queue
+            .enqueue_action(Action::DisplayBrightness {
+                target: t_a.clone(),
+                value: 20,
+            })
+            .unwrap();
+        queue
+            .enqueue_action(Action::DisplayBrightness {
+                target: t_b.clone(),
+                value: 45,
+            })
+            .unwrap();
+        queue
+            .enqueue_action(Action::DisplayBrightness {
+                target: t_a.clone(),
+                value: 80,
+            })
+            .unwrap();
+        let (actions, _) = queue.drain_test_state();
+        assert_eq!(actions.len(), 3);
+        assert!(matches!(&actions[1], Action::DisplayBrightness { target, value: 45 } if target == &t_b));
+        assert!(matches!(&actions[2], Action::DisplayBrightness { target, value: 80 } if target == &t_a));
+    }
+
+    #[test]
+    fn confirmation_invalidates_on_switch_hotplug_revision_caps_and_tab_change() {
+        i_slint_backend_testing::init_no_event_loop();
+        let app = AppWindow::new().unwrap();
+        let queue = HardwareQueue::new();
+        let caps = MonitorCapabilities {
+            supported_vcp: vec![VCP_INPUT_SOURCE, VCP_POWER_MODE],
+            input_sources: vec![(0x11, "HDMI-1".into()), (0x0f, "DisplayPort-1".into())],
+            power_modes: vec![1, 4],
+            ..Default::default()
+        };
+        let mon_a = ExternalDisplaySnapshot {
+            id: "DP-1".into(),
+            drm_device: Some("card1".into()),
+            attachment_revision: 1,
+            name: "Dell U2723QE".into(),
+            ddc_available: true,
+            capabilities: Some(caps.clone()),
+            ..Default::default()
+        };
+        let mon_b = ExternalDisplaySnapshot {
+            id: "DP-2".into(),
+            drm_device: Some("card1".into()),
+            attachment_revision: 1,
+            name: "LG UltraGear".into(),
+            ddc_available: true,
+            capabilities: Some(caps.clone()),
+            ..Default::default()
+        };
+        {
+            let mut cache = queue.display_cache.lock().unwrap();
+            cache.externals = vec![mon_a.clone(), mon_b.clone()];
+            cache.selected_connector = Some("DP-1".into());
+            app.set_selected_external_connector("DP-1".into());
+        }
+
+        // First click arms input switch.
+        assert!(queue.trigger_input_confirmation(&app, 0x0f).is_none());
+        assert!(app.get_display_input_armed());
+        assert_eq!(app.get_display_pending_input_label().as_str(), "DisplayPort-1");
+
+        // Switching selected monitor disarms confirmation.
+        queue.select_external_display(&app, 1);
+        assert!(!app.get_display_input_armed());
+
+        // Arm standby on monitor B, then simulate tab change -> disarmed.
+        assert!(queue.trigger_standby_confirmation(&app).is_none());
+        assert!(app.get_display_sleep_armed());
+        queue.disarm_display_confirmations(&app);
+        assert!(!app.get_display_sleep_armed());
+
+        // Re-arm standby on B, then simulate hotplug bumping attachment_revision -> disarmed!
+        assert!(queue.trigger_standby_confirmation(&app).is_none());
+        assert!(app.get_display_sleep_armed());
+        {
+            let mut cache = queue.display_cache.lock().unwrap();
+            cache.externals[1].attachment_revision = 2;
+            queue.sync_confirmations_after_snapshot(&app, &cache);
+        }
+        assert!(!app.get_display_sleep_armed());
+
+        // Second click within deadline fires typed Action with verified DisplayTarget.
+        assert!(queue.trigger_input_confirmation(&app, 0x11).is_none());
+        let act = queue.trigger_input_confirmation(&app, 0x11);
+        assert!(matches!(
+            act,
+            Some(Action::DisplayInput { target: Some(ref t), vcp: 0x11 }) if t.connector == "DP-2" && t.revision == 2
+        ));
+    }
+
+    #[test]
+    fn failed_brightness_draft_retained_only_for_same_target_with_retry_and_reset() {
+        i_slint_backend_testing::init_no_event_loop();
+        let app = AppWindow::new().unwrap();
+        let queue = HardwareQueue::new();
+        let mon_a = ExternalDisplaySnapshot {
+            id: "DP-1".into(),
+            attachment_revision: 1,
+            name: "Mon A".into(),
+            brightness: Some(80),
+            ddc_available: true,
+            ..Default::default()
+        };
+        let mon_b = ExternalDisplaySnapshot {
+            id: "DP-2".into(),
+            attachment_revision: 1,
+            name: "Mon B".into(),
+            brightness: Some(60),
+            ddc_available: true,
+            ..Default::default()
+        };
+        let target_a = mon_a.target();
+        {
+            let mut cache = queue.display_cache.lock().unwrap();
+            cache.externals = vec![mon_a, mon_b];
+            cache.selected_connector = Some("DP-1".into());
+            app.set_selected_external_connector("DP-1".into());
+        }
+
+        let action = Action::DisplayBrightness {
+            target: target_a.clone(),
+            value: 35,
+        };
+        let err = zbus::Error::Failure("I2C read/write verification failed".into());
+        let report = build_action_report(10, &action, &ActionOutcome::Done, Some(&err), false);
+        apply_action_result_to_ui(&app, &queue, &action, 10, &ActionOutcome::Done, false, None, &report);
+        assert_eq!(app.get_display_failed_brightness_draft(), 35);
+        assert!(matches!(
+            queue.retry_failed_brightness_action(&app),
+            Some(Action::DisplayBrightness { ref target, value: 35 }) if target == &target_a
+        ));
+
+        // Switching to Monitor B hides the draft and disables retry for A.
+        queue.select_external_display(&app, 1);
+        assert_eq!(app.get_display_failed_brightness_draft(), -1);
+        assert!(queue.retry_failed_brightness_action(&app).is_none());
+
+        // Switching back to A restores failed draft until Reset or success clears it.
+        queue.select_external_display(&app, 0);
+        assert_eq!(app.get_display_failed_brightness_draft(), 35);
+        queue.discard_failed_brightness_draft(&app);
+        assert_eq!(app.get_display_failed_brightness_draft(), -1);
+    }
+
+    #[test]
+    fn late_result_for_hotplugged_revision_is_ignored_and_merge_clears_state() {
+        i_slint_backend_testing::init_no_event_loop();
+        let app = AppWindow::new().unwrap();
+        let queue = HardwareQueue::new();
+        let t_old = rich_target("DP-1", "card1", 1, 0x1111);
+        let mon_new = ExternalDisplaySnapshot {
+            id: "DP-1".into(),
+            drm_device: Some("card1".into()),
+            attachment_revision: 2,
+            edid_vendor: "DEL".into(),
+            edid_model: "U2723QE".into(),
+            edid_product_code: 0x4210,
+            edid_serial_binary: 0x2222,
+            contrast: Some(72),
+            ddc_available: true,
+            ..Default::default()
+        };
+        {
+            let mut cache = queue.display_cache.lock().unwrap();
+            cache.externals = vec![mon_new.clone()];
+            cache.selected_connector = Some("DP-1".into());
+        }
+        app.set_selected_external_connector("DP-1".into());
+        app.set_display_contrast(72);
+
+        Action::DisplayContrast {
+            target: t_old,
+            value: 15,
+        }
+        .show_confirmed_value(&app, &queue, false);
+        assert_eq!(app.get_display_contrast(), 72);
+
+        // merge_display_snapshot on fast poll must clear state when revision bumps.
+        let mut cache = DisplaySelectionState {
+            ddc_polled: true,
+            externals: vec![mon_new],
+            selected_connector: Some("DP-1".into()),
+            ..Default::default()
+        };
+        let mut next = tuf_core::dbus::display::DisplaySnapshot::default();
+        next.external_displays.push(ExternalDisplaySnapshot {
+            id: "DP-1".into(),
+            drm_device: Some("card1".into()),
+            attachment_revision: 3,
+            edid_vendor: "DEL".into(),
+            edid_model: "U2723QE".into(),
+            edid_product_code: 0x4210,
+            edid_serial_binary: 0x2222,
+            ..Default::default()
+        });
+        merge_display_snapshot(&mut cache, next, false);
+        assert_eq!(cache.externals[0].contrast, None);
+    }
+
+    #[test]
+    fn partial_rgb_preset_single_channel_and_audio_caps_behave_honestly() {
+        i_slint_backend_testing::init_no_event_loop();
+        let app = AppWindow::new().unwrap();
+        let queue = HardwareQueue::new();
+        let mon = ExternalDisplaySnapshot {
+            id: "DP-1".into(),
+            name: "NoCaps Monitor".into(),
+            ddc_available: true,
+            ddc_audio_supported: Some(false),
+            rgb_gain_channels: (Some(90), Some(95), Some(100)),
+            capabilities: Some(MonitorCapabilities {
+                supported_vcp: vec![VCP_GAIN_R, VCP_GAIN_G, VCP_GAIN_B],
+                partial_or_missing_caps: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let target_dp1 = mon.target();
+        let cache = DisplaySelectionState {
+            ddc_polled: true,
+            externals: vec![mon],
+            selected_connector: Some("DP-1".into()),
+            system_audio: Some((64, false)),
+            ..Default::default()
+        };
+        apply_display_cache_to_ui(&app, &cache, &controls::AppSettings::default(), None);
+
+        // Unsupported features must not show fake 75 contrast or fake Standard preset.
+        assert!(!app.get_display_contrast_supported());
+        assert_eq!(app.get_display_contrast(), -1);
+        assert_eq!(app.get_display_color_preset(), -1);
+        assert!(!app.get_display_input_supported());
+        assert!(!app.get_display_standby_supported());
+        assert!(!app.get_display_ddc_audio());
+        assert!(app.get_display_ddc_audio_known());
+        assert_eq!(app.get_display_volume(), -1);
+        assert!(app.get_system_audio_available());
+        assert_eq!(app.get_system_volume(), 64);
+
+        // Single-channel RGB write updates only Red while leaving Green/Blue untouched.
+        Action::DisplayRgbChannel {
+            target: target_dp1.clone(),
+            channel: RgbChannel::Red,
+            value: 82,
+        }
+        .show_confirmed_value(&app, &queue, true);
+        assert_eq!(app.get_display_rgb_r(), 82);
+        assert_eq!(app.get_display_rgb_g(), 95);
+        assert_eq!(app.get_display_rgb_b(), 100);
+        assert_eq!(app.get_display_color_preset_raw(), 0x0b);
+
+        // Partial RGB preset updates only applied channels in cache and reports partial outcome.
+        {
+            let mut g = queue.display_cache.lock().unwrap();
+            *g = cache;
+        }
+        let preset_action = Action::DisplayRgbPreset {
+            target: target_dp1,
+            rgb: (100, 90, 80),
+        };
+        let partial_outcome = ActionOutcome::PartiallyApplied {
+            detail: "RGB preset partially applied (updated: Red 100%; failed: Green: I2C error)"
+                .into(),
+        };
+        update_display_cache_after_action(
+            &queue,
+            &preset_action,
+            &partial_outcome,
+            None,
+            true,
+            Some(&[("Red", 100)]),
+        );
+        let report = build_action_report(42, &preset_action, &partial_outcome, None, false);
+        assert_eq!(report.state, OutcomeState::PartiallyApplied);
+        let g = queue.display_cache.lock().unwrap();
+        assert_eq!(g.externals[0].rgb_gain_channels, (Some(100), Some(95), Some(100)));
     }
 }

@@ -26,18 +26,28 @@ export component DisplayTab inherits VerticalLayout {
     in property <bool> display_mirrored;
     in property <bool> display_ddc_available;
     in property <bool> display_ddc_audio;
+    in property <bool> display_ddc_audio_known;
     in property <int> display_brightness;
+    in property <int> failed_brightness_draft: -1;
     in property <int> refresh_current;
     in property <int> refresh_low;
     in property <int> refresh_mid;
     in property <int> refresh_high;
     in property <int> display_contrast;
+    in property <bool> display_contrast_supported;
     in property <int> display_color_preset;
     in property <int> display_rgb_r;
     in property <int> display_rgb_g;
     in property <int> display_rgb_b;
+    in property <bool> display_rgb_supported;
+    in property <bool> display_rgb_r_supported;
+    in property <bool> display_rgb_g_supported;
+    in property <bool> display_rgb_b_supported;
     in property <int> display_volume;
     in property <bool> display_muted;
+    in property <bool> system_audio_available;
+    in property <int> system_volume;
+    in property <bool> system_muted;
     in property <int> external_display_count;
     in property <int> selected_external_index;
     in property <string> selected_external_connector;
@@ -48,15 +58,22 @@ export component DisplayTab inherits VerticalLayout {
     in property <[int]> display_input_codes;
     in property <[string]> display_input_labels;
     in property <int> display_input_current;
+    in property <bool> display_input_supported;
     in property <[int]> display_scaling_codes;
     in property <[string]> display_scaling_labels;
     in property <int> display_scaling_current;
+    in property <bool> display_standby_supported;
+    in property <bool> input_armed;
+    in property <bool> sleep_armed;
+    in property <string> pending_input_label;
     in property <bool> busy;
 
     callback apply_builtin_brightness(int);
     callback draft_edited(TuningAction);
     callback apply_builtin_refresh(int);
     callback apply_brightness(int);
+    callback retry_failed_brightness();
+    callback discard_failed_brightness();
     callback apply_refresh(int);
     callback auto_refresh_toggled(bool);
     callback overdrive_changed(bool);
@@ -68,32 +85,32 @@ export component DisplayTab inherits VerticalLayout {
     callback display_color_preset_changed(int);
     callback display_color_preset_raw_changed(int);
     callback display_rgb_changed(int, int, int);
-    callback display_input_changed(int);
+    callback display_rgb_channel_changed(int, int);
+    callback arm_or_confirm_input(int);
+    callback arm_or_confirm_sleep();
+    callback disarm_confirm();
     callback display_scaling_changed(int);
     callback display_volume_changed(int);
     callback display_mute_toggled(bool);
-    callback display_sleep_requested();
+    callback system_volume_changed(int);
+    callback system_mute_toggled(bool);
     callback display_orientation_changed(int);
 
-    private property <bool> sleep_armed: false;
-    private property <bool> input_armed: false;
-    private property <int> pending_input_code: -1;
-    private property <string> pending_input_label;
     private property <int> ext_combo_idx: max(0, root.selected_external_index);
     private property <int> input_combo_idx: max(0, root.find_code_index(root.display_input_codes, root.display_input_current));
     private property <int> scaling_combo_idx: max(0, root.find_code_index(root.display_scaling_codes, root.display_scaling_current));
     private property <float> builtin_bri_draft: max(5, root.builtin_brightness);
     private property <float> linked_bri_draft: max(5, root.builtin_brightness);
-    private property <float> display_vol_draft: root.display_volume;
-    private property <float> display_bri_draft: max(0, root.display_brightness);
+    private property <float> display_vol_draft: max(0, min(100, root.display_volume));
+    private property <float> system_vol_draft: max(0, min(100, root.system_volume));
+    private property <float> display_bri_draft: root.failed_brightness_draft >= 0 ? root.failed_brightness_draft : max(0, root.display_brightness);
     private property <float> contrast_draft: max(0, min(100, root.display_contrast));
     private property <float> rgb_r_draft: max(0, min(100, root.display_rgb_r));
     private property <float> rgb_g_draft: max(0, min(100, root.display_rgb_g));
     private property <float> rgb_b_draft: max(0, min(100, root.display_rgb_b));
 
     public function disarm() {
-        root.sleep_armed = false;
-        root.input_armed = false;
+        root.disarm_confirm();
     }
 
     pure function find_code_index(codes: [int], target: int) -> int {
@@ -126,15 +143,12 @@ export component DisplayTab inherits VerticalLayout {
 
     changed selected_external_index => {
         root.ext_combo_idx = max(0, root.selected_external_index);
-        root.input_armed = false;
     }
     changed display_input_current => {
         root.input_combo_idx = max(0, root.find_code_index(root.display_input_codes, root.display_input_current));
-        root.input_armed = false;
     }
     changed display_input_codes => {
         root.input_combo_idx = max(0, root.find_code_index(root.display_input_codes, root.display_input_current));
-        root.input_armed = false;
     }
     changed display_scaling_current => {
         root.scaling_combo_idx = max(0, root.find_code_index(root.display_scaling_codes, root.display_scaling_current));
@@ -148,27 +162,53 @@ export component DisplayTab inherits VerticalLayout {
             root.linked_bri_draft = root.builtin_bri_draft;
         }
     }
-    changed display_volume => { root.display_vol_draft = root.display_volume; }
+    changed display_volume => {
+        if root.display_volume >= 0 {
+            root.display_vol_draft = max(0, min(100, root.display_volume));
+        }
+    }
+    changed system_volume => {
+        if root.system_volume >= 0 {
+            root.system_vol_draft = max(0, min(100, root.system_volume));
+        }
+    }
     changed display_brightness => {
-        if root.display_brightness >= 0 {
+        if root.failed_brightness_draft < 0 && root.display_brightness >= 0 {
             root.display_bri_draft = max(0, min(100, root.display_brightness));
         }
     }
-    changed display_contrast => { root.contrast_draft = max(0, min(100, root.display_contrast)); }
-    changed display_rgb_r => { root.rgb_r_draft = max(0, min(100, root.display_rgb_r)); }
-    changed display_rgb_g => { root.rgb_g_draft = max(0, min(100, root.display_rgb_g)); }
-    changed display_rgb_b => { root.rgb_b_draft = max(0, min(100, root.display_rgb_b)); }
-
-    Timer {
-        interval: 4s;
-        running: root.sleep_armed;
-        triggered => { root.sleep_armed = false; }
+    changed failed_brightness_draft => {
+        if root.failed_brightness_draft >= 0 {
+            root.display_bri_draft = max(0, min(100, root.failed_brightness_draft));
+        } else if root.display_brightness >= 0 {
+            root.display_bri_draft = max(0, min(100, root.display_brightness));
+        }
+    }
+    changed display_contrast => {
+        if root.display_contrast >= 0 {
+            root.contrast_draft = max(0, min(100, root.display_contrast));
+        }
+    }
+    changed display_rgb_r => {
+        if root.display_rgb_r >= 0 {
+            root.rgb_r_draft = max(0, min(100, root.display_rgb_r));
+        }
+    }
+    changed display_rgb_g => {
+        if root.display_rgb_g >= 0 {
+            root.rgb_g_draft = max(0, min(100, root.display_rgb_g));
+        }
+    }
+    changed display_rgb_b => {
+        if root.display_rgb_b >= 0 {
+            root.rgb_b_draft = max(0, min(100, root.display_rgb_b));
+        }
     }
 
     Timer {
-        interval: 4s;
-        running: root.input_armed;
-        triggered => { root.input_armed = false; }
+        interval: 4200ms;
+        running: root.sleep_armed || root.input_armed;
+        triggered => { root.disarm_confirm(); }
     }
 
     spacing: 18px;
@@ -353,7 +393,6 @@ export component DisplayTab inherits VerticalLayout {
                     accessible-label: "Select external monitor";
                     selected => {
                         if self.current-index >= 0 && self.current-index != root.selected_external_index {
-                            root.input_armed = false;
                             root.external_display_selected(self.current-index);
                         }
                     }
@@ -428,6 +467,30 @@ export component DisplayTab inherits VerticalLayout {
                     }
                     released(v) => { root.apply_brightness(round(v)); }
                 }
+                if root.display_ddc_available && root.display_brightness >= 0 && root.failed_brightness_draft >= 0 : HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: "Last brightness write (" + root.failed_brightness_draft + "%) failed or was unverified (confirmed " + root.display_brightness + "%)";
+                        color: Yaru.red;
+                        font-size: 11.5px;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    SegmentButton {
+                        compact: true;
+                        primary: true;
+                        text: "Retry";
+                        available: !root.busy;
+                        clicked => { root.retry_failed_brightness(); }
+                    }
+                    SegmentButton {
+                        compact: true;
+                        text: "Reset";
+                        available: !root.busy;
+                        clicked => { root.discard_failed_brightness(); }
+                    }
+                }
                 if root.display_ddc_available && root.display_brightness >= 0 : HorizontalLayout {
                     spacing: 8px;
                     for pct in [25, 50, 75, 100] : SegmentButton {
@@ -470,9 +533,13 @@ export component DisplayTab inherits VerticalLayout {
                     alignment: space-between;
                     spacing: 12px;
                     Text { horizontal-stretch: 1; text: "Panel Contrast"; color: Yaru.text; font-size: 13px; font-weight: 500; wrap: word-wrap; }
-                    ValueBadge { text: round(root.contrast_draft) + "%"; }
+                    ValueBadge {
+                        text: root.display_contrast >= 0
+                            ? round(root.contrast_draft) + "%"
+                            : (root.display_contrast_supported ? "Unreadable" : "Unsupported");
+                    }
                 }
-                YaruSlider {
+                if root.display_contrast_supported && root.display_contrast >= 0 : YaruSlider {
                     minimum: 0;
                     maximum: 100;
                     step: 1;
@@ -481,7 +548,7 @@ export component DisplayTab inherits VerticalLayout {
                     accessible-label-text: "Monitor hardware contrast";
                     released(v) => { root.display_contrast_changed(round(v)); }
                 }
-                HorizontalLayout {
+                if root.display_contrast_supported && root.display_contrast >= 0 : HorizontalLayout {
                     spacing: 8px;
                     for c in [
                         { label: "Soft (50%)", val: 50 },
@@ -496,43 +563,43 @@ export component DisplayTab inherits VerticalLayout {
                         clicked => { root.display_contrast_changed(c.val); }
                     }
                 }
+                if !root.display_contrast_supported || root.display_contrast < 0 : Text {
+                    text: root.display_contrast_supported ? "Contrast readback unavailable on this monitor" : "Contrast (VCP 0x12) not advertised by this monitor";
+                    color: Yaru.text-dim;
+                    font-size: 11.5px;
+                    wrap: word-wrap;
+                }
             }
-            if root.display_ddc_available && root.display_input_codes.length > 0 : RowDivider {}
-            if root.display_ddc_available && root.display_input_codes.length > 0 : ControlBlock {
+            if root.display_ddc_available : RowDivider {}
+            if root.display_ddc_available : ControlBlock {
                 title: "Input Source (VCP 0x60)";
-                subtitle: root.input_armed
-                    ? "Click Confirm Switch within 4s to switch to " + root.pending_input_label
-                    : "Two-step confirmation prevents accidental display blackouts";
+                subtitle: !root.display_input_supported
+                    ? "Disabled: MCCS capabilities did not confirm supported input sources for this monitor"
+                    : (root.input_armed
+                        ? "Click Confirm Switch within 4s to switch to " + root.pending_input_label
+                        : "Two-step confirmation prevents accidental display blackouts");
                 detail: root.display_input_current >= 0
                     ? root.label_for_code(root.display_input_codes, root.display_input_labels, root.display_input_current, "Input " + root.display_input_current)
-                    : "Unknown";
+                    : (root.display_input_supported ? "Unreadable" : "Unsupported");
                 input_picker := ComboBox {
                     horizontal-stretch: 1;
                     model: root.display_input_labels;
                     current-index <=> root.input_combo_idx;
-                    enabled: !root.busy && root.display_input_labels.length > 0;
+                    enabled: !root.busy && root.display_input_supported && root.display_input_labels.length > 0;
                     accessible-label: "Choose monitor input source";
-                    selected => { root.input_armed = false; }
+                    selected => { root.disarm_confirm(); }
                 }
                 SegmentButton {
                     compact: true;
                     primary: root.input_armed;
                     text: root.input_armed ? "Confirm Switch" : "Switch Input";
-                    available: !root.busy && (root.input_armed
+                    available: !root.busy && root.display_input_supported && (root.input_armed
                         || (root.input_combo_idx >= 0
                             && root.input_combo_idx < root.display_input_codes.length
                             && root.display_input_codes[root.input_combo_idx] != root.display_input_current));
                     clicked => {
-                        if root.input_armed {
-                            let code = root.pending_input_code;
-                            root.input_armed = false;
-                            root.display_input_changed(code);
-                        } else if root.input_combo_idx >= 0 && root.input_combo_idx < root.display_input_codes.length {
-                            root.pending_input_code = root.display_input_codes[root.input_combo_idx];
-                            root.pending_input_label = root.input_combo_idx < root.display_input_labels.length
-                                ? root.display_input_labels[root.input_combo_idx]
-                                : ("Input " + root.pending_input_code);
-                            root.input_armed = true;
+                        if root.input_combo_idx >= 0 && root.input_combo_idx < root.display_input_codes.length {
+                            root.arm_or_confirm_input(root.display_input_codes[root.input_combo_idx]);
                         }
                     }
                 }
@@ -694,7 +761,9 @@ export component DisplayTab inherits VerticalLayout {
                     spacing: 2px;
                     Text { text: "RGB Channel Gain"; color: Yaru.text; font-size: 13px; font-weight: 500; }
                     Text {
-                        text: "Automatically selects User Custom color mode when adjusted";
+                        text: root.display_rgb_supported
+                            ? "Requires the User Custom color preset (VCP 0x0B); moving one slider writes only that channel and switches preset if needed"
+                            : "RGB gain registers (VCP 0x16–0x1A) are unsupported or unreadable on this monitor";
                         color: Yaru.text-dim;
                         font-size: 11.5px;
                         wrap: word-wrap;
@@ -709,12 +778,12 @@ export component DisplayTab inherits VerticalLayout {
                         minimum: 0;
                         maximum: 100;
                         step: 1;
-                        enabled: !root.busy;
+                        enabled: !root.busy && root.display_rgb_r_supported && root.display_rgb_r >= 0;
                         value <=> root.rgb_r_draft;
                         accessible-label-text: "Red channel gain";
-                        released(v) => { root.display_rgb_changed(round(v), round(root.rgb_g_draft), round(root.rgb_b_draft)); }
+                        released(v) => { root.display_rgb_channel_changed(0, round(v)); }
                     }
-                    ValueBadge { text: round(root.rgb_r_draft) + "%"; }
+                    ValueBadge { text: root.display_rgb_r >= 0 ? round(root.rgb_r_draft) + "%" : "—"; }
                 }
                 HorizontalLayout {
                     spacing: 10px;
@@ -725,12 +794,12 @@ export component DisplayTab inherits VerticalLayout {
                         minimum: 0;
                         maximum: 100;
                         step: 1;
-                        enabled: !root.busy;
+                        enabled: !root.busy && root.display_rgb_g_supported && root.display_rgb_g >= 0;
                         value <=> root.rgb_g_draft;
                         accessible-label-text: "Green channel gain";
-                        released(v) => { root.display_rgb_changed(round(root.rgb_r_draft), round(v), round(root.rgb_b_draft)); }
+                        released(v) => { root.display_rgb_channel_changed(1, round(v)); }
                     }
-                    ValueBadge { text: round(root.rgb_g_draft) + "%"; }
+                    ValueBadge { text: root.display_rgb_g >= 0 ? round(root.rgb_g_draft) + "%" : "—"; }
                 }
                 HorizontalLayout {
                     spacing: 10px;
@@ -741,14 +810,14 @@ export component DisplayTab inherits VerticalLayout {
                         minimum: 0;
                         maximum: 100;
                         step: 1;
-                        enabled: !root.busy;
+                        enabled: !root.busy && root.display_rgb_b_supported && root.display_rgb_b >= 0;
                         value <=> root.rgb_b_draft;
                         accessible-label-text: "Blue channel gain";
-                        released(v) => { root.display_rgb_changed(round(root.rgb_r_draft), round(root.rgb_g_draft), round(v)); }
+                        released(v) => { root.display_rgb_channel_changed(2, round(v)); }
                     }
-                    ValueBadge { text: round(root.rgb_b_draft) + "%"; }
+                    ValueBadge { text: root.display_rgb_b >= 0 ? round(root.rgb_b_draft) + "%" : "—"; }
                 }
-                HorizontalLayout {
+                if root.display_rgb_supported && (root.display_rgb_r >= 0 || root.display_rgb_g >= 0 || root.display_rgb_b >= 0) : HorizontalLayout {
                     spacing: 8px;
                     SegmentButton {
                         horizontal-stretch: 1;
@@ -799,7 +868,7 @@ export component DisplayTab inherits VerticalLayout {
             description: "Playback volume, monitor hardware standby, and display rotation";
         }
         PreferencesCard {
-            VerticalLayout {
+            if root.display_is_external && root.display_ddc_available : VerticalLayout {
                 padding-left: 16px;
                 padding-right: 16px;
                 padding-top: 12px;
@@ -808,23 +877,27 @@ export component DisplayTab inherits VerticalLayout {
                 HorizontalLayout {
                     alignment: space-between;
                     Text {
-                        text: root.display_ddc_audio ? "Monitor Speaker Volume (DDC)" : "System Audio Volume (PipeWire)";
+                        text: "Monitor Speaker Volume (DDC)";
                         color: Yaru.text;
                         font-size: 13px;
                         font-weight: 500;
                     }
-                    ValueBadge { text: root.display_muted ? "Muted" : round(root.display_vol_draft) + "%"; }
+                    ValueBadge {
+                        text: !root.display_ddc_audio
+                            ? (root.display_ddc_audio_known ? "Unsupported" : "Unreadable")
+                            : (root.display_muted ? "Muted" : (root.display_volume >= 0 ? round(root.display_vol_draft) + "%" : "Unreadable"));
+                    }
                 }
-                YaruSlider {
+                if root.display_ddc_audio && root.display_volume >= 0 : YaruSlider {
                     minimum: 0;
                     maximum: 100;
                     step: 1;
                     enabled: !root.busy;
                     value <=> root.display_vol_draft;
-                    accessible-label-text: "Audio output volume";
+                    accessible-label-text: "Monitor DDC audio volume";
                     released(v) => { root.display_volume_changed(round(v)); }
                 }
-                HorizontalLayout {
+                if root.display_ddc_audio : HorizontalLayout {
                     spacing: 8px;
                     SegmentButton {
                         horizontal-stretch: 1;
@@ -845,24 +918,69 @@ export component DisplayTab inherits VerticalLayout {
                 }
             }
             if root.display_is_external && root.display_ddc_available : RowDivider {}
+            VerticalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                padding-top: 12px;
+                padding-bottom: 12px;
+                spacing: 10px;
+                HorizontalLayout {
+                    alignment: space-between;
+                    Text {
+                        text: "System Audio Volume (PipeWire Default Sink)";
+                        color: Yaru.text;
+                        font-size: 13px;
+                        font-weight: 500;
+                    }
+                    ValueBadge {
+                        text: !root.system_audio_available
+                            ? "Unavailable"
+                            : (root.system_muted ? "Muted" : (root.system_volume >= 0 ? round(root.system_vol_draft) + "%" : "Unavailable"));
+                    }
+                }
+                if root.system_audio_available && root.system_volume >= 0 : YaruSlider {
+                    minimum: 0;
+                    maximum: 100;
+                    step: 1;
+                    enabled: !root.busy;
+                    value <=> root.system_vol_draft;
+                    accessible-label-text: "System default PipeWire volume";
+                    released(v) => { root.system_volume_changed(round(v)); }
+                }
+                if root.system_audio_available : HorizontalLayout {
+                    spacing: 8px;
+                    SegmentButton {
+                        horizontal-stretch: 1;
+                        compact: true;
+                        text: root.system_muted ? "Unmute" : "Mute";
+                        active: root.system_muted;
+                        available: !root.busy;
+                        clicked => { root.system_mute_toggled(!root.system_muted); }
+                    }
+                    for v in [25, 50, 75, 100] : SegmentButton {
+                        horizontal-stretch: 1;
+                        compact: true;
+                        text: v + "%";
+                        active: !root.system_muted && root.system_volume == v;
+                        available: !root.busy;
+                        clicked => { root.system_volume_changed(v); }
+                    }
+                }
+            }
+            if root.display_is_external && root.display_ddc_available : RowDivider {}
             if root.display_is_external && root.display_ddc_available : ActionRow {
                 title: "Display Power Standby";
-                subtitle: root.sleep_armed
-                    ? "Click Confirm Standby within 4s (wake via input or power button)"
-                    : "Put external monitor into DDC/CI standby (two-step safety)";
+                subtitle: !root.display_standby_supported
+                    ? "Disabled: MCCS capabilities did not confirm standby (VCP 0xD6 mode 04)"
+                    : (root.sleep_armed
+                        ? "Click Confirm Standby within 4s (wake via input or power button)"
+                        : "Put external monitor into DDC/CI standby (two-step safety)");
                 SegmentButton {
                     compact: true;
                     primary: root.sleep_armed;
                     text: root.sleep_armed ? "Confirm Standby" : "Put to Sleep";
-                    available: !root.busy;
-                    clicked => {
-                        if root.sleep_armed {
-                            root.sleep_armed = false;
-                            root.display_sleep_requested();
-                        } else {
-                            root.sleep_armed = true;
-                        }
-                    }
+                    available: !root.busy && root.display_standby_supported;
+                    clicked => { root.arm_or_confirm_sleep(); }
                 }
             }
             if root.rotation_supported : RowDivider {}

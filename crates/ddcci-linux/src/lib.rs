@@ -6,13 +6,17 @@ pub mod mccs;
 pub mod quirk;
 pub mod transport;
 
-pub use ddcutil::{has_ddcutil, DdcutilCliTransport};
+pub use ddcutil::{
+    ddcutil_version, has_ddcutil, parse_ddcutil_version, supports_combined_bus_and_edid,
+    DdcutilCliTransport, DdcutilCommandOutput, DdcutilCommandRunner,
+};
 pub use diagnostics::{diagnose_connector_in, DdcAccessStatus};
 pub use edid::{
-    cached_edid_valid, candidate_i2c_buses, candidate_i2c_buses_in, drm_bus_for_connector,
-    drm_bus_for_connector_in, drm_connector_dpms_on, drm_connector_dpms_on_in,
-    drm_edid_for_connector, drm_edid_for_connector_in, find_drm_connector_dir_in, EdidSummary,
-    MonitorHint,
+    cached_edid_valid, candidate_i2c_buses, candidate_i2c_buses_in, connector_matches_drm,
+    drm_bus_for_connector, drm_bus_for_connector_in, drm_card_for_connector,
+    drm_card_for_connector_in, drm_connector_dpms_on, drm_connector_dpms_on_in,
+    drm_edid_bytes_for_connector, drm_edid_bytes_for_connector_in, drm_edid_for_connector,
+    drm_edid_for_connector_in, find_drm_connector_dir_in, EdidSummary, MonitorHint,
 };
 pub use i2c::LinuxI2cTransport;
 pub use mccs::{
@@ -25,7 +29,8 @@ pub use quirk::{quirk_for_edid, MonitorQuirk};
 pub use transport::{
     build_capabilities_request, build_get_vcp_packet, build_set_vcp_packet, normalize_ddc_frame,
     parse_capabilities_reply, parse_vcp_reply, percent_to_raw, raw_to_percent,
-    read_capabilities_with, DdcError, DdcTransport, MccsMonitor, VcpValue,
+    read_capabilities_with, DdcError, DdcTransport, MccsMonitor, RgbBatchOutcome, RgbChannel,
+    VcpValue,
 };
 
 #[cfg(test)]
@@ -217,5 +222,258 @@ mod tests {
         if unsafe { libc::geteuid() } != 0 {
             assert!(matches!(status, DdcAccessStatus::PermissionDenied { .. }));
         }
+    }
+
+    fn make_test_edid(serial_binary: u32) -> ([u8; 128], EdidSummary) {
+        let mut raw = [0u8; 128];
+        raw[..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
+        raw[8..10].copy_from_slice(&0x10acu16.to_be_bytes()); // DEL
+        raw[10..12].copy_from_slice(&0x41d9u16.to_le_bytes());
+        raw[12..16].copy_from_slice(&serial_binary.to_le_bytes());
+        let edid = EdidSummary::from_bytes(&raw).unwrap();
+        (raw, edid)
+    }
+
+    #[test]
+    fn i2c_target_resolution_blocks_wrong_bus_and_ambiguous_missing_drm_mapping() {
+        let (_, left) = make_test_edid(11111);
+        let (_, right) = make_test_edid(22222);
+        let left_hint = MonitorHint::from_edid(&left);
+
+        // Wrong DRM bus pointing to `right` must NOT fall back to `bus 6` even though `bus 6` has `left`.
+        let err = LinuxI2cTransport::resolve_bus_for_target_with(
+            Some(5),
+            Some(&left),
+            &[5, 6],
+            Some(&left_hint),
+            |bus| {
+                Ok(match bus {
+                    5 => Some(right.clone()),
+                    6 => Some(left.clone()),
+                    _ => None,
+                })
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, DdcError::TargetMismatch(_)));
+
+        // Missing DRM mapping recovers cleanly when ONE candidate bus matches uniquely.
+        let bus = LinuxI2cTransport::resolve_bus_for_target_with(
+            None,
+            None,
+            &[5, 6],
+            Some(&left_hint),
+            |b| {
+                Ok(match b {
+                    5 => Some(right.clone()),
+                    6 => Some(left.clone()),
+                    _ => None,
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(bus, 6);
+
+        // Indistinguishable monitors (both match hint) without DRM mapping refuse with AmbiguousTarget.
+        let (_, clone_a) = make_test_edid(0);
+        let clone_hint = MonitorHint::from_edid(&clone_a);
+        let err = LinuxI2cTransport::resolve_bus_for_target_with(
+            None,
+            None,
+            &[5, 6],
+            Some(&clone_hint),
+            |b| match b {
+                5 | 6 => Ok(Some(clone_a.clone())),
+                _ => Ok(None),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, DdcError::AmbiguousTarget(_)));
+    }
+
+    #[derive(Debug)]
+    struct MockDdcutilRunner {
+        calls: std::sync::Mutex<Vec<Vec<String>>>,
+        setvcp_succeeds: bool,
+        getvcp_response: std::sync::Mutex<Result<String, DdcError>>,
+    }
+
+    impl DdcutilCommandRunner for MockDdcutilRunner {
+        fn run(&self, args: &[String]) -> Result<DdcutilCommandOutput, DdcError> {
+            self.calls.lock().unwrap().push(args.to_vec());
+            if args.iter().any(|a| a == "getvcp") {
+                return match &*self.getvcp_response.lock().unwrap() {
+                    Ok(stdout) => Ok(DdcutilCommandOutput {
+                        success: true,
+                        stdout: stdout.clone(),
+                        stderr: String::new(),
+                    }),
+                    Err(e) => Err(e.clone()),
+                };
+            }
+            Ok(DdcutilCommandOutput {
+                success: self.setvcp_succeeds,
+                stdout: String::new(),
+                stderr: if self.setvcp_succeeds {
+                    String::new()
+                } else {
+                    "write error".into()
+                },
+            })
+        }
+    }
+
+    #[test]
+    fn ddcutil_refuses_unverified_writes_old_versions_and_verifies_readback_independent_of_exit() {
+        assert_eq!(parse_ddcutil_version("ddcutil 2.2.5\n"), Some((2, 2, 5)));
+        assert!(supports_combined_bus_and_edid((2, 2, 0)));
+        assert!(!supports_combined_bus_and_edid((2, 1, 4)));
+
+        let (raw_edid, edid) = make_test_edid(12345);
+        let runner = std::sync::Arc::new(MockDdcutilRunner {
+            calls: Default::default(),
+            setvcp_succeeds: true,
+            getvcp_response: std::sync::Mutex::new(Ok("VCP 10 C 40 100\n".into())),
+        });
+
+        // 1. Unverified bus (`new(...)` without DRM verification): zero `setvcp` calls allowed!
+        let mut unverified =
+            DdcutilCliTransport::new(Some(5), Some(MonitorHint::from_edid(&edid)), Some(edid.clone()))
+                .with_runner(runner.clone(), Some((2, 2, 5)));
+        assert!(unverified.write_vcp_raw(0x10, 80).is_err());
+        assert!(runner
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|args| !args.contains(&"setvcp".to_string())));
+
+        // 2. Older ddcutil (< 2.2.0) even with verified bus/EDID cannot combine selectors on setvcp.
+        let mut old_ver = DdcutilCliTransport::verified(5, edid.clone(), raw_edid)
+            .with_runner(runner.clone(), Some((2, 1, 4)));
+        assert!(old_ver.write_vcp_raw(0x10, 80).is_err());
+        assert!(runner
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|args| !args.contains(&"setvcp".to_string())));
+
+        // 3. Verified + 2.2.5 passes BOTH --bus and 256-char --edid, AND catches bad getvcp even if setvcp exited 0!
+        let mut verified = DdcutilCliTransport::verified(5, edid, raw_edid)
+            .with_runner(runner.clone(), Some((2, 2, 5)));
+        let err = verified.write_vcp_raw(0x10, 80).unwrap_err();
+        assert!(matches!(err, DdcError::VerificationFailed(_)));
+        let recorded = runner.calls.lock().unwrap();
+        assert!(recorded.iter().any(|args| {
+            args.contains(&"setvcp".to_string())
+                && args.contains(&"--bus".to_string())
+                && args.contains(&"--edid".to_string())
+        }));
+    }
+
+    struct MismatchedReadbackTransport {
+        fail_readback_after_write: bool,
+        wrote_once: bool,
+        writes: usize,
+    }
+
+    impl DdcTransport for MismatchedReadbackTransport {
+        fn read_vcp_raw(&mut self, _opcode: u8) -> Result<VcpValue, DdcError> {
+            if self.wrote_once {
+                if self.fail_readback_after_write {
+                    return Err(DdcError::Timeout);
+                }
+                return Ok(VcpValue {
+                    max: 100,
+                    current: 30,
+                });
+            }
+            Ok(VcpValue {
+                max: 100,
+                current: 50,
+            })
+        }
+
+        fn write_vcp_raw(&mut self, _opcode: u8, _value: u16) -> Result<(), DdcError> {
+            self.wrote_once = true;
+            self.writes += 1;
+            Ok(())
+        }
+
+        fn read_capabilities_raw(&mut self) -> Result<String, DdcError> {
+            Ok(String::new())
+        }
+
+        fn edid(&self) -> Option<&EdidSummary> {
+            None
+        }
+    }
+
+    #[test]
+    fn brightness_verification_fails_on_unreadable_or_mismatched_readback_and_enforces_single_rgb_channel() {
+        let t_fail = MismatchedReadbackTransport {
+            fail_readback_after_write: true,
+            wrote_once: false,
+            writes: 0,
+        };
+        let mut mon = MccsMonitor::new(t_fail);
+        assert!(matches!(
+            mon.set_brightness(80, true),
+            Err(DdcError::VerificationFailed(_))
+        ));
+
+        let t_wrong = MismatchedReadbackTransport {
+            fail_readback_after_write: false,
+            wrote_once: false,
+            writes: 0,
+        };
+        let mut mon = MccsMonitor::new(t_wrong);
+        assert!(matches!(
+            mon.set_brightness(80, true),
+            Err(DdcError::VerificationFailed(_))
+        ));
+        assert_eq!(mon.transport().writes, 2);
+
+        // Single-channel RGB writes ONLY User preset (if needed) + requested channel, not all 3.
+        let mock = MockTransport {
+            vcp: HashMap::from([
+                (VCP_COLOR_PRESET, VcpValue { max: 0, current: 0x05 }),
+                (VCP_GAIN_R, VcpValue { max: 100, current: 100 }),
+                (VCP_GAIN_G, VcpValue { max: 100, current: 100 }),
+                (VCP_GAIN_B, VcpValue { max: 100, current: 100 }),
+            ]),
+            unsupported: vec![VCP_GAIN_G],
+            writes: Vec::new(),
+            caps: "(vcp(14(05 0B) 16 18 1A 60(11 1B) D6(01 05)))".into(),
+            edid: None,
+        };
+        let mut rgb_mon = MccsMonitor::new(mock);
+        let switched = rgb_mon.set_rgb_channel_gain(RgbChannel::Red, 85).unwrap();
+        assert!(switched);
+        assert_eq!(rgb_mon.transport().writes, vec![(VCP_COLOR_PRESET, 0x0b), (VCP_GAIN_R, 85)]);
+
+        // Multi-channel partial failure reports both applied and failed channels.
+        let report = rgb_mon
+            .set_rgb_gains_partial(&[
+                (RgbChannel::Red, 90),
+                (RgbChannel::Green, 80),
+                (RgbChannel::Blue, 75),
+            ])
+            .unwrap();
+        assert_eq!(report.applied, vec![("Red", 90), ("Blue", 75)]);
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].0, "Green");
+
+        // Advertised input/power validation rejects unsupported values before writing.
+        let caps = rgb_mon.read_capabilities().unwrap();
+        assert_eq!(
+            rgb_mon.set_input_source(Some(&caps), 0x0f),
+            Err(DdcError::FeatureUnsupported(0x60))
+        );
+        assert_eq!(
+            rgb_mon.set_standby(Some(&caps)),
+            Err(DdcError::FeatureUnsupported(0xd6))
+        );
     }
 }

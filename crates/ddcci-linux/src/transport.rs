@@ -27,8 +27,45 @@ pub enum DdcError {
     InvalidFrame,
     ChecksumMismatch,
     PermissionDenied(PathBuf),
+    TargetMismatch(String),
+    AmbiguousTarget(String),
+    VerificationFailed(String),
     Timeout,
     Io(String),
+}
+
+/// Identifies a single monitor RGB gain channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RgbChannel {
+    Red,
+    Green,
+    Blue,
+}
+
+impl RgbChannel {
+    pub const fn opcode(self) -> u8 {
+        match self {
+            Self::Red => VCP_GAIN_R,
+            Self::Green => VCP_GAIN_G,
+            Self::Blue => VCP_GAIN_B,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Red => "Red",
+            Self::Green => "Green",
+            Self::Blue => "Blue",
+        }
+    }
+}
+
+/// Outcome of an intentional multi-channel RGB write detailing applied and failed channels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RgbBatchOutcome {
+    pub switched_to_user_preset: bool,
+    pub applied: Vec<(&'static str, i32)>,
+    pub failed: Vec<(&'static str, String)>,
 }
 
 impl fmt::Display for DdcError {
@@ -46,6 +83,9 @@ impl fmt::Display for DdcError {
                 "Permission denied opening {} (check i2c udev rules or group `i2c`)",
                 p.display()
             ),
+            Self::TargetMismatch(msg) => write!(f, "{msg}"),
+            Self::AmbiguousTarget(msg) => write!(f, "{msg}"),
+            Self::VerificationFailed(msg) => write!(f, "{msg}"),
             Self::Timeout => write!(f, "Timed out waiting for monitor DDC/CI bus"),
             Self::Io(msg) => write!(f, "{msg}"),
         }
@@ -110,32 +150,43 @@ impl<T: DdcTransport> MccsMonitor<T> {
         verify: bool,
     ) -> Result<(), DdcError> {
         let clamped = percent.clamp(0, 100);
-        let target = match self.transport.read_vcp_raw(opcode) {
-            Ok(v) => {
-                let raw = if v.max > 0 {
-                    percent_to_raw(clamped, v.max)
-                } else {
-                    clamped as u16
-                };
-                if v.current == raw {
-                    return Ok(());
-                }
-                raw
-            }
+        let current = match self.transport.read_vcp_raw(opcode) {
+            Ok(v) => v,
             Err(DdcError::Unsupported(_) | DdcError::FeatureUnsupported(_)) => {
                 return Err(DdcError::FeatureUnsupported(opcode));
             }
-            Err(_) => clamped as u16,
+            Err(err) => return Err(err),
         };
+        let target = if current.max > 0 {
+            percent_to_raw(clamped, current.max)
+        } else {
+            clamped as u16
+        };
+        if current.current == target {
+            return Ok(());
+        }
         self.transport.write_vcp_raw(opcode, target)?;
         if verify {
-            if let Ok(confirmed) = self.transport.read_vcp_raw(opcode) {
-                if confirmed.current != target {
+            match self.transport.read_vcp_raw(opcode) {
+                Ok(confirmed) if confirmed.current == target => return Ok(()),
+                Ok(_) => {
                     self.transport.write_vcp_raw(opcode, target)?;
                 }
+                Err(_) => {}
             }
+            match self.transport.read_vcp_raw(opcode) {
+                Ok(confirmed) if confirmed.current == target => Ok(()),
+                Ok(confirmed) => Err(DdcError::VerificationFailed(format!(
+                    "VCP 0x{opcode:02X} readback unverified (expected raw {target}, got {})",
+                    confirmed.current
+                ))),
+                Err(err) => Err(DdcError::VerificationFailed(format!(
+                    "VCP 0x{opcode:02X} readback unverified after write: {err}"
+                ))),
+            }
+        } else {
+            Ok(())
         }
-        Ok(())
     }
 
     /// Sets discrete/raw VCP register only if current value differs; aborts cleanly on unsupported features.
@@ -151,15 +202,23 @@ impl<T: DdcTransport> MccsMonitor<T> {
         self.transport.write_vcp_raw(opcode, value)
     }
 
-    /// Writes potentially disruptive VCPs (`0x60` Input, `0x86` Scaling, `0xD6` Standby) only if supported in `0xF3`.
+    /// Writes potentially disruptive VCPs (`0x60` Input, `0x86` Scaling, `0xD6` Standby) only when supported.
     pub fn set_guarded_raw(
         &mut self,
         caps: Option<&MonitorCapabilities>,
         opcode: u8,
         value: u16,
     ) -> Result<(), DdcError> {
-        if let Some(c) = caps {
-            if !c.partial_or_missing_caps && !c.supports_vcp(opcode) {
+        let high_impact = matches!(opcode, VCP_INPUT_SOURCE | VCP_POWER_MODE);
+        if high_impact {
+            let Some(c) = caps else {
+                return Err(DdcError::FeatureUnsupported(opcode));
+            };
+            if !c.supports_discrete_value(opcode, value) {
+                return Err(DdcError::FeatureUnsupported(opcode));
+            }
+        } else if let Some(c) = caps {
+            if !c.partial_or_missing_caps && !c.supports_discrete_value(opcode, value) {
                 return Err(DdcError::FeatureUnsupported(opcode));
             }
         }
@@ -179,17 +238,81 @@ impl<T: DdcTransport> MccsMonitor<T> {
         self.set_raw_if_needed(VCP_COLOR_PRESET, raw_preset)
     }
 
-    pub fn set_rgb_gain(&mut self, r: i32, g: i32, b: i32) -> Result<(), DdcError> {
-        // Ensure preset is User 1 (0x0B) before adjusting individual RGB gains.
-        if let Ok(preset) = self.transport.read_vcp_raw(VCP_COLOR_PRESET) {
-            if preset.current != 0x0b {
-                self.transport.write_vcp_raw(VCP_COLOR_PRESET, 0x0b)?;
+    fn ensure_user_color_preset(&mut self) -> Result<bool, DdcError> {
+        let preset = match self.transport.read_vcp_raw(VCP_COLOR_PRESET) {
+            Ok(v) => v,
+            Err(DdcError::Unsupported(_) | DdcError::FeatureUnsupported(_)) => return Ok(false),
+            Err(_) => return Ok(false),
+        };
+        if preset.current != 0x0b {
+            self.transport.write_vcp_raw(VCP_COLOR_PRESET, 0x0b)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Writes a single RGB channel gain (`0x16`, `0x18`, or `0x1A`), selecting User preset (`0x0B`) if needed.
+    pub fn set_rgb_channel_gain(
+        &mut self,
+        channel: RgbChannel,
+        percent: i32,
+    ) -> Result<bool, DdcError> {
+        let switched = self.ensure_user_color_preset()?;
+        self.set_scaled_percent(channel.opcode(), percent, false)?;
+        Ok(switched)
+    }
+
+    /// Writes multiple requested RGB channels independently, returning applied and failed channel results.
+    pub fn set_rgb_gains_partial(
+        &mut self,
+        channels: &[(RgbChannel, i32)],
+    ) -> Result<RgbBatchOutcome, DdcError> {
+        let switched_to_user_preset = self.ensure_user_color_preset()?;
+        let mut applied = Vec::new();
+        let mut failed = Vec::new();
+        for &(ch, pct) in channels {
+            let clamped = pct.clamp(0, 100);
+            match self.set_scaled_percent(ch.opcode(), clamped, false) {
+                Ok(()) => applied.push((ch.label(), clamped)),
+                Err(err) => failed.push((ch.label(), err.to_string())),
             }
         }
-        for (op, pct) in [(VCP_GAIN_R, r), (VCP_GAIN_G, g), (VCP_GAIN_B, b)] {
-            self.set_scaled_percent(op, pct, false)?;
+        if applied.is_empty() && !failed.is_empty() {
+            let summary: Vec<String> = failed
+                .iter()
+                .map(|(ch, err)| format!("{ch}: {err}"))
+                .collect();
+            return Err(DdcError::Io(format!(
+                "RGB gain update failed ({})",
+                summary.join("; ")
+            )));
         }
-        Ok(())
+        Ok(RgbBatchOutcome {
+            switched_to_user_preset,
+            applied,
+            failed,
+        })
+    }
+
+    pub fn set_rgb_gain(&mut self, r: i32, g: i32, b: i32) -> Result<(), DdcError> {
+        let outcome = self.set_rgb_gains_partial(&[
+            (RgbChannel::Red, r),
+            (RgbChannel::Green, g),
+            (RgbChannel::Blue, b),
+        ])?;
+        if outcome.failed.is_empty() {
+            Ok(())
+        } else {
+            let details: Vec<String> = outcome
+                .failed
+                .iter()
+                .map(|(ch, err)| format!("{ch}: {err}"))
+                .collect();
+            Err(DdcError::Io(format!(
+                "RGB gain partially failed ({})",
+                details.join("; ")
+            )))
+        }
     }
 
     pub fn set_input_source(

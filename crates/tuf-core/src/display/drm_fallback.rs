@@ -52,7 +52,7 @@ pub fn snapshot_drm_in(drm_root: &Path) -> TopologySnapshot {
         let Some(name) = entry.file_name().to_str().map(str::to_string) else {
             continue;
         };
-        let Some((_, raw_suffix)) = name.split_once('-') else {
+        let Some((card, raw_suffix)) = name.split_once('-') else {
             continue;
         };
         let status = fs::read_to_string(dir.join("status")).unwrap_or_default();
@@ -84,6 +84,7 @@ pub fn snapshot_drm_in(drm_root: &Path) -> TopologySnapshot {
         );
         let mon = TopologyMonitor {
             connector,
+            drm_device: Some(card.to_string()),
             display_name,
             is_builtin,
             hint,
