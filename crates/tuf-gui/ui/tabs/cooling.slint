@@ -1,10 +1,20 @@
 import { LineEdit } from "std-widgets.slint";
 import {
-    ActionRow, ControlBlock, FanCurveGrid, HistoryChart, PreferencesCard,
-    PreferencesGroupTitle, RowDivider, SegmentButton, Yaru
+    ActionRow, ControlBlock, HistoryChart, PreferencesCard,
+    PreferencesGroupTitle, Reading, RowDivider, SegmentButton, StatTile, ValueBadge, Yaru
 } from "../components.slint";
+import { FanCurveEditor } from "../fan-curve-editor.slint";
 
 export component CoolingTab inherits VerticalLayout {
+    in property <string> cpu_temp: "—";
+    in property <string> gpu_temp: "—";
+    in property <string> nvidia_temp: "Unavailable";
+    in property <string> nvidia_temp_reason;
+    in property <string> nvidia_runtime: "Unavailable";
+    in property <string> cpu_fan: "— RPM";
+    in property <string> gpu_fan: "— RPM";
+    in property <string> thermal_notice;
+    in property <bool> thermal_alert: false;
     in property <string> cpu_temp_chart;
     in property <string> gpu_temp_chart;
     in property <string> cpu_fan_chart;
@@ -13,15 +23,33 @@ export component CoolingTab inherits VerticalLayout {
     in property <string> fan_peaks;
     in property <string> fan_chart_max;
     in property <string> fans;
+    in property <string> fan_mode_label: "Unknown";
     in property <bool> fan_available;
     in property <bool> custom_fans;
     in property <bool> fan_curves_available;
     in property <bool> fan_reset_available: false;
     in property <string> fan_read_only_reason;
-    in property <[int]> cpu_curve_temps;
-    in property <[int]> cpu_curve_pwms;
-    in property <[int]> gpu_curve_temps;
-    in property <[int]> gpu_curve_pwms;
+    in property <int> fan_editor_selected_fan: 0;
+    in property <int> fan_editor_selected_point: 0;
+    in property <[int]> fan_editor_temps;
+    in property <[int]> fan_editor_pwms;
+    in property <[float]> fan_editor_norm_xs;
+    in property <[float]> fan_editor_norm_ys;
+    in property <string> fan_editor_draft_path;
+    in property <string> fan_editor_baseline_path;
+    in property <bool> fan_editor_dirty: false;
+    in property <bool> fan_editor_can_apply: false;
+    in property <bool> fan_editor_profile_mismatch: false;
+    in property <string> fan_editor_draft_profile_name;
+    in property <bool> fan_editor_conflict: false;
+    in property <bool> fan_editor_reset_armed: false;
+    in property <int> fan_editor_point_temp: 40;
+    in property <int> fan_editor_point_pwm: 0;
+    in property <bool> fan_editor_temp_can_dec: true;
+    in property <bool> fan_editor_temp_can_inc: true;
+    in property <bool> fan_editor_pwm_can_dec: true;
+    in property <bool> fan_editor_pwm_can_inc: true;
+    in property <[string]> fan_point_labels: ["P1", "P2", "P3", "P4", "P5", "P6", "P7", "P8"];
     in property <bool> ppt_available;
     in property <bool> ppt_enabled;
     in property <string> cpu_range;
@@ -40,8 +68,18 @@ export component CoolingTab inherits VerticalLayout {
     in property <bool> busy;
 
     callback fan_preset(bool);
-    callback custom_fan_curves_applied([int], [int], [int], [int]);
-    callback fan_curves_reset_requested();
+    callback fan_editor_fan_selected(int);
+    callback fan_editor_point_selected(int);
+    callback fan_editor_point_stepped(int);
+    callback fan_editor_plot_clicked(float, float);
+    callback fan_editor_plot_dragged(float, float);
+    callback fan_editor_point_nudged(int, int);
+    callback fan_editor_numeric_temp_submitted(int);
+    callback fan_editor_numeric_pwm_submitted(int);
+    callback fan_editor_apply_clicked();
+    callback fan_editor_discard_clicked();
+    callback fan_editor_bios_automatic_clicked();
+    callback fan_editor_reset_firmware_clicked();
     callback set_cpu_tuning(bool);
     callback set_cpu_limit(int);
     callback sppt_limit_requested(int);
@@ -52,29 +90,37 @@ export component CoolingTab inherits VerticalLayout {
     spacing: 18px;
     alignment: start;
 
+    // Live thermals and fan speed readouts beside the fan editor
     VerticalLayout {
-        spacing: 10px;
-        PreferencesGroupTitle {
-            text: "Thermal & Fan History";
-            description: "Two-minute rolling telemetry (pauses while window is hidden)";
+        spacing: 8px;
+        HorizontalLayout {
+            spacing: 10px;
+            StatTile {
+                title: "CPU";
+                primary: root.cpu_temp;
+                secondary: root.cpu_fan;
+                indicator: Yaru.blue;
+            }
+            StatTile {
+                title: "AMD GPU";
+                primary: root.gpu_temp;
+                secondary: root.gpu_fan;
+                indicator: Yaru.accent;
+            }
         }
-        HistoryChart {
-            title: "Temperatures";
-            scale_top: "120°C";
-            scale_bottom: "0°C";
-            legend: "CPU (Blue)  /  GPU (Orange)";
-            first_path: root.cpu_temp_chart;
-            second_path: root.gpu_temp_chart;
-            peaks: root.temp_peaks;
-        }
-        HistoryChart {
-            title: "Fan Speeds";
-            scale_top: root.fan_chart_max;
-            scale_bottom: "0 RPM";
-            legend: "CPU Fan (Blue)  /  GPU Fan (Orange)";
-            first_path: root.cpu_fan_chart;
-            second_path: root.gpu_fan_chart;
-            peaks: root.fan_peaks;
+        if root.nvidia_runtime != "Unavailable" || root.thermal_notice != "" : PreferencesCard {
+            if root.nvidia_runtime != "Unavailable" : Reading {
+                label: "NVIDIA dGPU Temperature";
+                subtitle: root.nvidia_temp != "Unavailable"
+                    ? "Verified non-waking kernel hwmon reading (active)"
+                    : root.nvidia_temp_reason;
+                value: root.nvidia_temp;
+            }
+            if root.nvidia_runtime != "Unavailable" && root.thermal_notice != "" : RowDivider {}
+            if root.thermal_notice != "" : ActionRow {
+                title: root.thermal_alert ? "Critical Thermal Notice" : "Reported Limits";
+                subtitle: root.thermal_notice;
+            }
         }
     }
 
@@ -82,28 +128,35 @@ export component CoolingTab inherits VerticalLayout {
         spacing: 4px;
         PreferencesGroupTitle {
             text: "Fan Curve Control";
-            description: "Switch between BIOS automatic curves and an earlier ramp";
+            description: "Switch between BIOS automatic curves and confirmed preset modes";
         }
         PreferencesCard {
             ActionRow {
-                title: "Fan Configuration";
+                title: "Confirmed Fan Configuration";
                 subtitle: root.fans;
+                ValueBadge {
+                    text: root.fan_mode_label;
+                    highlight: root.fan_mode_label == "Custom Curves" || root.fan_mode_label == "Responsive Preset";
+                }
             }
             if root.fan_available : RowDivider {}
             if root.fan_available : ControlBlock {
                 title: "Cooling Curve Preset";
+                subtitle: root.ppt_enabled
+                    ? "Preset switching is locked while custom CPU Power Tuning is active"
+                    : "Choose firmware default curves or responsive preset";
                 SegmentButton {
                     horizontal-stretch: 1;
                     text: "Automatic (BIOS)";
-                    active: !root.custom_fans;
-                    available: !root.busy && root.custom_fans;
+                    active: root.fan_mode_label == "BIOS Automatic";
+                    available: !root.busy && root.fan_mode_label != "BIOS Automatic" && !root.ppt_enabled;
                     clicked => { root.fan_preset(false); }
                 }
                 SegmentButton {
                     horizontal-stretch: 1;
                     text: "Responsive Preset";
-                    active: root.custom_fans;
-                    available: !root.busy && root.fan_curves_available && !root.custom_fans && !root.ppt_enabled;
+                    active: root.fan_mode_label == "Responsive Preset";
+                    available: !root.busy && root.fan_curves_available && root.fan_mode_label != "Responsive Preset" && !root.ppt_enabled;
                     clicked => { root.fan_preset(true); }
                 }
             }
@@ -121,62 +174,75 @@ export component CoolingTab inherits VerticalLayout {
             text: "Custom 8-Point Fan Curves";
             description: root.ppt_enabled
                 ? "Restore Default CPU Power Tuning below before editing custom fan curves"
-                : "Monotonic temperature (30–105°C) and fan duty (0–100%) for active profile";
+                : "Interactive temperature (20–110°C) vs fan duty (0–100%) editor for the active profile";
         }
         PreferencesCard {
-            cpu_grid := FanCurveGrid {
-                fan_title: "CPU Fan Curve";
-                subtitle: "Temp (°C) / Duty (%)";
-                accent_color: Yaru.blue;
-                temps: root.cpu_curve_temps;
-                pwms: root.cpu_curve_pwms;
-                enabled: !root.busy && root.fan_curves_available && !root.ppt_enabled;
+            FanCurveEditor {
+                selected_fan: root.fan_editor_selected_fan;
+                selected_point: root.fan_editor_selected_point;
+                temps: root.fan_editor_temps;
+                pwms: root.fan_editor_pwms;
+                norm_xs: root.fan_editor_norm_xs;
+                norm_ys: root.fan_editor_norm_ys;
+                draft_path: root.fan_editor_draft_path;
+                baseline_path: root.fan_editor_baseline_path;
+                editable: root.fan_curves_available && !root.ppt_enabled;
+                busy: root.busy;
+                ppt_enabled: root.ppt_enabled;
+                custom_fans: root.custom_fans;
+                dirty: root.fan_editor_dirty;
+                can_apply: root.fan_editor_can_apply;
+                profile_mismatch: root.fan_editor_profile_mismatch;
+                draft_profile_name: root.fan_editor_draft_profile_name;
+                conflict: root.fan_editor_conflict;
+                reset_available: root.fan_reset_available;
+                reset_armed: root.fan_editor_reset_armed;
+                point_temp: root.fan_editor_point_temp;
+                point_pwm: root.fan_editor_point_pwm;
+                temp_can_dec: root.fan_editor_temp_can_dec;
+                temp_can_inc: root.fan_editor_temp_can_inc;
+                pwm_can_dec: root.fan_editor_pwm_can_dec;
+                pwm_can_inc: root.fan_editor_pwm_can_inc;
+                point_labels: root.fan_point_labels;
+                fan_selected(f) => { root.fan_editor_fan_selected(f); }
+                point_selected(i) => { root.fan_editor_point_selected(i); }
+                point_stepped(d) => { root.fan_editor_point_stepped(d); }
+                plot_clicked(nx, ny) => { root.fan_editor_plot_clicked(nx, ny); }
+                plot_dragged(nx, ny) => { root.fan_editor_plot_dragged(nx, ny); }
+                point_nudged(dt, dp) => { root.fan_editor_point_nudged(dt, dp); }
+                numeric_temp_submitted(t) => { root.fan_editor_numeric_temp_submitted(t); }
+                numeric_pwm_submitted(p) => { root.fan_editor_numeric_pwm_submitted(p); }
+                apply_clicked() => { root.fan_editor_apply_clicked(); }
+                discard_clicked() => { root.fan_editor_discard_clicked(); }
+                bios_automatic_clicked() => { root.fan_editor_bios_automatic_clicked(); }
+                reset_firmware_clicked() => { root.fan_editor_reset_firmware_clicked(); }
             }
-            RowDivider {}
-            gpu_grid := FanCurveGrid {
-                fan_title: "GPU Fan Curve";
-                subtitle: "Temp (°C) / Duty (%)";
-                accent_color: Yaru.accent;
-                temps: root.gpu_curve_temps;
-                pwms: root.gpu_curve_pwms;
-                enabled: !root.busy && root.fan_curves_available && !root.ppt_enabled;
-            }
-            RowDivider {}
-            HorizontalLayout {
-                padding-left: 16px;
-                padding-right: 16px;
-                padding-top: 12px;
-                padding-bottom: 12px;
-                spacing: 8px;
-                SegmentButton {
-                    horizontal-stretch: 1;
-                    compact: true;
-                    text: "Restore Firmware Curves";
-                    available: !root.busy && root.fan_curves_available && root.fan_reset_available && !root.ppt_enabled;
-                    clicked => {
-                        cpu_grid.reset_dirty();
-                        gpu_grid.reset_dirty();
-                        root.fan_curves_reset_requested();
-                    }
-                }
-                SegmentButton {
-                    horizontal-stretch: 1;
-                    compact: true;
-                    primary: true;
-                    text: "Apply Custom Curves";
-                    available: !root.busy && root.fan_curves_available && !root.ppt_enabled;
-                    clicked => {
-                        cpu_grid.mark_pending();
-                        gpu_grid.mark_pending();
-                        root.custom_fan_curves_applied(
-                            cpu_grid.edited_temps,
-                            cpu_grid.edited_pwms,
-                            gpu_grid.edited_temps,
-                            gpu_grid.edited_pwms
-                        );
-                    }
-                }
-            }
+        }
+    }
+
+    VerticalLayout {
+        spacing: 10px;
+        PreferencesGroupTitle {
+            text: "Thermal & Fan History";
+            description: "Two-minute rolling telemetry (pauses while window is hidden)";
+        }
+        HistoryChart {
+            title: "Temperatures";
+            scale_top: "120°C";
+            scale_bottom: "0°C";
+            legend: "CPU (Blue)  /  AMD GPU (Orange)";
+            first_path: root.cpu_temp_chart;
+            second_path: root.gpu_temp_chart;
+            peaks: root.temp_peaks;
+        }
+        HistoryChart {
+            title: "Fan Speeds";
+            scale_top: root.fan_chart_max;
+            scale_bottom: "0 RPM";
+            legend: "CPU Fan (Blue)  /  GPU Fan (Orange)";
+            first_path: root.cpu_fan_chart;
+            second_path: root.gpu_fan_chart;
+            peaks: root.fan_peaks;
         }
     }
 

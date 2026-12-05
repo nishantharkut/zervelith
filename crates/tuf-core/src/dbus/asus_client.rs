@@ -22,13 +22,20 @@ type FanCurveRaw = (
 type AuraModeDataRaw = (u32, u32, (u8, u8, u8), (u8, u8, u8), String, String);
 
 /// Snapshot of keyboard backlight and Aura RGB properties exposed by `asusd`.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyboardState {
     pub brightness: u32,
     pub brightness_levels: Vec<u32>,
     pub mode: u32,
     pub modes: Vec<u32>,
     pub static_color: Option<(u8, u8, u8)>,
+}
+
+/// Discovery state for `xyz.ljones.Aura` devices so multi-device ambiguity stays explicit and non-writable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuraStatus {
+    Available(KeyboardState),
+    AmbiguousMultiple { count: usize },
 }
 
 /// Snapshot of AC/battery profile automation settings on `xyz.ljones.Platform`.
@@ -352,13 +359,22 @@ impl AsusDbusClient {
         }
     }
 
+    /// Returns whether `xyz.ljones.Platform.OneShotFullCharge` is exposed by the daemon.
+    pub fn supports_one_shot_charge(&self) -> bool {
+        self.supports_platform_method("OneShotFullCharge")
+    }
+
     fn supports_fan_reset_method(&self) -> bool {
+        self.supports_platform_method("SetCurvesToDefaults")
+    }
+
+    fn supports_platform_method(&self, method: &str) -> bool {
         let Ok(proxy) = self.proxy(PLATFORM_PATH, "org.freedesktop.DBus.Introspectable") else {
             return false;
         };
         proxy
             .call::<_, _, String>("Introspect", &())
-            .is_ok_and(|xml| xml.contains("SetCurvesToDefaults"))
+            .is_ok_and(|xml| xml.contains(method))
     }
 
     fn apply_fan_curve_edits_with(
@@ -1246,19 +1262,21 @@ impl AsusDbusClient {
         confirmed(self.get_panel_overdrive()?, enabled)
     }
 
+    pub fn aura_status(&self) -> Result<AuraStatus> {
+        let paths = self.aura_object_paths()?;
+        if paths.is_empty() {
+            return Err(failure("No supported Aura keyboard found"));
+        }
+        if paths.len() > 1 {
+            return Ok(AuraStatus::AmbiguousMultiple { count: paths.len() });
+        }
+        let proxy = self.proxy(paths.into_iter().next().unwrap(), AURA)?;
+        Ok(AuraStatus::Available(read_keyboard_state_from_proxy(&proxy)?))
+    }
+
     pub fn keyboard_state(&self) -> Result<KeyboardState> {
         let proxy = self.aura()?;
-        Ok(KeyboardState {
-            brightness: proxy.get_property("Brightness")?,
-            brightness_levels: proxy.get_property("SupportedBrightness")?,
-            mode: proxy.get_property("LedMode")?,
-            modes: proxy.get_property("SupportedBasicModes")?,
-            static_color: proxy
-                .get_property::<AuraModeDataRaw>("LedModeData")
-                .ok()
-                .filter(|effect| effect.0 == 0 && effect.1 == 0)
-                .map(|effect| effect.2),
-        })
+        read_keyboard_state_from_proxy(&proxy)
     }
 
     pub fn set_kbd_brightness(&self, level: u32) -> Result<()> {
@@ -1401,19 +1419,24 @@ impl AsusDbusClient {
         self.proxy(format!("/xyz/ljones/asus_armoury/{attr}"), ARMOURY)
     }
 
-    fn aura(&self) -> Result<Proxy<'_>> {
+    fn aura_object_paths(&self) -> Result<Vec<zbus::zvariant::OwnedObjectPath>> {
         let manager = self.proxy("/", "org.freedesktop.DBus.ObjectManager")?;
         let objects: zbus::fdo::ManagedObjects = manager.call("GetManagedObjects", &())?;
-        let mut paths = objects
+        Ok(objects
             .into_iter()
-            .filter_map(|(path, interfaces)| interfaces.contains_key(AURA).then_some(path));
-        let path = paths
-            .next()
-            .ok_or_else(|| failure("No supported Aura keyboard found"))?;
-        if paths.next().is_some() {
+            .filter_map(|(path, interfaces)| interfaces.contains_key(AURA).then_some(path))
+            .collect())
+    }
+
+    fn aura(&self) -> Result<Proxy<'_>> {
+        let paths = self.aura_object_paths()?;
+        if paths.is_empty() {
+            return Err(failure("No supported Aura keyboard found"));
+        }
+        if paths.len() > 1 {
             return Err(failure("Multiple Aura devices found"));
         }
-        self.proxy(path, AURA)
+        self.proxy(paths.into_iter().next().unwrap(), AURA)
     }
 
     fn proxy<'a, P>(&self, path: P, interface: &'a str) -> Result<Proxy<'a>>
@@ -1712,6 +1735,29 @@ fn merge_baseline_with_edits(
             next
         })
         .collect()
+}
+
+/// Returns whether `curve` matches the built-in responsive fan preset shape and minimum floor.
+pub fn is_responsive_fan_curve(curve: &FanCurveProfile) -> bool {
+    const TARGET: [u8; 8] = [40, 50, 55, 60, 65, 70, 80, 88];
+    const FLOOR: [u8; 8] = [26, 38, 52, 72, 115, 155, 224, 255];
+    curve.enabled
+        && curve.temp == TARGET
+        && curve.pwm.iter().zip(FLOOR).all(|(&pwm, min)| pwm >= min)
+}
+
+fn read_keyboard_state_from_proxy(proxy: &Proxy<'_>) -> Result<KeyboardState> {
+    Ok(KeyboardState {
+        brightness: proxy.get_property("Brightness")?,
+        brightness_levels: proxy.get_property("SupportedBrightness")?,
+        mode: proxy.get_property("LedMode")?,
+        modes: proxy.get_property("SupportedBasicModes")?,
+        static_color: proxy
+            .get_property::<AuraModeDataRaw>("LedModeData")
+            .ok()
+            .filter(|effect| effect.0 == 0 && effect.1 == 0)
+            .map(|effect| effect.2),
+    })
 }
 
 fn validate_fan_curves(curves: &[FanCurveProfile]) -> Result<()> {

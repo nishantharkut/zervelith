@@ -1864,3 +1864,59 @@ fn gpu_mode_state_reads_queued_pairs_possible_values_and_muxless_support() {
     assert_eq!(after.queued_mode, None);
     assert!(!after.restart_required);
 }
+
+#[test]
+fn one_shot_support_responsive_curve_match_and_multi_aura_guard() {
+    let bus = PrivateBus::start();
+    let kbd1 = "/xyz/ljones/aura/kbd0";
+    let kbd2 = "/xyz/ljones/aura/mouse1";
+    let make_kbd = || Keyboard {
+        requests: vec![],
+        effect: (1, 0, (0, 0, 0), (0, 0, 0), "Med".into(), "Right".into()),
+    };
+    let server = bus
+        .connection()
+        .name(SERVICE)
+        .unwrap()
+        .serve_at("/", zbus::fdo::ObjectManager)
+        .unwrap()
+        .serve_at(PLATFORM_PATH, Platform::new(0, 80))
+        .unwrap()
+        .serve_at(kbd1, make_kbd())
+        .unwrap()
+        .build()
+        .unwrap();
+    let client = AsusDbusClient {
+        conn: bus.connection().build().unwrap(),
+    };
+
+    assert!(client.supports_one_shot_charge());
+    assert!(matches!(client.aura_status().unwrap(), AuraStatus::Available(_)));
+
+    let base = FanCurveProfile {
+        fan_name: "CPU".into(),
+        pwm: [10, 22, 40, 65, 95, 135, 185, 240],
+        temp: [40, 50, 55, 60, 65, 70, 80, 88],
+        enabled: false,
+    };
+    assert!(!is_responsive_fan_curve(&base));
+    let raw = responsive_curve(&(
+        base.fan_name.clone(),
+        point_tuple(base.pwm),
+        point_tuple(base.temp),
+        false,
+    ))
+    .unwrap();
+    let mut active = curve_from_raw(raw);
+    active.enabled = true;
+    assert!(is_responsive_fan_curve(&active));
+
+    server.object_server().at(kbd2, make_kbd()).unwrap();
+    assert_eq!(
+        client.aura_status().unwrap(),
+        AuraStatus::AmbiguousMultiple { count: 2 }
+    );
+    assert!(client.set_aura_mode(0).is_err());
+    assert!(client.set_aura_color((255, 0, 0)).is_err());
+    assert!(client.set_kbd_brightness(1).is_err());
+}
