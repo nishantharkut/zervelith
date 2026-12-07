@@ -37,7 +37,7 @@
         <li><strong>Internal + External Displays:</strong> Independent or linked brightness sliders, per-monitor minimum hardware floor calibration, refresh-rate switching, AC/Battery auto-refresh, and orientation across Wayland and X11.</li>
         <li><strong>External Monitor Calibration (DDC/CI):</strong> Brightness, contrast, dynamic color presets, per-channel RGB gain, guarded two-step input switching and standby, scaling mode, and monitor audio (with PipeWire fallback) via <code>ddcci-linux</code>.</li>
         <li><strong>Power, Cooling &amp; Telemetry:</strong> Profiles via <code>UPower.PowerProfiles</code> or <code>asusd</code>, live CPU/GPU thermal &amp; fan charts without waking a <code>D3cold</code> NVIDIA dGPU, plus interactive 8-point fan curves, power targets (<code>SPL</code>/<code>SPPT</code>/<code>FPPT</code>), GPU MUX switching, Aura RGB, and charge limits.</li>
-        <li><strong>Tray, CLI &amp; Shortcuts:</strong> Run <code>--minimized</code> in the tray, bind <code>--toggle</code>, <code>--cycle-profile</code>, <code>--step-monitor-brightness</code>, <code>--step-laptop-brightness</code>, <code>--set-monitor-input</code>, or inspect <code>--list-displays</code> and <code>--diagnose</code>.</li>
+        <li><strong>Tray, CLI &amp; Shortcuts:</strong> Run <code>--minimized</code> in the tray, bind <code>--toggle</code>, <code>--cycle-profile</code>, <code>--step-monitor-brightness</code>, <code>--step-laptop-brightness</code>, <code>--set-monitor-input</code>, preview offline with <code>--demo</code>, or inspect <code>--list-displays</code> and <code>--diagnose</code>.</li>
       </ul>
     </td>
   </tr>
@@ -184,6 +184,7 @@ tuf-gui --step-laptop-brightness +10  # Adjust built-in panel brightness (-100..
 tuf-gui --set-monitor-input 0x11      # Switch external monitor input (e.g. HDMI-1)
 tuf-gui --list-displays               # List detected displays and DDC/CI status
 tuf-gui --diagnose                    # Print privacy-redacted diagnostics
+tuf-gui --demo                        # Launch interactive UI preview with simulated displays
 ```
 
 </details>
