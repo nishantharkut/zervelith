@@ -5,7 +5,7 @@ labels: ["bug"]
 body:
   - type: markdown
     attributes:
-      value: Please include read-only hardware diagnostics (`cargo run --locked -p tuf-core --example test_hw`) whenever relevant.
+      value: Please include privacy-sanitized output from `tuf-gui --diagnose` (or `cargo run --locked -p tuf-core --example test_hw`) whenever relevant.
   - type: textarea
     id: summary
     attributes:
@@ -16,15 +16,15 @@ body:
   - type: input
     id: laptop
     attributes:
-      label: Laptop & External Monitor Model(s)
-      placeholder: e.g. ASUS TUF Gaming A15 ASUS-TUF-Laptop + External MCCS Monitor (HDMI-1)
+      label: System & External Monitor Model(s)
+      placeholder: e.g. ASUS TUF A15 / ThinkPad X1 / Desktop + Dell U2723QE (DP-1)
     validations:
       required: true
   - type: input
     id: environment
     attributes:
-      label: OS, Desktop & asusd version
-      placeholder: e.g. Ubuntu 24.04 LTS, GNOME 46 Wayland, asusd
+      label: Distro, Compositor & Hardware Daemon
+      placeholder: e.g. Fedora 41 KDE Wayland / Ubuntu 24.04 GNOME / Arch Hyprland (asusd or UPower)
     validations:
       required: true
   - type: textarea
@@ -37,6 +37,6 @@ body:
   - type: textarea
     id: diagnostics
     attributes:
-      label: Diagnostics (`test_hw` / terminal logs)
-      description: Paste output from `cargo run --locked -p tuf-core --example test_hw` or `ddcutil detect` (redact any personal paths/serials if desired).
+      label: Diagnostics (`tuf-gui --diagnose` / terminal logs)
+      description: Paste output from `tuf-gui --diagnose` (already redacts $HOME, username, host, and EDID serials) or `tuf-gui --list-displays`.
       render: text
