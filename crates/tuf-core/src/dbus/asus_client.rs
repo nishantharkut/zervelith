@@ -1627,6 +1627,18 @@ fn responsive_curve(saved: &FanCurveRaw) -> Result<FanCurveRaw> {
     ))
 }
 
+/// Builds enabled responsive fan curves anchored above `saved` breakpoints.
+pub fn build_responsive_fan_curves(saved: &[FanCurveProfile]) -> Result<Vec<FanCurveProfile>> {
+    saved
+        .iter()
+        .map(|curve| {
+            let mut next = curve_from_raw(responsive_curve(&raw_from_curve(curve, curve.enabled))?);
+            next.enabled = true;
+            Ok(next)
+        })
+        .collect()
+}
+
 fn curve_from_raw(raw: FanCurveRaw) -> FanCurveProfile {
     FanCurveProfile {
         fan_name: raw.0,
@@ -1741,7 +1753,8 @@ fn verify_baseline_matches_saved(
     Ok(())
 }
 
-fn merge_baseline_with_edits(
+/// Merges partial per-point temperature and PWM overrides onto a saved fan curve baseline.
+pub fn merge_baseline_with_edits(
     saved: &[FanCurveProfile],
     edits: &[FanCurveEdit],
 ) -> Vec<FanCurveProfile> {
@@ -1788,7 +1801,8 @@ fn read_keyboard_state_from_proxy(proxy: &Proxy<'_>) -> Result<KeyboardState> {
     })
 }
 
-fn validate_fan_curves(curves: &[FanCurveProfile]) -> Result<()> {
+/// Validates fan names, non-decreasing temperatures/PWMs, and temperature bounds.
+pub fn validate_fan_curves(curves: &[FanCurveProfile]) -> Result<()> {
     if curves.is_empty() {
         return Err(failure("At least one fan curve must be provided"));
     }
@@ -1813,7 +1827,8 @@ fn validate_fan_curves(curves: &[FanCurveProfile]) -> Result<()> {
     Ok(())
 }
 
-fn validate_hot_fan_duty(curves: &[FanCurveProfile]) -> Result<()> {
+/// Enforces hot-end duty safety floors (`>= 88%` at `80°C` and `100%` at `88°C`).
+pub fn validate_hot_fan_duty(curves: &[FanCurveProfile]) -> Result<()> {
     for curve in curves {
         // Require the existing responsive preset's hot-end duty before activating
         // a user curve. Checking an explicit point avoids relying on interpolation.
