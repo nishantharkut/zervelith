@@ -4,13 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme = "../../README.md"
-description = "Core hardware abstraction layer for ASUS TUF & ROG laptops and DDC/CI monitors on Linux"
+description = "Core hardware abstraction layer for Linux displays, DDC/CI monitors, and ASUS/sysfs platform controls"
 
 [dependencies]
+ddcci-linux = { path = "../ddcci-linux" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 zbus = { version = "5", features = ["blocking-api"] }
 libc = "0.2"
 
