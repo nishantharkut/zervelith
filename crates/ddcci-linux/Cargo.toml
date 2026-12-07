@@ -1,0 +1,16 @@
+[package]
+name = "ddcci-linux"
+version = "0.1.0"
+edition.workspace = true
+license = "MIT OR Apache-2.0"
+repository.workspace = true
+readme = "README.md"
+description = "Direct Linux /dev/i2c DDC/CI, EDID, DRM connector, and VESA MCCS 0xF3 monitor library with ddcutil fallback"
+keywords = ["ddcci", "mccs", "i2c", "edid", "linux"]
+categories = ["hardware-support", "os::linux-apis"]
+
+[dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
