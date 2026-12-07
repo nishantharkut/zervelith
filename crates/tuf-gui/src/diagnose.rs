@@ -11,7 +11,7 @@ use tuf_core::{
 /// Builds a privacy-sanitized Markdown hardware and compositor compatibility report for bug reports.
 pub fn build_diagnostic_report() -> String {
     let mut lines = Vec::new();
-    lines.push("### TUF-Helper System & Display Diagnostic Report".to_string());
+    lines.push("### Zervelith System & Display Diagnostic Report".to_string());
     lines.push(String::new());
 
     let commit = option_env!("TUF_HELPER_BUILD_COMMIT")

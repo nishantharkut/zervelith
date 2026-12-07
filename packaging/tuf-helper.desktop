@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=TUF-Helper
+Name=Zervelith
 GenericName=Display & Hardware Control
 Comment=Control laptop and external DDC/CI displays, power profiles, cooling, and hardware on Linux
 Exec=tuf-gui

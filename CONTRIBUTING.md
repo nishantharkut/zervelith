@@ -1,4 +1,4 @@
-# Contributing to TUF-Helper
+# Contributing to Zervelith
 
 Contributions focused on Linux laptop compatibility, DDC/CI monitor support, Slint UI clarity, and safe hardware handling are welcome.
 

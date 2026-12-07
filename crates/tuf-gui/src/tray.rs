@@ -38,7 +38,7 @@ impl ksni::Tray for TufTray {
     }
 
     fn title(&self) -> String {
-        "TUF-Helper".into()
+        "Zervelith".into()
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
@@ -60,7 +60,7 @@ impl ksni::Tray for TufTray {
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         use ksni::menu::{StandardItem, SubMenu};
         let mut items: Vec<ksni::MenuItem<Self>> = vec![StandardItem {
-            label: "Open TUF-Helper".into(),
+            label: "Open Zervelith".into(),
             activate: Box::new(|tray: &mut Self| {
                 let _ = crate::show_window(&tray.ui);
             }),
@@ -155,7 +155,7 @@ impl ksni::Tray for TufTray {
 
         items.push(
             StandardItem {
-                label: "Quit TUF-Helper".into(),
+                label: "Quit Zervelith".into(),
                 activate: Box::new(|_| {
                     let _ = slint::quit_event_loop();
                 }),
@@ -181,10 +181,10 @@ impl TufTray {
 }
 
 pub(crate) fn show_fallback(app: &AppWindow) {
-    app.set_desktop_notice("Desktop tray unavailable. TUF-Helper is open in its window.".into());
+    app.set_desktop_notice("Desktop tray unavailable. Zervelith is open in its window.".into());
     if !app.window().is_visible() {
         if let Err(error) = app.show() {
-            eprintln!("Could not show TUF-Helper: {error}");
+            eprintln!("Could not show Zervelith: {error}");
         }
     }
 }
@@ -207,7 +207,7 @@ fn run(tray: TufTray, stop: mpsc::Receiver<()>) {
             Err(error) => {
                 tray.registered.store(false, Ordering::Release);
                 tray.show_fallback();
-                eprintln!("TUF-Helper tray unavailable: {error}");
+                eprintln!("Zervelith tray unavailable: {error}");
                 if stop.recv_timeout(Duration::from_secs(5)) != Err(mpsc::RecvTimeoutError::Timeout)
                 {
                     return;

@@ -37,7 +37,7 @@ pub(crate) fn show_window(ui: &Weak<AppWindow>) -> zbus::fdo::Result<()> {
 
 fn present_window(app: &AppWindow) {
     if let Err(error) = app.show() {
-        eprintln!("Could not show TUF-Helper: {error}");
+        eprintln!("Could not show Zervelith: {error}");
         return;
     }
     app.window().set_minimized(false);

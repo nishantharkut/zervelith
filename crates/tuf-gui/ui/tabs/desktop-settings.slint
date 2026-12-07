@@ -41,7 +41,7 @@ export component DesktopSettingsTab inherits VerticalLayout {
             title: "Start at Login";
             subtitle: "Open in the tray when your desktop supports it.";
             ToggleSwitch {
-                label: "Start TUF-Helper at login";
+                label: "Start Zervelith at login";
                 checked: root.autostart_enabled;
                 toggled => { root.autostart_toggled(!root.autostart_enabled); }
             }

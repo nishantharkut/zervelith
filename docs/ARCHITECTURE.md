@@ -1,6 +1,6 @@
 # Architecture
 
-TUF-Helper is organized into three workspace crates isolating Linux DDC/CI hardware protocol handling, compositor/platform abstraction, and the desktop Slint UI:
+Zervelith is organized into three workspace crates isolating Linux DDC/CI hardware protocol handling, compositor/platform abstraction, and the desktop Slint UI:
 
 ```mermaid
 graph TD
@@ -88,7 +88,7 @@ graph TD
 
 ## Hardware Contracts & Safety Invariants
 
-- **Read on startup by default:** Opening TUF-Helper probes hardware without changing firmware profiles, fan curves, TDP limits, or monitor EEPROMs. Refresh automation can also run when the user has opted in.
+- **Read on startup by default:** Opening Zervelith probes hardware without changing firmware profiles, fan curves, TDP limits, or monitor EEPROMs. Refresh automation can also run when the user has opted in.
 - **Bounded `AsusArmoury` (`asus_client.rs`):** Enforces `MinValue >= 0`, clamping writes strictly to `MinValue..=MaxValue.min(DefaultValue)` with `confirmed(...)` readback verification.
 - **Fan Curve Staging and Recovery:** Checks the active profile, CPU tuning, fan layout, and BIOS automatic mode before staging edits. Then verifies daemon readback and the exposed hwmon modes. If staging or enablement fails, it attempts to restore BIOS automatic control where the profile still matches. These readings are software checks. Actual cooling response needs a hardware test.
 - **Testing without hardware mutation:**
