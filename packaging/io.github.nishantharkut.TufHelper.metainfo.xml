@@ -64,6 +64,12 @@
     <keyword>TUF</keyword>
   </keywords>
   <releases>
+    <release version="0.3.0" date="2026-12-07">
+      <url type="details">https://github.com/nishantharkut/zervelith/releases/tag/v0.3.0</url>
+      <description>
+        <p>Rebrands the application to Zervelith, extracts the standalone MIT/Apache-2.0 ddcci-linux library crate, adds KDE KScreen, wlroots (Hyprland/Sway), X11, DRM/logind, and UPower.PowerProfiles backends, linked brightness with floor calibration, --diagnose and --demo preview mode, and safety hardening.</p>
+      </description>
+    </release>
     <release version="0.2.0" date="2026-11-25">
       <url type="details">https://github.com/nishantharkut/zervelith/releases/tag/v0.2.0</url>
       <description>
