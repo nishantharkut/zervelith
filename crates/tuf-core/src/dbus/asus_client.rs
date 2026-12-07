@@ -172,7 +172,7 @@ impl AsusDbusClient {
         self.set_responsive_fans_with(profile, enabled, kernel_fan_modes)
     }
 
-    /// Applies and enables custom 8-point fan curves atomically with BIOS rollback on failure.
+    /// Applies custom fan curves with software readback and best-effort BIOS recovery.
     pub fn set_custom_fan_curves(&self, profile: u32, curves: &[FanCurveProfile]) -> Result<()> {
         self.set_custom_fan_curves_with(profile, curves, kernel_fan_modes)
     }
@@ -216,7 +216,7 @@ impl AsusDbusClient {
             ));
         }
         let preset: Vec<_> = saved.iter().map(responsive_curve).collect::<Result<_>>()?;
-        self.apply_fan_curves_atomically(profile, &preset, &saved, &read_modes)
+        self.apply_fan_curves_with_recovery(profile, &preset, &saved, &read_modes)
     }
 
     fn set_custom_fan_curves_with(
@@ -237,6 +237,13 @@ impl AsusDbusClient {
             ));
         }
         let saved = self.fan_curves(profile)?;
+        let has_cpu = saved.iter().filter(|curve| curve.0 == "CPU").count() == 1;
+        let has_gpu = saved.iter().filter(|curve| curve.0 == "GPU").count() == 1;
+        if saved.len() != 2 || !has_cpu || !has_gpu {
+            return Err(failure(
+                "Custom fan control is unavailable for this unverified fan layout",
+            ));
+        }
         if curves.len() != saved.len()
             || !saved
                 .iter()
@@ -246,10 +253,17 @@ impl AsusDbusClient {
                 "Custom fan curves must include every fan for this profile",
             ));
         }
+        let all_enabled = saved.iter().all(|curve| curve.3);
+        let all_disabled = saved.iter().all(|curve| !curve.3);
+        if !all_enabled && !all_disabled {
+            return Err(failure(
+                "Fan control state is inconsistent; custom changes are unavailable",
+            ));
+        }
         let current_modes = read_modes()?;
-        if saved.iter().all(|c| c.3) {
+        if all_enabled {
             confirmed(current_modes, [1, 1])?;
-        } else if !saved.iter().any(|c| c.3) {
+        } else {
             confirmed(current_modes, [2, 2])?;
         }
         // Stage curves disabled so neither fan activates partially before every fan is written.
@@ -257,7 +271,7 @@ impl AsusDbusClient {
             .iter()
             .map(|curve| raw_from_curve(curve, false))
             .collect();
-        self.apply_fan_curves_atomically(profile, &staged, &saved, &read_modes)
+        self.apply_fan_curves_with_recovery(profile, &staged, &saved, &read_modes)
     }
 
     fn reset_fan_curves_to_defaults_with(
@@ -268,28 +282,24 @@ impl AsusDbusClient {
         if !matches!(profile, 0..=3) {
             return Err(failure("This platform profile is unavailable"));
         }
-        let platform = self.platform()?;
-        let active: u32 = platform.get_property("PlatformProfile")?;
-        if active == profile && self.ppt_enabled()? {
-            return Err(failure(
-                "Restore default CPU limits before changing fan control",
-            ));
-        }
+        self.ensure_fan_write_context(profile)?;
         let proxy = self.fan_curves_proxy()?;
         proxy
             .call::<_, _, ()>("SetCurvesToDefaults", &(profile,))
             .map_err(|err| map_missing_error("Fan curve control", err))?;
+        self.ensure_fan_write_context(profile).map_err(|_| {
+            failure("Fan reset changed the profile or CPU tuning; cooling state is unknown")
+        })?;
         proxy
             .call::<_, _, ()>("SetFanCurvesEnabled", &(profile, false))
             .map_err(|err| map_missing_error("Fan curve control", err))?;
         confirmed(self.fan_curves(profile)?.iter().any(|curve| curve.3), false)?;
-        if platform.get_property::<u32>("PlatformProfile")? == profile {
-            confirmed(read_modes()?, [2, 2])?;
-        }
+        self.ensure_fan_write_context(profile)?;
+        confirmed(read_modes()?, [2, 2])?;
         Ok(())
     }
 
-    fn apply_fan_curves_atomically(
+    fn apply_fan_curves_with_recovery(
         &self,
         profile: u32,
         staged: &[FanCurveRaw],
@@ -298,11 +308,32 @@ impl AsusDbusClient {
     ) -> Result<()> {
         let platform = self.platform()?;
         let proxy = self.fan_curves_proxy()?;
+        self.ensure_fan_write_context(profile)?;
+        if saved.iter().any(|curve| curve.3) {
+            proxy
+                .call::<_, _, ()>("SetFanCurvesEnabled", &(profile, false))
+                .map_err(|_| {
+                    failure("Could not confirm automatic cooling before staging; cooling state is unknown")
+                })?;
+        }
+        self.ensure_fan_write_context(profile)?;
+        if self.fan_curves(profile)?.iter().any(|curve| curve.3) || read_modes()? != [2, 2] {
+            return Err(failure(
+                "Automatic cooling could not be confirmed before staging; cooling state is unknown",
+            ));
+        }
         let applied = (|| -> Result<()> {
             for curve in staged {
+                self.ensure_fan_write_context(profile)?;
                 proxy.call::<_, _, ()>("SetFanCurve", &(profile, curve))?;
             }
-            confirmed(platform.get_property("PlatformProfile")?, profile)?;
+            let actual = self.fan_curves(profile)?;
+            confirmed(
+                actual.len() == staged.len()
+                    && staged.iter().all(|requested| actual.iter().any(|curve| curve == requested)),
+                true,
+            )?;
+            self.ensure_fan_write_context(profile)?;
             proxy.call::<_, _, ()>("SetFanCurvesEnabled", &(profile, true))?;
             let actual = self.fan_curves(profile)?;
             confirmed(
@@ -318,6 +349,11 @@ impl AsusDbusClient {
             confirmed(read_modes()?, [1, 1])
         })();
         if let Err(error) = applied {
+            if self.ensure_fan_write_context(profile).is_err() {
+                return Err(failure(
+                    "Fan update failed after the profile or CPU tuning changed; cooling state is unknown",
+                ));
+            }
             if proxy
                 .call::<_, _, ()>("SetFanCurvesEnabled", &(profile, false))
                 .is_err()
@@ -327,6 +363,11 @@ impl AsusDbusClient {
                 ));
             }
             for curve in saved {
+                if self.ensure_fan_write_context(profile).is_err() {
+                    return Err(failure(
+                        "Fan recovery stopped after the profile or CPU tuning changed; cooling state is unknown",
+                    ));
+                }
                 let restored: FanCurveRaw = (curve.0.clone(), curve.1, curve.2, false);
                 if proxy
                     .call::<_, _, ()>("SetFanCurve", &(profile, &restored))
@@ -337,14 +378,36 @@ impl AsusDbusClient {
                     ));
                 }
             }
-            if platform.get_property::<u32>("PlatformProfile").ok() == Some(profile)
-                && read_modes().ok() != Some([2, 2])
-            {
+            let recovery_verified = (|| -> Result<()> {
+                self.ensure_fan_write_context(profile)?;
+                let actual = self.fan_curves(profile)?;
+                let restored = actual.len() == saved.len()
+                    && saved.iter().all(|expected| {
+                        actual.iter().any(|curve| {
+                            curve.0 == expected.0
+                                && curve.1 == expected.1
+                                && curve.2 == expected.2
+                                && !curve.3
+                        })
+                    });
+                confirmed(restored, true)?;
+                confirmed(read_modes()?, [2, 2])?;
+                self.ensure_fan_write_context(profile)
+            })();
+            if recovery_verified.is_err() {
                 return Err(failure(
-                    "Fan update failed and automatic cooling could not be verified",
+                    "Fan update failed and automatic cooling could not be verified; cooling state is unknown",
                 ));
             }
             return Err(error);
+        }
+        Ok(())
+    }
+
+    fn ensure_fan_write_context(&self, profile: u32) -> Result<()> {
+        confirmed(self.platform()?.get_property("PlatformProfile")?, profile)?;
+        if self.ppt_enabled()? {
+            return Err(failure("Restore default CPU limits before changing fan control"));
         }
         Ok(())
     }

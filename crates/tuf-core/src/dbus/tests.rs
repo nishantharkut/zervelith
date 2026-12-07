@@ -480,6 +480,8 @@ struct FanService {
     ignore_curve_writes: bool,
     fail_reset: bool,
     reset_calls: Vec<u32>,
+    write_calls: usize,
+    reject_curve_when_enabled: bool,
 }
 
 impl FanService {
@@ -493,6 +495,8 @@ impl FanService {
             ignore_curve_writes: false,
             fail_reset: false,
             reset_calls: vec![],
+            write_calls: 0,
+            reject_curve_when_enabled: false,
         }
     }
 }
@@ -504,6 +508,10 @@ impl FanService {
     }
 
     fn set_fan_curve(&mut self, _profile: u32, curve: FanCurveRaw) -> zbus::fdo::Result<()> {
+        self.write_calls += 1;
+        if self.reject_curve_when_enabled && self.curves.iter().any(|curve| curve.3) {
+            return Err(zbus::fdo::Error::Failed("staged while custom mode active".into()));
+        }
         if curve.0 == "GPU" && self.fail_next_gpu_write {
             self.fail_next_gpu_write = false;
             return Err(zbus::fdo::Error::Failed("GPU curve rejected".into()));
@@ -520,6 +528,7 @@ impl FanService {
     }
 
     fn set_fan_curves_enabled(&mut self, _profile: u32, enabled: bool) -> zbus::fdo::Result<()> {
+        self.write_calls += 1;
         if self.fail_enable {
             return Err(zbus::fdo::Error::Failed("fan enable rejected".into()));
         }
@@ -541,6 +550,251 @@ impl FanService {
         }
         Ok(())
     }
+}
+
+#[test]
+fn unsupported_three_fan_layout_is_rejected_before_any_write() {
+    let bus = PrivateBus::start();
+    let original: Vec<FanCurveRaw> = ["CPU", "GPU", "MID"]
+        .into_iter()
+        .map(|name| {
+            (
+                name.into(),
+                (10, 25, 40, 60, 85, 120, 170, 220),
+                (45, 50, 55, 65, 72, 80, 86, 92),
+                false,
+            )
+        })
+        .collect();
+    let server = bus
+        .connection()
+        .name(SERVICE)
+        .unwrap()
+        .serve_at(PLATFORM_PATH, Platform::new(0, 75))
+        .unwrap()
+        .serve_at(PLATFORM_PATH, FanService::new(original.clone()))
+        .unwrap()
+        .build()
+        .unwrap();
+    let client = AsusDbusClient {
+        conn: bus.connection().build().unwrap(),
+    };
+    let mut requested = client.get_fan_curves(0).unwrap();
+    requested[0].pwm[3] += 1;
+    let mode = || {
+        Ok(if client.active_custom_fans()? {
+            [1, 1]
+        } else {
+            [2, 2]
+        })
+    };
+    assert!(client
+        .set_custom_fan_curves_with(0, &requested, mode)
+        .is_err());
+    assert_eq!(client.fan_curves(0).unwrap(), original);
+    let fan_iface = server
+        .object_server()
+        .interface::<_, FanService>(PLATFORM_PATH)
+        .unwrap();
+    assert_eq!(fan_iface.get().write_calls, 0);
+}
+
+#[test]
+fn mixed_fan_enable_states_are_rejected_before_any_write() {
+    let bus = PrivateBus::start();
+    let mut original: Vec<FanCurveRaw> = ["CPU", "GPU"]
+        .into_iter()
+        .map(|name| {
+            (
+                name.into(),
+                (10, 25, 40, 60, 85, 120, 170, 220),
+                (45, 50, 55, 65, 72, 80, 86, 92),
+                false,
+            )
+        })
+        .collect();
+    original[0].3 = true;
+    let server = bus
+        .connection()
+        .name(SERVICE)
+        .unwrap()
+        .serve_at(PLATFORM_PATH, Platform::new(0, 75))
+        .unwrap()
+        .serve_at(PLATFORM_PATH, FanService::new(original.clone()))
+        .unwrap()
+        .build()
+        .unwrap();
+    let client = AsusDbusClient {
+        conn: bus.connection().build().unwrap(),
+    };
+    let mut requested = client.get_fan_curves(0).unwrap();
+    requested[0].pwm[3] += 1;
+    let mode = || {
+        Ok(if client.active_custom_fans()? {
+            [1, 1]
+        } else {
+            [2, 2]
+        })
+    };
+    assert!(client
+        .set_custom_fan_curves_with(0, &requested, mode)
+        .is_err());
+    assert_eq!(client.fan_curves(0).unwrap(), original);
+    let fan_iface = server
+        .object_server()
+        .interface::<_, FanService>(PLATFORM_PATH)
+        .unwrap();
+    assert_eq!(fan_iface.get().write_calls, 0);
+}
+
+#[test]
+fn active_curves_are_disabled_before_staging() {
+    let bus = PrivateBus::start();
+    let mut original: Vec<FanCurveRaw> = ["CPU", "GPU"]
+        .into_iter()
+        .map(|name| {
+            (
+                name.into(),
+                (10, 25, 40, 60, 85, 120, 170, 220),
+                (45, 50, 55, 65, 72, 80, 86, 92),
+                false,
+            )
+        })
+        .collect();
+    original.iter_mut().for_each(|curve| curve.3 = true);
+    let mut fan_service = FanService::new(original.clone());
+    fan_service.reject_curve_when_enabled = true;
+    let server = bus
+        .connection()
+        .name(SERVICE)
+        .unwrap()
+        .serve_at(PLATFORM_PATH, Platform::new(0, 75))
+        .unwrap()
+        .serve_at(PLATFORM_PATH, fan_service)
+        .unwrap()
+        .build()
+        .unwrap();
+    let client = AsusDbusClient {
+        conn: bus.connection().build().unwrap(),
+    };
+    let mut requested = client.get_fan_curves(0).unwrap();
+    requested[0].pwm[3] += 1;
+    let mode = || {
+        Ok(if client.active_custom_fans()? {
+            [1, 1]
+        } else {
+            [2, 2]
+        })
+    };
+    client.set_custom_fan_curves_with(0, &requested, mode).unwrap();
+    let saved = client.get_fan_curves(0).unwrap();
+    assert!(saved.iter().all(|curve| curve.enabled));
+    assert_eq!(saved[0].pwm[3], requested[0].pwm[3]);
+    let fan_iface = server
+        .object_server()
+        .interface::<_, FanService>(PLATFORM_PATH)
+        .unwrap();
+    assert_eq!(fan_iface.get().write_calls, 4);
+}
+
+#[test]
+fn profile_change_before_fan_staging_causes_zero_writes() {
+    let bus = PrivateBus::start();
+    let original: Vec<FanCurveRaw> = ["CPU", "GPU"]
+        .into_iter()
+        .map(|name| {
+            (
+                name.into(),
+                (10, 25, 40, 60, 85, 120, 170, 220),
+                (45, 50, 55, 65, 72, 80, 86, 92),
+                false,
+            )
+        })
+        .collect();
+    let server = bus
+        .connection()
+        .name(SERVICE)
+        .unwrap()
+        .serve_at(PLATFORM_PATH, Platform::new(0, 75))
+        .unwrap()
+        .serve_at(PLATFORM_PATH, FanService::new(original.clone()))
+        .unwrap()
+        .build()
+        .unwrap();
+    let client = AsusDbusClient {
+        conn: bus.connection().build().unwrap(),
+    };
+    let mut requested = client.get_fan_curves(0).unwrap();
+    requested[0].pwm[3] += 1;
+    let platform_iface = server
+        .object_server()
+        .interface::<_, Platform>(PLATFORM_PATH)
+        .unwrap();
+    let mode = || {
+        platform_iface.get_mut().profile = 1;
+        Ok([2, 2])
+    };
+    assert!(client
+        .set_custom_fan_curves_with(0, &requested, mode)
+        .is_err());
+    assert_eq!(client.fan_curves(0).unwrap(), original);
+    let fan_iface = server
+        .object_server()
+        .interface::<_, FanService>(PLATFORM_PATH)
+        .unwrap();
+    assert_eq!(fan_iface.get().write_calls, 0);
+}
+
+#[test]
+fn profile_change_during_recovery_is_reported_unknown() {
+    let bus = PrivateBus::start();
+    let original: Vec<FanCurveRaw> = ["CPU", "GPU"]
+        .into_iter()
+        .map(|name| {
+            (
+                name.into(),
+                (10, 25, 40, 60, 85, 120, 170, 220),
+                (45, 50, 55, 65, 72, 80, 86, 92),
+                false,
+            )
+        })
+        .collect();
+    let mut fan_service = FanService::new(original.clone());
+    fan_service.fail_next_gpu_write = true;
+    let server = bus
+        .connection()
+        .name(SERVICE)
+        .unwrap()
+        .serve_at(PLATFORM_PATH, Platform::new(0, 75))
+        .unwrap()
+        .serve_at(PLATFORM_PATH, fan_service)
+        .unwrap()
+        .build()
+        .unwrap();
+    let client = AsusDbusClient {
+        conn: bus.connection().build().unwrap(),
+    };
+    let mut requested = client.get_fan_curves(0).unwrap();
+    requested[0].pwm[3] += 1;
+    let platform_iface = server
+        .object_server()
+        .interface::<_, Platform>(PLATFORM_PATH)
+        .unwrap();
+    let reads = std::cell::Cell::new(0);
+    let mode = || {
+        reads.set(reads.get() + 1);
+        if reads.get() == 3 {
+            platform_iface.get_mut().profile = 1;
+        }
+        Ok([2, 2])
+    };
+    let error = client.set_custom_fan_curves_with(0, &requested, mode).unwrap_err();
+    assert!(error.to_string().contains("unknown"));
+    let fan_iface = server
+        .object_server()
+        .interface::<_, FanService>(PLATFORM_PATH)
+        .unwrap();
+    assert_eq!(fan_iface.get().write_calls, 5);
 }
 
 #[test]
@@ -1024,10 +1278,10 @@ fn custom_fan_curves_apply_atomically_roll_back_on_failure_and_reset_to_defaults
         .unwrap_err()
         .to_string()
         .contains("Restore default CPU limits"));
-    // Inactive profile reset still allowed without changing active profile.
-    client
+    // Reset may switch profiles internally; reject an inactive target before writing.
+    assert!(client
         .reset_fan_curves_to_defaults_with(1, || Ok([1, 1]))
-        .unwrap();
+        .is_err());
     platform_iface.get_mut().enable_ppt_group = false;
 
     // Resetting active profile calls SetCurvesToDefaults + SetFanCurvesEnabled(false) and confirms [2, 2].
@@ -1039,7 +1293,7 @@ fn custom_fan_curves_apply_atomically_roll_back_on_failure_and_reset_to_defaults
         .object_server()
         .interface::<_, FanService>(PLATFORM_PATH)
         .unwrap();
-    assert_eq!(fan_iface.get().reset_calls, vec![1, 0]);
+    assert_eq!(fan_iface.get().reset_calls, vec![0]);
 
     // Mid-apply failure on second fan rolls back to BIOS automatic cooling and saved curves.
     fan_iface.get_mut().fail_next_gpu_write = true;

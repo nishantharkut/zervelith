@@ -1,12 +1,15 @@
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
+use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+#[cfg(test)]
+use tuf_core::dbus::display::DdcAccessStatus;
 use tuf_core::{
     dbus::asus_client::{FanCurveProfile, PlatformAutomationState},
     dbus::display::{DisplayClient, ExternalDisplaySnapshot, MonitorCapabilities},
+    platform::PowerProfilesClient,
     AsusDbusClient, KeyboardState, Profile,
 };
 
@@ -34,11 +37,14 @@ pub enum ActionOutcome {
     Done,
     Profile(Profile),
     Brightness(i32),
+    BuiltinBrightness(i32),
 }
 
 struct QueuedAction {
     action: Action,
     reply: Option<SyncSender<Result<ActionOutcome, String>>>,
+    request: Option<Arc<()>>,
+    deadline: Option<Instant>,
 }
 
 enum WorkItem {
@@ -53,10 +59,14 @@ struct QueueState {
     actions: VecDeque<QueuedAction>,
     pending_refresh: Option<RefreshKind>,
     refresh_in_flight: Option<RefreshKind>,
+    action_in_flight: bool,
 }
 
 #[derive(Default)]
 struct DisplaySelectionState {
+    topology_backend: &'static str,
+    supports_refresh_switch: bool,
+    supports_rotation: bool,
     externals: Vec<ExternalDisplaySnapshot>,
     selected_connector: Option<String>,
     ddc_polled: bool,
@@ -82,6 +92,9 @@ pub struct HardwareQueue {
     auto_refresh: Arc<AtomicBool>,
     auto_refresh_epoch: Arc<AtomicU64>,
     display_cache: Arc<Mutex<DisplaySelectionState>>,
+    settings: Arc<Mutex<controls::AppSettings>>,
+    charge_available: Arc<AtomicBool>,
+    profile_available: Arc<AtomicBool>,
 }
 
 impl HardwareQueue {
@@ -90,18 +103,87 @@ impl HardwareQueue {
         Self::default()
     }
 
-    pub fn with_auto_refresh(auto_refresh: bool) -> Self {
+    pub fn with_settings(settings: controls::AppSettings) -> Self {
+        let auto_refresh = settings.auto_refresh;
         Self {
             auto_refresh: Arc::new(AtomicBool::new(auto_refresh)),
+            settings: Arc::new(Mutex::new(settings)),
             ..Self::default()
         }
     }
 
     pub fn set_auto_refresh_enabled(&self, enabled: bool) {
         self.auto_refresh.store(enabled, Ordering::Relaxed);
+        if let Ok(mut s) = self.settings.lock() {
+            s.auto_refresh = enabled;
+        }
         if enabled {
             self.auto_refresh_epoch.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    pub fn update_settings(&self, f: impl FnOnce(&mut controls::AppSettings)) {
+        let auto = {
+            let mut s = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+            f(&mut s);
+            s.auto_refresh
+        };
+        self.auto_refresh.store(auto, Ordering::Relaxed);
+    }
+
+    pub fn settings_snapshot(&self) -> controls::AppSettings {
+        self.settings.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn monitor_floor_for(&self, connector: Option<&str>) -> i32 {
+        let key = {
+            let cache = self.display_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let idx = connector
+                .and_then(|conn| cache.externals.iter().position(|d| d.id == conn))
+                .unwrap_or_else(|| cache.selected_index());
+            cache.externals.get(idx).map(external_settings_key)
+        };
+        let Some(k) = key else {
+            return 0;
+        };
+        self.settings_snapshot()
+            .ddc_min_floor
+            .get(&k)
+            .copied()
+            .unwrap_or(0)
+            .clamp(0, 80)
+    }
+
+    pub fn selected_monitor_settings_key(&self) -> Option<String> {
+        let cache = self.display_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let ext = cache.externals.get(cache.selected_index())?;
+        Some(external_settings_key(ext))
+    }
+
+    pub fn refresh_selected_floor_ui(&self, app: &AppWindow) {
+        let settings = self.settings_snapshot();
+        let cache = self.display_cache.lock().unwrap_or_else(|e| e.into_inner());
+        apply_display_cache_to_ui(app, &cache, &settings);
+    }
+
+    pub fn topology_backend(&self) -> &'static str {
+        self.display_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .topology_backend
+    }
+
+    pub fn charge_available_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.charge_available)
+    }
+
+    pub fn profile_available_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.profile_available)
+    }
+
+    fn set_hardware_flags(&self, profile: bool, charge: bool) {
+        self.profile_available.store(profile, Ordering::Relaxed);
+        self.charge_available.store(charge, Ordering::Relaxed);
     }
 
     pub fn is_auto_refresh_enabled(&self) -> bool {
@@ -113,12 +195,13 @@ impl HardwareQueue {
     }
 
     pub fn select_external_display(&self, app: &AppWindow, idx: usize) {
+        let settings = self.settings_snapshot();
         let mut cache = self.display_cache.lock().unwrap_or_else(|e| e.into_inner());
         let Some(id) = cache.externals.get(idx).map(|ext| ext.id.clone()) else {
             return;
         };
         cache.selected_connector = Some(id);
-        apply_display_cache_to_ui(app, &cache);
+        apply_display_cache_to_ui(app, &cache, &settings);
     }
 
     fn update_cached_external(
@@ -127,10 +210,11 @@ impl HardwareQueue {
         update: impl FnOnce(&mut ExternalDisplaySnapshot),
     ) {
         let mut cache = self.display_cache.lock().unwrap_or_else(|e| e.into_inner());
-        let idx = connector
-            .and_then(|conn| cache.externals.iter().position(|ext| ext.id == conn))
-            .unwrap_or_else(|| cache.selected_index());
-        if let Some(ext) = cache.externals.get_mut(idx) {
+        let idx = match connector {
+            Some(conn) => cache.externals.iter().position(|ext| ext.id == conn),
+            None => Some(cache.selected_index()),
+        };
+        if let Some(ext) = idx.and_then(|idx| cache.externals.get_mut(idx)) {
             update(ext);
         }
     }
@@ -143,7 +227,7 @@ impl HardwareQueue {
     }
 
     pub fn enqueue_action(&self, action: Action) -> Result<(), &'static str> {
-        self.push_action(action, None)
+        self.push_action(action, None, None, None)
     }
 
     pub fn execute_blocking(
@@ -152,11 +236,33 @@ impl HardwareQueue {
         timeout: Duration,
     ) -> Result<ActionOutcome, String> {
         let (tx, rx) = sync_channel(1);
-        self.push_action(action, Some(tx))
+        let request = Arc::new(());
+        self.push_action(
+            action,
+            Some(tx),
+            Some(request.clone()),
+            Instant::now().checked_add(timeout),
+        )
             .map_err(|err| err.to_string())?;
         match rx.recv_timeout(timeout) {
             Ok(result) => result,
-            Err(RecvTimeoutError::Timeout) => Err("Hardware worker timed out".into()),
+            Err(RecvTimeoutError::Timeout) => {
+                let mut state = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(index) = state.actions.iter().position(|item| {
+                    item.request.as_ref().is_some_and(|queued| Arc::ptr_eq(queued, &request))
+                }) {
+                    state.actions.remove(index);
+                    Err("Hardware request expired before execution".into())
+                } else {
+                    match rx.try_recv() {
+                        Ok(result) => result,
+                        Err(TryRecvError::Disconnected) => Err("Hardware worker stopped".into()),
+                        Err(TryRecvError::Empty) => {
+                            Err("Hardware request started but its outcome is unknown".into())
+                        }
+                    }
+                }
+            }
             Err(RecvTimeoutError::Disconnected) => Err("Hardware worker stopped".into()),
         }
     }
@@ -165,6 +271,8 @@ impl HardwareQueue {
         &self,
         action: Action,
         reply: Option<SyncSender<Result<ActionOutcome, String>>>,
+        request: Option<Arc<()>>,
+        deadline: Option<Instant>,
     ) -> Result<(), &'static str> {
         if matches!(action, Action::Refresh) {
             return if self.request_full_refresh() {
@@ -182,10 +290,26 @@ impl HardwareQueue {
         if state.shutdown {
             return Err("hardware worker is shutting down");
         }
+        if reply.is_none() {
+            if let Some(key) = action.coalesce_key() {
+                if let Some(slot) = state.actions.back_mut().filter(|item| {
+                    item.reply.is_none() && item.action.coalesce_key().as_ref() == Some(&key)
+                }) {
+                    slot.action = action;
+                    cvar.notify_one();
+                    return Ok(());
+                }
+            }
+        }
         if state.actions.len() >= MAX_QUEUED_ACTIONS {
             return Err("hardware worker queue is full");
         }
-        state.actions.push_back(QueuedAction { action, reply });
+        state.actions.push_back(QueuedAction {
+            action,
+            reply,
+            request,
+            deadline,
+        });
         cvar.notify_one();
         Ok(())
     }
@@ -210,6 +334,7 @@ impl HardwareQueue {
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
         if state.shutdown
             || state.refresh_in_flight.is_some()
+            || state.action_in_flight
             || state.pending_refresh.is_some()
             || !state.actions.is_empty()
         {
@@ -227,7 +352,7 @@ impl HardwareQueue {
 
     pub fn has_pending_actions(&self) -> bool {
         let state = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
-        !state.actions.is_empty()
+        state.action_in_flight || !state.actions.is_empty()
     }
 
     pub fn is_shutdown(&self) -> bool {
@@ -243,6 +368,7 @@ impl HardwareQueue {
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
         state.shutdown = true;
         state.pending_refresh = None;
+        state.actions.clear();
         cvar.notify_all();
     }
 
@@ -261,6 +387,13 @@ impl HardwareQueue {
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(action) = state.actions.pop_front() {
+                if action.deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    if let Some(reply) = action.reply {
+                        let _ = reply.send(Err("Hardware request expired before execution".into()));
+                    }
+                    continue;
+                }
+                state.action_in_flight = true;
                 return WorkItem::Action(action);
             }
             if state.shutdown {
@@ -271,6 +404,18 @@ impl HardwareQueue {
                 return WorkItem::Refresh(kind);
             }
             state = cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn finish_action(
+        &self,
+        reply: Option<SyncSender<Result<ActionOutcome, String>>>,
+        result: Result<ActionOutcome, String>,
+    ) {
+        let mut state = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.action_in_flight = false;
+        if let Some(reply) = reply {
+            let _ = reply.send(result);
         }
     }
 
@@ -294,11 +439,23 @@ impl HardwareQueue {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CoalesceKey {
+    BuiltinBrightness,
+    LinkedBrightness,
+    DisplayBrightness(Option<String>),
+    DisplayContrast(Option<String>),
+    DisplayRgb(Option<String>),
+    DisplayVolume,
+}
+
 #[derive(Clone)]
 pub enum Action {
     Refresh,
     CycleProfile,
     StepMonitorBrightness(i32),
+    StepLaptopBrightness(i32),
+    LinkedBrightness(i32),
     ChargeLimit(u8),
     OneShotCharge,
     AcAutomation(bool, u32),
@@ -373,6 +530,22 @@ pub enum Action {
 }
 
 impl Action {
+    fn coalesce_key(&self) -> Option<CoalesceKey> {
+        match self {
+            Self::BuiltinBrightness(_) => Some(CoalesceKey::BuiltinBrightness),
+            Self::LinkedBrightness(_) => Some(CoalesceKey::LinkedBrightness),
+            Self::DisplayBrightness { connector, .. } => {
+                Some(CoalesceKey::DisplayBrightness(connector.clone()))
+            }
+            Self::DisplayContrast { connector, .. } => {
+                Some(CoalesceKey::DisplayContrast(connector.clone()))
+            }
+            Self::DisplayRgb { connector, .. } => Some(CoalesceKey::DisplayRgb(connector.clone())),
+            Self::DisplayVolume(_) => Some(CoalesceKey::DisplayVolume),
+            _ => None,
+        }
+    }
+
     fn apply(&self, client: &AsusDbusClient) -> zbus::Result<()> {
         match self {
             Self::Refresh => Ok(()),
@@ -433,7 +606,9 @@ impl Action {
             | Self::DisplaySleep { .. }
             | Self::DisplayOrientation { .. }
             | Self::CycleProfile
-            | Self::StepMonitorBrightness(_) => {
+            | Self::StepMonitorBrightness(_)
+            | Self::StepLaptopBrightness(_)
+            | Self::LinkedBrightness(_) => {
                 unreachable!("handled directly by hardware worker")
             }
             Self::PanelOverdrive(enabled) => client.set_panel_overdrive(*enabled),
@@ -469,12 +644,15 @@ fn apply_custom_fan_curves(
     gpu_pwms: [u8; 8],
 ) -> zbus::Result<()> {
     let existing = client.get_fan_curves(profile)?;
+    if select_cpu_gpu_curves(Some(&existing)).is_none() {
+        return Err(zbus::Error::Failure(
+            "Custom fan control is unavailable for this unverified fan layout".into(),
+        ));
+    }
     let curves: Vec<FanCurveProfile> = existing
         .into_iter()
-        .enumerate()
-        .map(|(idx, curve)| {
-            let is_cpu = curve.fan_name.eq_ignore_ascii_case("CPU")
-                || (!curve.fan_name.eq_ignore_ascii_case("GPU") && idx == 0);
+        .map(|curve| {
+            let is_cpu = curve.fan_name == "CPU";
             let (temp, pwm) = if is_cpu {
                 (cpu_temps, cpu_pwms)
             } else {
@@ -495,6 +673,7 @@ fn apply_custom_fan_curves(
 struct Snapshot {
     profile: Option<Profile>,
     choices: Vec<u32>,
+    power_profiles_only: bool,
     automation: Option<PlatformAutomationState>,
     gpu_state: Option<(i32, bool)>,
     ppt_enabled: Option<bool>,
@@ -527,6 +706,7 @@ impl Snapshot {
         Self {
             profile,
             choices: client.choices().unwrap_or_default(),
+            power_profiles_only: false,
             automation: client.platform_automation_state().ok(),
             gpu_state: client.gpu_state().ok(),
             ppt_enabled: client.ppt_enabled().ok(),
@@ -553,10 +733,36 @@ impl Snapshot {
         }
     }
 
-    fn display(self, app: &AppWindow, cache: &DisplaySelectionState) {
+    fn read_with_fallback(
+        asus: &mut Option<AsusDbusClient>,
+        ppd: &mut Option<PowerProfilesClient>,
+    ) -> Self {
+        let mut snap = connect(asus).map_or_else(|_| Self::default(), Self::read);
+        if snap.profile.is_none() {
+            if let Ok(p) = power_profiles_client(ppd) {
+                snap.profile = p.active_profile().ok();
+                snap.choices = p
+                    .available_profiles()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|pr| pr as u32)
+                    .collect();
+                snap.power_profiles_only = snap.profile.is_some();
+            }
+        }
+        snap
+    }
+
+    fn display(
+        self,
+        app: &AppWindow,
+        cache: &DisplaySelectionState,
+        settings: &controls::AppSettings,
+    ) {
         app.set_profile(self.profile.map_or("Unavailable", |p| p.as_str()).into());
         app.set_profile_id(self.profile.map_or(-1, |p| p as i32));
         app.set_profile_choices(choice_mask(&self.choices, &[0, 1, 2, 3]));
+        app.set_power_profiles_available(self.profile.is_some() || !self.choices.is_empty());
         app.set_fan_available(self.custom_fans.is_some());
         app.set_custom_fans(self.custom_fans == Some(true));
         app.set_auto_profile_available(self.automation.is_some());
@@ -627,8 +833,9 @@ impl Snapshot {
         app.set_builtin_refresh_current(b_cur);
         app.set_builtin_refresh_low(b_low);
         app.set_builtin_refresh_high(b_high);
+        app.set_linked_brightness(settings.linked_brightness);
 
-        apply_display_cache_to_ui(app, cache);
+        apply_display_cache_to_ui(app, cache, settings);
 
         app.set_graphics(self.graphics.unwrap_or("Unavailable").into());
         app.set_fans(
@@ -664,6 +871,7 @@ impl Snapshot {
             .iter()
             .filter_map(|&id| i32::try_from(id).ok())
             .collect();
+        app.set_aura_available(levels != 0 || !options.is_empty());
         app.set_brightness(brightness);
         app.set_brightness_choices(levels);
         app.set_current_effect(
@@ -696,21 +904,72 @@ fn select_cpu_gpu_curves(
     curves: Option<&[FanCurveProfile]>,
 ) -> Option<(&FanCurveProfile, &FanCurveProfile)> {
     let curves = curves?;
-    if curves.len() < 2 {
+    if curves.len() != 2 {
         return None;
     }
-    let cpu = curves
-        .iter()
-        .find(|c| c.fan_name.eq_ignore_ascii_case("CPU"))
-        .unwrap_or(&curves[0]);
-    let gpu = curves
-        .iter()
-        .find(|c| c.fan_name.eq_ignore_ascii_case("GPU"))
-        .or_else(|| curves.iter().find(|c| c.fan_name != cpu.fan_name))?;
+    let cpu = curves.iter().find(|curve| curve.fan_name == "CPU")?;
+    let gpu = curves.iter().find(|curve| curve.fan_name == "GPU")?;
     Some((cpu, gpu))
 }
 
-fn apply_display_cache_to_ui(app: &AppWindow, cache: &DisplaySelectionState) {
+fn external_settings_key(ext: &ExternalDisplaySnapshot) -> String {
+    controls::monitor_settings_key(&ext.edid_vendor, &ext.edid_model, &ext.edid_serial, &ext.id)
+}
+
+fn friendly_backend_name(raw: &str) -> &str {
+    match raw {
+        "GNOME Mutter" | "mutter" => "Mutter",
+        "KDE Plasma (KScreen)" | "kscreen" => "KScreen",
+        "X11 (xrandr)" | "x11" => "X11",
+        "Linux DRM sysfs" | "drm" => "DRM",
+        "" => "Auto",
+        other => other,
+    }
+}
+
+fn format_ddc_permission_hint(cache: &DisplaySelectionState) -> String {
+    if !cache.ddc_polled {
+        return String::new();
+    }
+    for ext in &cache.externals {
+        if !ext.ddc_available {
+            if let Some(status) = &ext.ddc_status {
+                if let Some(hint) = status.remediation_hint() {
+                    return format!("{}: {hint}", ext.name);
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+fn format_status_summary(cache: &DisplaySelectionState) -> String {
+    let backend = friendly_backend_name(cache.topology_backend);
+    if cache.externals.is_empty() {
+        return format!("{backend} · Built-in panel");
+    }
+    let total = cache.externals.len();
+    if !cache.ddc_polled {
+        return format!("{backend} · {total} external");
+    }
+    let ddc_ok = cache.externals.iter().filter(|e| e.ddc_available).count();
+    if ddc_ok > 0 {
+        format!("{backend} · {ddc_ok}/{total} DDC")
+    } else {
+        format!("{backend} · DDC unavailable")
+    }
+}
+
+fn apply_display_cache_to_ui(
+    app: &AppWindow,
+    cache: &DisplaySelectionState,
+    settings: &controls::AppSettings,
+) {
+    app.set_topology_backend_label(friendly_backend_name(cache.topology_backend).into());
+    app.set_refresh_switch_supported(cache.supports_refresh_switch);
+    app.set_rotation_supported(cache.supports_rotation);
+    app.set_ddc_permission_hint(format_ddc_permission_hint(cache).into());
+    app.set_status_summary_label(format_status_summary(cache).into());
     app.set_display_mirrored(cache.mirrored);
     app.set_external_display_count(cache.externals.len() as i32);
     let names = formatted_external_names(&cache.externals);
@@ -723,6 +982,7 @@ fn apply_display_cache_to_ui(app: &AppWindow, cache: &DisplaySelectionState) {
         app.set_display_name("External Monitor".into());
         app.set_selected_external_index(0);
         app.set_selected_external_connector("".into());
+        app.set_ddc_min_floor(0);
         app.set_refresh_current(-1);
         app.set_refresh_low(-1);
         app.set_refresh_mid(-1);
@@ -744,6 +1004,13 @@ fn apply_display_cache_to_ui(app: &AppWindow, cache: &DisplaySelectionState) {
 
     let idx = cache.selected_index();
     let ext = &cache.externals[idx];
+    let floor = settings
+        .ddc_min_floor
+        .get(&external_settings_key(ext))
+        .copied()
+        .unwrap_or(0)
+        .clamp(0, 80);
+    app.set_ddc_min_floor(floor);
     app.set_display_is_external(true);
     app.set_display_name(ext.name.clone().into());
     app.set_selected_external_index(idx as i32);
@@ -757,7 +1024,10 @@ fn apply_display_cache_to_ui(app: &AppWindow, cache: &DisplaySelectionState) {
     if cache.ddc_polled {
         app.set_display_ddc_available(ext.ddc_available);
         app.set_display_ddc_audio(cache.ddc_audio);
-        app.set_display_brightness(ext.brightness.unwrap_or(-1));
+        app.set_display_brightness(
+            ext.brightness
+                .map_or(-1, |raw| controls::ddc_to_ui_brightness(raw, floor)),
+        );
         app.set_display_contrast(ext.contrast.unwrap_or(75));
         app.set_display_color_preset_raw(ext.color_preset.map_or(-1, i32::from));
         app.set_display_color_preset(ext.color_preset.map_or(0, vcp_preset_to_ui));
@@ -909,6 +1179,8 @@ impl Action {
         match self {
             Self::CycleProfile => Some("Operating mode"),
             Self::StepMonitorBrightness(_) => Some("Monitor brightness"),
+            Self::StepLaptopBrightness(_) => Some("Laptop brightness"),
+            Self::LinkedBrightness(_) => Some("Linked brightness"),
             Self::ChargeLimit(_) => Some("Battery charge limit"),
             Self::OneShotCharge => Some("One-shot full charge"),
             Self::AcAutomation(_, _) => Some("AC profile automation"),
@@ -921,7 +1193,10 @@ impl Action {
             Self::ResetFanCurves(_) => Some("Default fan curves"),
             Self::GpuMode(_) => Some("GPU mode"),
             Self::CancelGpu => Some("GPU change cancellation"),
-            Self::CpuTuning(_) => Some("CPU tuning"),
+            Self::CpuTuning(bool_val) => {
+                let _ = bool_val;
+                Some("CPU tuning")
+            }
             Self::CpuLimit(_) => Some("CPU sustained limit"),
             Self::SpptLimit(_) => Some("CPU SPPT boost limit"),
             Self::FpptLimit(_) => Some("CPU FPPT boost limit"),
@@ -953,23 +1228,42 @@ impl Action {
 
 pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
     let mut client = None;
+    let mut ppd: Option<PowerProfilesClient> = None;
     let mut display: Option<DisplayClient> = None;
     let mut last_auto_refresh: Option<(u64, bool)> = None;
     loop {
         let result = match queue.next_work() {
             WorkItem::Shutdown => break,
-            WorkItem::Action(QueuedAction { action, reply }) => {
+            WorkItem::Action(QueuedAction { action, reply, .. }) => {
                 let label = action.label().unwrap_or("Hardware change");
                 let mut outcome = ActionOutcome::Done;
+                let mut linked_result: Option<(Option<i32>, Vec<(String, i32)>)> = None;
                 let result = match &action {
                     Action::CycleProfile => {
-                        connect(&mut client).and_then(|c| match c.cycle_profile() {
+                        match connect(&mut client).and_then(|c| c.cycle_profile()) {
                             Ok(profile) => {
                                 outcome = ActionOutcome::Profile(profile);
                                 Ok(())
                             }
-                            Err(e) => Err(e),
-                        })
+                            Err(asus_err) => match cycle_power_profile(&mut ppd) {
+                                Ok(profile) => {
+                                    outcome = ActionOutcome::Profile(profile);
+                                    Ok(())
+                                }
+                                Err(_) => Err(asus_err),
+                            },
+                        }
+                    }
+                    Action::Profile(profile) => {
+                        match connect(&mut client).and_then(|c| c.set_profile(*profile)) {
+                            Ok(()) => Ok(()),
+                            Err(asus_err) => match Profile::from_u32(*profile) {
+                                Some(prof) => power_profiles_client(&mut ppd)
+                                    .and_then(|p| p.set_profile(prof))
+                                    .or(Err(asus_err)),
+                                None => Err(asus_err),
+                            },
+                        }
                     }
                     Action::StepMonitorBrightness(delta) => {
                         display_client(&mut display).and_then(|d| {
@@ -982,13 +1276,35 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                             }
                         })
                     }
+                    Action::StepLaptopBrightness(delta) => {
+                        display_client(&mut display).and_then(|d| {
+                            match d.step_builtin_brightness(*delta) {
+                                Ok(pct) => {
+                                    outcome = ActionOutcome::BuiltinBrightness(pct);
+                                    Ok(())
+                                }
+                                Err(e) => Err(e),
+                            }
+                        })
+                    }
+                    Action::LinkedBrightness(value) => {
+                        match apply_linked_brightness(&queue, &mut display, *value) {
+                            Ok(updated) => {
+                                linked_result = Some(updated);
+                                Ok(())
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
                     Action::BuiltinBrightness(value) => display_client(&mut display)
                         .and_then(|display| display.set_builtin_brightness(*value)),
                     Action::BuiltinRefresh(value) => display_client(&mut display)
                         .and_then(|display| display.set_refresh_rate_target(true, *value)),
                     Action::DisplayBrightness { connector, value } => {
+                        let floor = queue.monitor_floor_for(connector.as_deref());
+                        let hw_val = controls::ui_brightness_to_ddc(*value, floor);
                         display_client(&mut display).and_then(|display| {
-                            display.set_external_brightness_for(connector.as_deref(), *value)
+                            display.set_external_brightness_for(connector.as_deref(), hw_val)
                         })
                     }
                     Action::DisplayRefresh { connector, value } => display_client(&mut display)
@@ -1043,21 +1359,39 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                     _ => connect(&mut client).and_then(|client| action.apply(client)),
                 };
                 if result.is_ok() {
-                    update_display_cache_after_action(&queue, &action, outcome);
+                    if let Some((_, ref updated_externals)) = linked_result {
+                        for (conn, hw_val) in updated_externals {
+                            queue.update_cached_external(Some(conn.as_str()), |ext| {
+                                ext.brightness = Some(*hw_val);
+                            });
+                        }
+                    } else {
+                        update_display_cache_after_action(&queue, &action, outcome);
+                    }
                 }
-                if let Some(tx) = reply {
-                    let reply_payload = match &result {
-                        Ok(()) => Ok(outcome),
-                        Err(error) => Err(format!("{label} could not be confirmed. {error}")),
-                    };
-                    let _ = tx.send(reply_payload);
-                }
+                let reply_payload = match &result {
+                    Ok(()) => Ok(outcome),
+                    Err(error) => Err(format!("{label} could not be confirmed. {error}")),
+                };
+                queue.finish_action(reply, reply_payload);
                 let queue_for_ui = queue.clone();
+                let is_mutter = matches!(queue.topology_backend(), "GNOME Mutter" | "mutter");
                 ui.upgrade_in_event_loop(move |app| {
                     let succeeded = result.is_ok();
                     let status = match result {
                         Ok(()) => {
                             action.show_confirmed_value(&app);
+                            if let Some((builtin_pct, _)) = linked_result {
+                                if let Some(b) = builtin_pct {
+                                    app.set_builtin_brightness(b);
+                                }
+                                let settings = queue_for_ui.settings_snapshot();
+                                let cache = queue_for_ui
+                                    .display_cache
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                apply_display_cache_to_ui(&app, &cache, &settings);
+                            }
                             match outcome {
                                 ActionOutcome::Profile(profile) => {
                                     app.set_profile(profile.as_str().into());
@@ -1065,8 +1399,14 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                                 }
                                 ActionOutcome::Brightness(pct) => {
                                     if app.get_selected_external_index() <= 0 {
-                                        app.set_display_brightness(pct);
+                                        let floor = queue_for_ui.monitor_floor_for(None);
+                                        app.set_display_brightness(controls::ddc_to_ui_brightness(
+                                            pct, floor,
+                                        ));
                                     }
+                                }
+                                ActionOutcome::BuiltinBrightness(pct) => {
+                                    app.set_builtin_brightness(pct);
                                 }
                                 ActionOutcome::Done => {}
                             }
@@ -1077,11 +1417,17 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                                 action,
                                 Action::DisplayRefresh { .. } | Action::BuiltinRefresh(_)
                             ) {
-                                "Confirm the refresh rate in GNOME's dialog.".into()
+                                if is_mutter {
+                                    "Confirm the refresh rate in GNOME's dialog.".into()
+                                } else {
+                                    "Refresh rate applied.".into()
+                                }
                             } else if let ActionOutcome::Profile(profile) = outcome {
                                 format!("Operating mode: {}", profile.as_str())
                             } else if let ActionOutcome::Brightness(pct) = outcome {
                                 format!("Monitor brightness {pct}%")
+                            } else if let ActionOutcome::BuiltinBrightness(pct) = outcome {
+                                format!("Laptop brightness {pct}%")
                             } else {
                                 format!("{label} confirmed")
                             }
@@ -1134,8 +1480,7 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                 let force_ddc = matches!(kind, RefreshKind::Full);
                 let disp_result =
                     display_client(&mut display).and_then(|d| d.snapshot(force_ddc));
-                let mut snapshot =
-                    connect(&mut client).map_or_else(|_| Snapshot::default(), Snapshot::read);
+                let mut snapshot = Snapshot::read_with_fallback(&mut client, &mut ppd);
                 let mut auto_refresh_notice = None;
                 if let Ok(mut disp) = disp_result {
                     snapshot.builtin_available = disp.builtin_available;
@@ -1185,22 +1530,31 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                         .unwrap_or_else(|e| e.into_inner());
                     merge_display_snapshot(&mut cache, disp, force_ddc);
                 }
-                if snapshot.profile.is_none()
+                if snapshot.profile.is_none() {
+                    ppd = None;
+                }
+                if !snapshot.power_profiles_only
+                    && snapshot.profile.is_none()
                     && snapshot.limit.is_none()
                     && snapshot.overdrive.is_none()
                     && snapshot.keyboard.is_none()
                 {
                     client = None;
                 }
+                queue.set_hardware_flags(
+                    snapshot.profile.is_some() || !snapshot.choices.is_empty(),
+                    snapshot.limit.is_some(),
+                );
                 queue.finish_refresh();
                 let queue_for_ui = queue.clone();
                 ui.upgrade_in_event_loop(move |app| {
                     {
+                        let settings = queue_for_ui.settings_snapshot();
                         let cache = queue_for_ui
                             .display_cache
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
-                        snapshot.display(&app, &cache);
+                        snapshot.display(&app, &cache, &settings);
                     }
                     if let Some(notice) = auto_refresh_notice {
                         match notice {
@@ -1227,6 +1581,70 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
     queue.close();
 }
 
+fn cycle_power_profile(ppd: &mut Option<PowerProfilesClient>) -> zbus::Result<Profile> {
+    let client = power_profiles_client(ppd)?;
+    let avail = client.available_profiles().unwrap_or_default();
+    let current = client.active_profile()?;
+    let order: Vec<Profile> = if avail.is_empty() {
+        vec![Profile::Balanced, Profile::Performance, Profile::Quiet]
+    } else {
+        avail
+    };
+    let idx = order.iter().position(|&p| p == current).unwrap_or(0);
+    let next = order[(idx + 1) % order.len()];
+    client.set_profile(next)?;
+    Ok(next)
+}
+
+fn apply_linked_brightness(
+    queue: &HardwareQueue,
+    display: &mut Option<DisplayClient>,
+    value: i32,
+) -> zbus::Result<(Option<i32>, Vec<(String, i32)>)> {
+    let settings = queue.settings_snapshot();
+    let externals: Vec<(String, String, bool)> = {
+        let cache = queue.display_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache
+            .externals
+            .iter()
+            .map(|ext| (ext.id.clone(), external_settings_key(ext), ext.ddc_available))
+            .collect()
+    };
+    let client = display_client(display)?;
+    let builtin_pct = value.clamp(5, 100);
+    let mut builtin_ok = None;
+    let mut last_err = None;
+    match client.set_builtin_brightness(builtin_pct) {
+        Ok(()) => builtin_ok = Some(builtin_pct),
+        Err(err) => last_err = Some(err),
+    }
+
+    let mut updated_externals = Vec::new();
+    for (conn, key, ddc_available) in externals {
+        if !ddc_available {
+            continue;
+        }
+        let floor = settings
+            .ddc_min_floor
+            .get(&key)
+            .copied()
+            .unwrap_or(0)
+            .clamp(0, 80);
+        let hw_val = controls::ui_brightness_to_ddc(value, floor);
+        match client.set_external_brightness_for(Some(&conn), hw_val) {
+            Ok(()) => updated_externals.push((conn, hw_val)),
+            Err(err) => last_err = Some(err),
+        }
+    }
+
+    if builtin_ok.is_none() && updated_externals.is_empty() {
+        return Err(last_err.unwrap_or_else(|| {
+            zbus::Error::Failure("No controllable display available for linked brightness".into())
+        }));
+    }
+    Ok((builtin_ok, updated_externals))
+}
+
 fn auto_refresh_target(
     enabled: bool,
     builtin_available: bool,
@@ -1249,6 +1667,9 @@ fn merge_display_snapshot(
     disp: tuf_core::dbus::display::DisplaySnapshot,
     force_ddc: bool,
 ) {
+    cache.topology_backend = disp.topology_backend;
+    cache.supports_refresh_switch = disp.supports_refresh_switch;
+    cache.supports_rotation = disp.supports_rotation;
     cache.mirrored = disp.mirrored;
     if force_ddc {
         cache.ddc_polled = true;
@@ -1266,6 +1687,7 @@ fn merge_display_snapshot(
             }) {
                 ext.bus = prev.bus;
                 ext.ddc_available = prev.ddc_available;
+                ext.ddc_status = prev.ddc_status.clone();
                 ext.brightness = prev.brightness;
                 ext.contrast = prev.contrast;
                 ext.color_preset = prev.color_preset;
@@ -1301,7 +1723,8 @@ fn update_display_cache_after_action(
             }
         }
         Action::DisplayBrightness { value, .. } => {
-            queue.update_cached_external(connector, |ext| ext.brightness = Some(*value));
+            let hw_val = controls::ui_brightness_to_ddc(*value, queue.monitor_floor_for(connector));
+            queue.update_cached_external(connector, |ext| ext.brightness = Some(hw_val));
         }
         Action::DisplayContrast { value, .. } => {
             queue.update_cached_external(connector, |ext| ext.contrast = Some(*value));
@@ -1344,9 +1767,23 @@ fn connect(client: &mut Option<AsusDbusClient>) -> zbus::Result<&AsusDbusClient>
     }
 }
 
+fn power_profiles_client(
+    ppd: &mut Option<PowerProfilesClient>,
+) -> zbus::Result<&PowerProfilesClient> {
+    match ppd {
+        Some(existing) => Ok(existing),
+        None => Ok(ppd.insert(PowerProfilesClient::new()?)),
+    }
+}
+
 impl Action {
-    /// These values have already been read back and checked by the D-Bus client.
+    /// Apply the result only to the display whose controls are currently visible.
     fn show_confirmed_value(&self, app: &AppWindow) {
+        if let Some(connector) = self.target_connector() {
+            if app.get_selected_external_connector().as_str() != connector {
+                return;
+            }
+        }
         match self {
             Self::ChargeLimit(limit) => app.set_charge_limit(i32::from(*limit)),
             Self::AcAutomation(enabled, profile) => {
@@ -1428,6 +1865,8 @@ impl Action {
             Self::Refresh
             | Self::CycleProfile
             | Self::StepMonitorBrightness(_)
+            | Self::StepLaptopBrightness(_)
+            | Self::LinkedBrightness(_)
             | Self::OneShotCharge
             | Self::Profile(_)
             | Self::FanPreset(_, _)
@@ -1483,6 +1922,64 @@ mod tests {
         let _ = queue.drain_test_state();
         let err = waiter.join().unwrap().unwrap_err();
         assert!(err.contains("stopped") || err.contains("shutting down"));
+    }
+
+    #[test]
+    fn timed_out_queued_command_never_reaches_worker() {
+        let queue = HardwareQueue::new();
+        let result = queue.execute_blocking(Action::CycleProfile, Duration::from_millis(1));
+        assert!(result.unwrap_err().contains("expired"));
+        let (actions, _) = queue.drain_test_state();
+        assert!(actions.is_empty(), "expired command must not run later");
+    }
+
+    #[test]
+    fn expired_at_dequeue_is_rejected_without_starting() {
+        let queue = HardwareQueue::new();
+        let (tx, rx) = sync_channel(1);
+        queue
+            .push_action(Action::CycleProfile, Some(tx), Some(Arc::new(())), Some(Instant::now()))
+            .unwrap();
+        queue.shutdown();
+        // Shutdown cancels pending work even if the deadline has already elapsed.
+        assert!(rx.recv().is_err());
+        assert!(matches!(queue.next_work(), WorkItem::Shutdown));
+
+        let queue = HardwareQueue::new();
+        let (tx, rx) = sync_channel(1);
+        queue
+            .push_action(Action::CycleProfile, Some(tx), Some(Arc::new(())), Some(Instant::now()))
+            .unwrap();
+        queue.request_full_refresh();
+        assert!(matches!(queue.next_work(), WorkItem::Refresh(RefreshKind::Full)));
+        assert!(rx.recv().unwrap().unwrap_err().contains("expired"));
+    }
+
+    #[test]
+    fn started_timeout_reports_unknown_and_worker_can_finish() {
+        let queue = HardwareQueue::new();
+        let worker_queue = queue.clone();
+        let (started_tx, started_rx) = sync_channel(1);
+        let (release_tx, release_rx) = sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            let WorkItem::Action(QueuedAction { reply, .. }) = worker_queue.next_work() else {
+                panic!("expected action")
+            };
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            worker_queue.finish_action(reply, Ok(ActionOutcome::Done));
+        });
+        let caller_queue = queue.clone();
+        let caller = std::thread::spawn(move || {
+            caller_queue.execute_blocking(Action::CycleProfile, Duration::from_millis(100))
+        });
+        started_rx.recv().unwrap();
+        assert!(queue.has_pending_actions());
+        let error = caller.join().unwrap().unwrap_err();
+        assert!(error.contains("outcome is unknown"));
+        release_tx.send(()).unwrap();
+        worker.join().unwrap();
+        assert!(!queue.has_pending_actions());
     }
 
     #[test]
@@ -1592,5 +2089,155 @@ mod tests {
         let cache = queue.display_cache.lock().unwrap();
         assert_eq!(cache.externals[0].brightness, Some(50));
         assert_eq!(cache.externals[1].brightness, Some(75));
+    }
+
+    #[test]
+    fn monitor_result_does_not_overwrite_another_selected_monitor() {
+        i_slint_backend_testing::init_no_event_loop();
+        let app = AppWindow::new().unwrap();
+        app.set_selected_external_connector("DP-2".into());
+        app.set_display_brightness(75);
+        Action::DisplayBrightness {
+            connector: Some("DP-1".into()),
+            value: 20,
+        }.show_confirmed_value(&app);
+        assert_eq!(app.get_display_brightness(), 75);
+        Action::DisplayBrightness {
+            connector: Some("DP-2".into()),
+            value: 60,
+        }.show_confirmed_value(&app);
+        assert_eq!(app.get_display_brightness(), 60);
+    }
+
+    #[test]
+    fn fan_editor_does_not_label_unknown_layouts_as_cpu_and_gpu() {
+        let curve = |name: &str| FanCurveProfile {
+            fan_name: name.into(),
+            pwm: [0; 8],
+            temp: [0; 8],
+            enabled: false,
+        };
+        let valid = [curve("GPU"), curve("CPU")];
+        let (cpu, gpu) = select_cpu_gpu_curves(Some(&valid)).unwrap();
+        assert_eq!(cpu.fan_name, "CPU");
+        assert_eq!(gpu.fan_name, "GPU");
+        let unknown = [curve("CPU"), curve("AUX")];
+        assert!(select_cpu_gpu_curves(Some(&unknown)).is_none());
+        let third = [curve("CPU"), curve("GPU"), curve("MID")];
+        assert!(select_cpu_gpu_curves(Some(&third)).is_none());
+    }
+
+    #[test]
+    fn late_result_for_disconnected_monitor_does_not_update_selection() {
+        let queue = HardwareQueue::new();
+        {
+            let mut cache = queue.display_cache.lock().unwrap();
+            cache.externals = vec![ExternalDisplaySnapshot {
+                id: "DP-2".into(),
+                brightness: Some(75),
+                ..Default::default()
+            }];
+            cache.selected_connector = Some("DP-2".into());
+        }
+        queue.update_cached_external(Some("DP-1"), |ext| ext.brightness = Some(20));
+        let cache = queue.display_cache.lock().unwrap();
+        assert_eq!(cache.externals[0].brightness, Some(75));
+    }
+
+    #[test]
+    fn slider_coalescing_does_not_cross_input_switch() {
+        let queue = HardwareQueue::new();
+        let brightness = |value| Action::DisplayBrightness {
+            connector: Some("DP-1".into()),
+            value,
+        };
+        queue.enqueue_action(brightness(20)).unwrap();
+        queue.enqueue_action(Action::DisplayInput {
+            connector: Some("DP-1".into()),
+            vcp: 0x11,
+        }).unwrap();
+        queue.enqueue_action(brightness(80)).unwrap();
+        let (actions, _) = queue.drain_test_state();
+        assert_eq!(actions.len(), 3);
+        assert!(matches!(actions[0], Action::DisplayBrightness { value: 20, .. }));
+        assert!(matches!(actions[1], Action::DisplayInput { .. }));
+        assert!(matches!(actions[2], Action::DisplayBrightness { value: 80, .. }));
+    }
+
+    #[test]
+    fn slider_actions_coalesce_to_latest_value_per_target() {
+        let queue = HardwareQueue::new();
+        queue
+            .enqueue_action(Action::DisplayBrightness {
+                connector: Some("HDMI-A-1".into()),
+                value: 20,
+            })
+            .unwrap();
+        queue
+            .enqueue_action(Action::DisplayBrightness {
+                connector: Some("DP-1".into()),
+                value: 45,
+            })
+            .unwrap();
+        queue
+            .enqueue_action(Action::DisplayBrightness {
+                connector: Some("HDMI-A-1".into()),
+                value: 80,
+            })
+            .unwrap();
+        queue
+            .enqueue_action(Action::BuiltinBrightness(30))
+            .unwrap();
+        queue
+            .enqueue_action(Action::BuiltinBrightness(65))
+            .unwrap();
+
+        let (actions, _) = queue.drain_test_state();
+        assert_eq!(actions.len(), 4);
+        match &actions[0] {
+            Action::DisplayBrightness { connector, value } => {
+                assert_eq!(connector.as_deref(), Some("HDMI-A-1"));
+                assert_eq!(*value, 20);
+            }
+            _ => panic!("expected HDMI-A-1 display brightness"),
+        }
+        match &actions[1] {
+            Action::DisplayBrightness { connector, value } => {
+                assert_eq!(connector.as_deref(), Some("DP-1"));
+                assert_eq!(*value, 45);
+            }
+            _ => panic!("expected DP-1 display brightness"),
+        }
+        assert!(matches!(&actions[2], Action::DisplayBrightness { value: 80, .. }));
+        assert!(matches!(actions[3], Action::BuiltinBrightness(65)));
+    }
+
+    #[test]
+    fn ddc_permission_hint_and_status_summary_reflect_access_state() {
+        let mut cache = DisplaySelectionState {
+            topology_backend: "kscreen",
+            ddc_polled: true,
+            externals: vec![ExternalDisplaySnapshot {
+                id: "DP-1".into(),
+                name: "Dell U2723QE".into(),
+                ddc_available: false,
+                ddc_status: Some(DdcAccessStatus::PermissionDenied {
+                    dev_path: "/dev/i2c-5".into(),
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(format_status_summary(&cache), "KScreen · DDC unavailable");
+        let hint = format_ddc_permission_hint(&cache);
+        assert!(hint.contains("Dell U2723QE"));
+        assert!(hint.contains("60-ddcci-linux-i2c.rules"));
+
+        cache.externals[0].ddc_available = true;
+        cache.externals[0].ddc_status = Some(DdcAccessStatus::Available { bus: 5, edid: None });
+        assert_eq!(format_status_summary(&cache), "KScreen · 1/1 DDC");
+        cache.topology_backend = "GNOME Mutter";
+        assert_eq!(format_status_summary(&cache), "Mutter · 1/1 DDC");
+        assert!(format_ddc_permission_hint(&cache).is_empty());
     }
 }

@@ -1,8 +1,11 @@
+use std::collections::HashMap;
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CliCommand {
@@ -11,7 +14,21 @@ pub enum CliCommand {
     Toggle,
     CycleProfile,
     StepMonitorBrightness(i32),
+    StepLaptopBrightness(i32),
+    SetMonitorInput(u16),
+    ListDisplays,
+    Diagnose,
     Help,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct AppSettings {
+    #[serde(default)]
+    pub auto_refresh: bool,
+    #[serde(default)]
+    pub linked_brightness: bool,
+    #[serde(default)]
+    pub ddc_min_floor: HashMap<String, i32>,
 }
 
 pub fn parse_cli_args<I, S>(args: I) -> Result<CliCommand, String>
@@ -29,15 +46,33 @@ where
         "--minimized" => CliCommand::Minimized,
         "--toggle" => CliCommand::Toggle,
         "--cycle-profile" => CliCommand::CycleProfile,
+        "--list-displays" => CliCommand::ListDisplays,
+        "--diagnose" => CliCommand::Diagnose,
         "--step-monitor-brightness" => {
             let val = iter
                 .next()
                 .ok_or_else(|| "Missing percentage delta for --step-monitor-brightness".to_string())?;
-            parse_step_delta(&val.as_ref().to_string_lossy())?
+            CliCommand::StepMonitorBrightness(parse_step_delta(&val.as_ref().to_string_lossy())?)
+        }
+        "--step-laptop-brightness" => {
+            let val = iter
+                .next()
+                .ok_or_else(|| "Missing percentage delta for --step-laptop-brightness".to_string())?;
+            CliCommand::StepLaptopBrightness(parse_step_delta(&val.as_ref().to_string_lossy())?)
+        }
+        "--set-monitor-input" => {
+            let val = iter
+                .next()
+                .ok_or_else(|| "Missing MCCS input code (e.g. 0x11) for --set-monitor-input".to_string())?;
+            CliCommand::SetMonitorInput(parse_hex_or_dec_u16(&val.as_ref().to_string_lossy())?)
         }
         other => {
             if let Some(raw) = other.strip_prefix("--step-monitor-brightness=") {
-                parse_step_delta(raw)?
+                CliCommand::StepMonitorBrightness(parse_step_delta(raw)?)
+            } else if let Some(raw) = other.strip_prefix("--step-laptop-brightness=") {
+                CliCommand::StepLaptopBrightness(parse_step_delta(raw)?)
+            } else if let Some(raw) = other.strip_prefix("--set-monitor-input=") {
+                CliCommand::SetMonitorInput(parse_hex_or_dec_u16(raw)?)
             } else {
                 return Err(format!("Unknown argument: {other}"));
             }
@@ -49,7 +84,7 @@ where
     Ok(command)
 }
 
-fn parse_step_delta(raw: &str) -> Result<CliCommand, String> {
+fn parse_step_delta(raw: &str) -> Result<i32, String> {
     let parsed = raw
         .trim()
         .parse::<i32>()
@@ -57,7 +92,19 @@ fn parse_step_delta(raw: &str) -> Result<CliCommand, String> {
     if !(-100..=100).contains(&parsed) {
         return Err(format!("Brightness step {parsed} must be between -100 and 100"));
     }
-    Ok(CliCommand::StepMonitorBrightness(parsed))
+    Ok(parsed)
+}
+
+fn parse_hex_or_dec_u16(raw: &str) -> Result<u16, String> {
+    let trimmed = raw.trim();
+    if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+        u16::from_str_radix(hex, 16)
+            .map_err(|_| format!("Invalid hex code `{raw}`"))
+    } else {
+        trimmed
+            .parse::<u16>()
+            .map_err(|_| format!("Invalid input code `{raw}`"))
+    }
 }
 
 pub fn parse_charge_limit(text: &str) -> Option<u8> {
@@ -99,7 +146,7 @@ pub fn aura_name(id: u32) -> String {
     .into()
 }
 
-pub fn auto_refresh_path() -> io::Result<PathBuf> {
+pub fn config_dir() -> io::Result<PathBuf> {
     let config = env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
@@ -109,14 +156,54 @@ pub fn auto_refresh_path() -> io::Result<PathBuf> {
                 .filter(|path| path.is_absolute())
                 .map(|path| path.join(".config"))
         })
-        .ok_or_else(|| io::Error::other("Could not locate your desktop configuration directory"))?;
-    Ok(config.join("tuf-helper/auto_refresh"))
+        .ok_or_else(|| io::Error::other("Could not locate desktop configuration directory"))?;
+    Ok(config.join("tuf-helper"))
 }
 
-pub fn load_auto_refresh() -> bool {
-    auto_refresh_path()
-        .map(|path| load_auto_refresh_from(&path))
-        .unwrap_or(false)
+pub fn auto_refresh_path() -> io::Result<PathBuf> {
+    Ok(config_dir()?.join("auto_refresh"))
+}
+
+pub fn settings_path() -> io::Result<PathBuf> {
+    Ok(config_dir()?.join("config.json"))
+}
+
+pub fn load_settings() -> AppSettings {
+    let legacy = auto_refresh_path()
+        .ok()
+        .is_some_and(|p| load_auto_refresh_from(&p));
+    let mut settings = settings_path()
+        .ok()
+        .and_then(|p| load_settings_from(&p))
+        .unwrap_or_default();
+    if !settings_path().ok().is_some_and(|p| p.exists()) {
+        settings.auto_refresh = legacy;
+    }
+    settings
+}
+
+pub fn load_settings_from(path: &Path) -> Option<AppSettings> {
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str::<AppSettings>(&raw).ok()
+}
+
+pub fn save_settings(settings: &AppSettings) -> io::Result<()> {
+    let path = settings_path()?;
+    save_settings_to(&path, settings)?;
+    let _ = save_auto_refresh_to(&auto_refresh_path()?, settings.auto_refresh);
+    Ok(())
+}
+
+pub fn save_settings_to(path: &Path, settings: &AppSettings) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("Invalid settings path"))?;
+    fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer_pretty(&mut tmp, settings).map_err(io::Error::other)?;
+    writeln!(tmp)?;
+    tmp.persist(path)?;
+    Ok(())
 }
 
 fn load_auto_refresh_from(path: &Path) -> bool {
@@ -124,8 +211,9 @@ fn load_auto_refresh_from(path: &Path) -> bool {
 }
 
 pub fn save_auto_refresh(enabled: bool) -> io::Result<()> {
-    let path = auto_refresh_path()?;
-    save_auto_refresh_to(&path, enabled)
+    let mut s = load_settings();
+    s.auto_refresh = enabled;
+    save_settings(&s)
 }
 
 fn save_auto_refresh_to(path: &Path, enabled: bool) -> io::Result<()> {
@@ -137,6 +225,42 @@ fn save_auto_refresh_to(path: &Path, enabled: bool) -> io::Result<()> {
     writeln!(tmp, "{}", if enabled { "1" } else { "0" })?;
     tmp.persist(path)?;
     Ok(())
+}
+
+/// Remaps normalized UI `0..=100%` onto an optional hardware minimum DDC floor (`0..=80%`).
+pub fn ui_brightness_to_ddc(ui_pct: i32, min_floor: i32) -> i32 {
+    let floor = min_floor.clamp(0, 80);
+    let ui = ui_pct.clamp(0, 100);
+    if floor == 0 {
+        return ui;
+    }
+    let span = 100 - floor;
+    floor + ((f64::from(ui) * f64::from(span)) / 100.0).round() as i32
+}
+
+/// Inverse of [`ui_brightness_to_ddc`] for displaying calibrated DDC values back as `0..=100%`.
+pub fn ddc_to_ui_brightness(hw_pct: i32, min_floor: i32) -> i32 {
+    let floor = min_floor.clamp(0, 80);
+    if floor == 0 {
+        return hw_pct.clamp(0, 100);
+    }
+    let hw = hw_pct.clamp(0, 100);
+    if hw <= floor {
+        return 0;
+    }
+    let span = 100 - floor;
+    ((f64::from(hw - floor) * 100.0) / f64::from(span))
+        .round()
+        .clamp(0.0, 100.0) as i32
+}
+
+/// Stable settings map key identifying an external monitor across port changes when EDID is known.
+pub fn monitor_settings_key(vendor: &str, model: &str, serial: &str, connector: &str) -> String {
+    if vendor.is_empty() && model.is_empty() && serial.is_empty() {
+        connector.to_string()
+    } else {
+        format!("{vendor}:{model}:{serial}")
+    }
 }
 
 pub fn pwm_to_percent(pwm: u8) -> i32 {
@@ -207,12 +331,24 @@ mod tests {
             CliCommand::CycleProfile
         );
         assert_eq!(
+            parse_cli_args(["tuf-gui", "--list-displays"]).unwrap(),
+            CliCommand::ListDisplays
+        );
+        assert_eq!(
+            parse_cli_args(["tuf-gui", "--diagnose"]).unwrap(),
+            CliCommand::Diagnose
+        );
+        assert_eq!(
             parse_cli_args(["tuf-gui", "--step-monitor-brightness", "+10"]).unwrap(),
             CliCommand::StepMonitorBrightness(10)
         );
         assert_eq!(
-            parse_cli_args(["tuf-gui", "--step-monitor-brightness=-15"]).unwrap(),
-            CliCommand::StepMonitorBrightness(-15)
+            parse_cli_args(["tuf-gui", "--step-laptop-brightness=-15"]).unwrap(),
+            CliCommand::StepLaptopBrightness(-15)
+        );
+        assert_eq!(
+            parse_cli_args(["tuf-gui", "--set-monitor-input", "0x11"]).unwrap(),
+            CliCommand::SetMonitorInput(0x11)
         );
         assert!(parse_cli_args(["tuf-gui", "--step-monitor-brightness", "150"]).is_err());
         assert!(parse_cli_args(["tuf-gui", "--unknown"]).is_err());
@@ -244,16 +380,33 @@ mod tests {
     }
 
     #[test]
-    fn auto_refresh_persists_atomically_and_defaults_false() {
+    fn settings_and_auto_refresh_persist_atomically() {
         let dir = tempdir().unwrap();
-        let path = dir.path().join("tuf-helper/auto_refresh");
-        assert!(!load_auto_refresh_from(&path));
+        let legacy = dir.path().join("tuf-helper/auto_refresh");
+        assert!(!load_auto_refresh_from(&legacy));
+        save_auto_refresh_to(&legacy, true).unwrap();
+        assert!(load_auto_refresh_from(&legacy));
 
-        save_auto_refresh_to(&path, true).unwrap();
-        assert!(load_auto_refresh_from(&path));
-
-        save_auto_refresh_to(&path, false).unwrap();
-        assert!(!load_auto_refresh_from(&path));
+        let json_path = dir.path().join("tuf-helper/config.json");
+        let cfg = AppSettings {
+            auto_refresh: true,
+            linked_brightness: true,
+            ddc_min_floor: HashMap::from([("HDMI-1".into(), 20)]),
+        };
+        save_settings_to(&json_path, &cfg).unwrap();
+        assert_eq!(load_settings_from(&json_path), Some(cfg));
+        assert_eq!(ui_brightness_to_ddc(0, 20), 20);
+        assert_eq!(ui_brightness_to_ddc(50, 20), 60);
+        assert_eq!(ui_brightness_to_ddc(100, 20), 100);
+        assert_eq!(ddc_to_ui_brightness(20, 20), 0);
+        assert_eq!(ddc_to_ui_brightness(60, 20), 50);
+        assert_eq!(ddc_to_ui_brightness(100, 20), 100);
+        assert_eq!(ddc_to_ui_brightness(10, 20), 0);
+        assert_eq!(
+            monitor_settings_key("LG", "27GL850", "123", "HDMI-A-1"),
+            "LG:27GL850:123"
+        );
+        assert_eq!(monitor_settings_key("", "", "", "DP-1"), "DP-1");
     }
 
     #[test]

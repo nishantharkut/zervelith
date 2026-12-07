@@ -22,14 +22,19 @@ impl HwmonScanner {
         let Ok(entries) = fs::read_dir(&self.root) else {
             return sensors;
         };
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+
         let mut amd_gpus = 0;
-        for entry in entries.flatten() {
-            let path = entry.path();
+        let mut generic_fan1: Option<u32> = None;
+        let mut generic_fan2: Option<u32> = None;
+
+        for path in paths {
             let Ok(name) = fs::read_to_string(path.join("name")) else {
                 continue;
             };
             match name.trim() {
-                "k10temp" | "coretemp" if sensors.cpu_temp.is_none() => {
+                "k10temp" | "zenpower" | "coretemp" if sensors.cpu_temp.is_none() => {
                     sensors.cpu_temp = read_temp(&path, "temp1_input");
                     sensors.cpu_critical_temp =
                         read_temp(&path, "temp1_crit").filter(|value| *value > 0.0);
@@ -59,8 +64,34 @@ impl HwmonScanner {
                         }
                     }
                 }
+                "thinkpad" | "dell_smm" => {
+                    if sensors.cpu_temp.is_none() {
+                        sensors.cpu_temp = read_temp(&path, "temp1_input");
+                    }
+                    if sensors.cpu_fan_rpm.is_none() {
+                        sensors.cpu_fan_rpm = read_number(&path, "fan1_input");
+                    }
+                    if sensors.gpu_fan_rpm.is_none() {
+                        sensors.gpu_fan_rpm = read_number(&path, "fan2_input");
+                    }
+                }
+                chip if chip.starts_with("nct") || chip.starts_with("it87") => {
+                    if generic_fan1.is_none() {
+                        generic_fan1 = read_number(&path, "fan1_input");
+                    }
+                    if generic_fan2.is_none() {
+                        generic_fan2 = read_number(&path, "fan2_input");
+                    }
+                }
                 _ => {}
             }
+        }
+
+        if sensors.cpu_fan_rpm.is_none() {
+            sensors.cpu_fan_rpm = generic_fan1;
+        }
+        if sensors.gpu_fan_rpm.is_none() {
+            sensors.gpu_fan_rpm = generic_fan2;
         }
         sensors
     }

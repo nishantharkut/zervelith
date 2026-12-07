@@ -1,0 +1,875 @@
+import { ComboBox } from "std-widgets.slint";
+import {
+    ActionRow, ControlBlock, PreferencesCard, PreferencesGroupTitle, Reading, RowDivider,
+    SegmentButton, ToggleSwitch, ValueBadge, Yaru, YaruSlider
+} from "../components.slint";
+
+export component DisplayTab inherits VerticalLayout {
+    in property <bool> builtin_available;
+    in property <string> builtin_name;
+    in property <int> builtin_brightness;
+    in property <int> builtin_refresh_current;
+    in property <int> builtin_refresh_low;
+    in property <int> builtin_refresh_high;
+    in property <bool> overdrive_available;
+    in property <bool> overdrive;
+    in property <bool> auto_refresh_enabled;
+    in property <bool> linked_brightness;
+    in property <int> ddc_min_floor;
+    in property <string> topology_backend_label;
+    in property <bool> refresh_switch_supported;
+    in property <bool> rotation_supported;
+    in property <string> ddc_permission_hint;
+
+    in property <bool> display_is_external;
+    in property <string> display_name;
+    in property <bool> display_mirrored;
+    in property <bool> display_ddc_available;
+    in property <bool> display_ddc_audio;
+    in property <int> display_brightness;
+    in property <int> refresh_current;
+    in property <int> refresh_low;
+    in property <int> refresh_mid;
+    in property <int> refresh_high;
+    in property <int> display_contrast;
+    in property <int> display_color_preset;
+    in property <int> display_rgb_r;
+    in property <int> display_rgb_g;
+    in property <int> display_rgb_b;
+    in property <int> display_volume;
+    in property <bool> display_muted;
+    in property <int> external_display_count;
+    in property <int> selected_external_index;
+    in property <string> selected_external_connector;
+    in property <[string]> external_display_names;
+    in property <[int]> display_preset_codes;
+    in property <[string]> display_preset_labels;
+    in property <int> display_color_preset_raw;
+    in property <[int]> display_input_codes;
+    in property <[string]> display_input_labels;
+    in property <int> display_input_current;
+    in property <[int]> display_scaling_codes;
+    in property <[string]> display_scaling_labels;
+    in property <int> display_scaling_current;
+    in property <bool> busy;
+
+    callback apply_builtin_brightness(int);
+    callback apply_builtin_refresh(int);
+    callback apply_brightness(int);
+    callback apply_refresh(int);
+    callback auto_refresh_toggled(bool);
+    callback overdrive_changed(bool);
+    callback linked_brightness_toggled(bool);
+    callback apply_linked_brightness(int);
+    callback ddc_min_floor_changed(int);
+    callback external_display_selected(int);
+    callback display_contrast_changed(int);
+    callback display_color_preset_changed(int);
+    callback display_color_preset_raw_changed(int);
+    callback display_rgb_changed(int, int, int);
+    callback display_input_changed(int);
+    callback display_scaling_changed(int);
+    callback display_volume_changed(int);
+    callback display_mute_toggled(bool);
+    callback display_sleep_requested();
+    callback display_orientation_changed(int);
+
+    private property <bool> sleep_armed: false;
+    private property <bool> input_armed: false;
+    private property <int> pending_input_code: -1;
+    private property <string> pending_input_label;
+    private property <int> ext_combo_idx: max(0, root.selected_external_index);
+    private property <int> input_combo_idx: max(0, root.find_code_index(root.display_input_codes, root.display_input_current));
+    private property <int> scaling_combo_idx: max(0, root.find_code_index(root.display_scaling_codes, root.display_scaling_current));
+    private property <float> builtin_bri_draft: max(5, root.builtin_brightness);
+    private property <float> linked_bri_draft: max(5, root.builtin_brightness);
+    private property <float> display_vol_draft: root.display_volume;
+    private property <float> display_bri_draft: max(0, root.display_brightness);
+    private property <float> contrast_draft: max(0, min(100, root.display_contrast));
+    private property <float> rgb_r_draft: max(0, min(100, root.display_rgb_r));
+    private property <float> rgb_g_draft: max(0, min(100, root.display_rgb_g));
+    private property <float> rgb_b_draft: max(0, min(100, root.display_rgb_b));
+
+    public function disarm() {
+        root.sleep_armed = false;
+        root.input_armed = false;
+    }
+
+    pure function find_code_index(codes: [int], target: int) -> int {
+        if 0 < codes.length && codes[0] == target { return 0; }
+        if 1 < codes.length && codes[1] == target { return 1; }
+        if 2 < codes.length && codes[2] == target { return 2; }
+        if 3 < codes.length && codes[3] == target { return 3; }
+        if 4 < codes.length && codes[4] == target { return 4; }
+        if 5 < codes.length && codes[5] == target { return 5; }
+        if 6 < codes.length && codes[6] == target { return 6; }
+        if 7 < codes.length && codes[7] == target { return 7; }
+        if 8 < codes.length && codes[8] == target { return 8; }
+        if 9 < codes.length && codes[9] == target { return 9; }
+        if 10 < codes.length && codes[10] == target { return 10; }
+        if 11 < codes.length && codes[11] == target { return 11; }
+        if 12 < codes.length && codes[12] == target { return 12; }
+        if 13 < codes.length && codes[13] == target { return 13; }
+        if 14 < codes.length && codes[14] == target { return 14; }
+        if 15 < codes.length && codes[15] == target { return 15; }
+        return -1;
+    }
+
+    pure function label_for_code(codes: [int], labels: [string], current: int, fallback: string) -> string {
+        let idx = root.find_code_index(codes, current);
+        if idx >= 0 && idx < labels.length {
+            return labels[idx];
+        }
+        return fallback;
+    }
+
+    changed selected_external_index => {
+        root.ext_combo_idx = max(0, root.selected_external_index);
+        root.input_armed = false;
+    }
+    changed display_input_current => {
+        root.input_combo_idx = max(0, root.find_code_index(root.display_input_codes, root.display_input_current));
+        root.input_armed = false;
+    }
+    changed display_input_codes => {
+        root.input_combo_idx = max(0, root.find_code_index(root.display_input_codes, root.display_input_current));
+        root.input_armed = false;
+    }
+    changed display_scaling_current => {
+        root.scaling_combo_idx = max(0, root.find_code_index(root.display_scaling_codes, root.display_scaling_current));
+    }
+    changed display_scaling_codes => {
+        root.scaling_combo_idx = max(0, root.find_code_index(root.display_scaling_codes, root.display_scaling_current));
+    }
+    changed builtin_brightness => {
+        if root.builtin_brightness >= 0 {
+            root.builtin_bri_draft = max(5, min(100, root.builtin_brightness));
+            root.linked_bri_draft = root.builtin_bri_draft;
+        }
+    }
+    changed display_volume => { root.display_vol_draft = root.display_volume; }
+    changed display_brightness => {
+        if root.display_brightness >= 0 {
+            root.display_bri_draft = max(0, min(100, root.display_brightness));
+        }
+    }
+    changed display_contrast => { root.contrast_draft = max(0, min(100, root.display_contrast)); }
+    changed display_rgb_r => { root.rgb_r_draft = max(0, min(100, root.display_rgb_r)); }
+    changed display_rgb_g => { root.rgb_g_draft = max(0, min(100, root.display_rgb_g)); }
+    changed display_rgb_b => { root.rgb_b_draft = max(0, min(100, root.display_rgb_b)); }
+
+    Timer {
+        interval: 4s;
+        running: root.sleep_armed;
+        triggered => { root.sleep_armed = false; }
+    }
+
+    Timer {
+        interval: 4s;
+        running: root.input_armed;
+        triggered => { root.input_armed = false; }
+    }
+
+    spacing: 18px;
+    alignment: start;
+
+    // 1. BUILT-IN LAPTOP PANEL & LINKED BRIGHTNESS
+    if root.builtin_available || root.overdrive_available : VerticalLayout {
+        spacing: 4px;
+        PreferencesGroupTitle {
+            text: "Laptop Display (" + root.builtin_name + ")";
+            description: root.topology_backend_label + (root.overdrive_available
+                ? " backlight, refresh rate, and overdrive"
+                : " backlight and refresh rate control");
+        }
+        PreferencesCard {
+            if !root.builtin_available && !root.overdrive_available : Reading {
+                label: "Internal Panel";
+                subtitle: "Laptop display is inactive or lid is closed";
+                value: "Inactive";
+            }
+            if root.builtin_available : VerticalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                padding-top: 12px;
+                padding-bottom: 12px;
+                spacing: 10px;
+                HorizontalLayout {
+                    alignment: space-between;
+                    Text { text: "Laptop Panel Brightness"; color: Yaru.text; font-size: 13px; font-weight: 500; }
+                    ValueBadge { text: root.builtin_brightness >= 0 ? round(root.builtin_bri_draft) + "%" : "Unavailable"; }
+                }
+                if root.builtin_brightness >= 0 : YaruSlider {
+                    minimum: 5;
+                    maximum: 100;
+                    step: 1;
+                    enabled: !root.busy;
+                    value <=> root.builtin_bri_draft;
+                    accessible-label-text: "Laptop screen brightness";
+                    released(v) => { root.apply_builtin_brightness(round(v)); }
+                }
+                if root.builtin_brightness >= 0 : HorizontalLayout {
+                    spacing: 8px;
+                    for pct in [25, 50, 75, 100] : SegmentButton {
+                        horizontal-stretch: 1;
+                        compact: true;
+                        text: pct + "%";
+                        active: root.builtin_brightness == pct;
+                        available: !root.busy;
+                        clicked => { root.apply_builtin_brightness(pct); }
+                    }
+                }
+            }
+            if root.builtin_available && root.display_is_external && root.display_ddc_available : RowDivider {}
+            if root.builtin_available && root.display_is_external && root.display_ddc_available : ActionRow {
+                title: "Link Laptop & External Brightness";
+                subtitle: "Scale laptop panel and all DDC/CI external monitors together";
+                ToggleSwitch {
+                    label: "Link brightness across displays";
+                    checked: root.linked_brightness;
+                    available: !root.busy;
+                    toggled => { root.linked_brightness_toggled(!root.linked_brightness); }
+                }
+            }
+            if root.builtin_available && root.display_is_external && root.display_ddc_available && root.linked_brightness : VerticalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                padding-top: 4px;
+                padding-bottom: 12px;
+                spacing: 8px;
+                HorizontalLayout {
+                    alignment: space-between;
+                    Text { text: "All Displays Brightness"; color: Yaru.text; font-size: 12.5px; font-weight: 500; }
+                    ValueBadge { text: round(root.linked_bri_draft) + "%"; }
+                }
+                YaruSlider {
+                    minimum: 5;
+                    maximum: 100;
+                    step: 1;
+                    enabled: !root.busy;
+                    value <=> root.linked_bri_draft;
+                    accessible-label-text: "Linked brightness across all displays";
+                    released(v) => { root.apply_linked_brightness(round(v)); }
+                }
+            }
+            if root.builtin_available && root.refresh_switch_supported && root.builtin_refresh_low > 0 : RowDivider {}
+            if root.builtin_available && root.refresh_switch_supported && root.builtin_refresh_low > 0 : ControlBlock {
+                title: "Laptop Refresh Rate";
+                detail: root.display_mirrored ? "Mirrored" : (root.builtin_refresh_current >= 0 ? root.builtin_refresh_current + " Hz" : "Unavailable");
+                for hz in [root.builtin_refresh_low, root.builtin_refresh_high] : SegmentButton {
+                    horizontal-stretch: 1;
+                    text: hz + " Hz";
+                    active: hz == root.builtin_refresh_current;
+                    available: !root.busy && !root.display_mirrored && hz != root.builtin_refresh_current;
+                    clicked => { root.apply_builtin_refresh(hz); }
+                }
+            }
+            if root.builtin_available && root.refresh_switch_supported && root.builtin_refresh_low > 0 : RowDivider {}
+            if root.builtin_available && root.refresh_switch_supported && root.builtin_refresh_low > 0 : ActionRow {
+                title: "Auto Refresh Rate (AC / Battery)";
+                subtitle: "Use " + root.builtin_refresh_high + " Hz on AC power and " + root.builtin_refresh_low + " Hz on battery";
+                ToggleSwitch {
+                    label: "Auto refresh rate on AC and battery";
+                    checked: root.auto_refresh_enabled;
+                    available: !root.busy;
+                    toggled => { root.auto_refresh_toggled(!root.auto_refresh_enabled); }
+                }
+            }
+            if root.builtin_available && root.display_mirrored : RowDivider {}
+            if root.builtin_available && root.display_mirrored : Reading {
+                label: "Mirror Mode Active";
+                subtitle: "Switch to Join Displays in system settings for independent refresh rates";
+                value: "Locked";
+            }
+            if root.overdrive_available && root.builtin_available : RowDivider {}
+            if root.overdrive_available : ActionRow {
+                title: "Internal Panel Overdrive";
+                subtitle: "Improves pixel transition time on laptop display";
+                ToggleSwitch {
+                    label: "Panel overdrive";
+                    checked: root.overdrive;
+                    available: root.overdrive_available && !root.busy;
+                    toggled => { root.overdrive_changed(!root.overdrive); }
+                }
+            }
+        }
+    }
+
+    // 2. EXTERNAL MONITOR HARDWARE CONTROLS
+    if root.display_is_external : VerticalLayout {
+        spacing: 4px;
+        PreferencesGroupTitle {
+            text: "External Monitor (" + root.display_name + ")";
+            description: "VESA DDC/CI luminance, contrast, input, scaling, and refresh rate";
+        }
+        PreferencesCard {
+            if !root.display_ddc_available && root.ddc_permission_hint != "" : VerticalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                padding-top: 12px;
+                padding-bottom: 12px;
+                spacing: 4px;
+                Rectangle {
+                    border-radius: 8px;
+                    background: Yaru.error-bg;
+                    border-width: 1px;
+                    border-color: Yaru.error-border;
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 3px;
+                        Text {
+                            text: "DDC/CI Access Needs Setup";
+                            color: Yaru.error-text;
+                            font-size: 12px;
+                            font-weight: 700;
+                        }
+                        Text {
+                            text: root.ddc_permission_hint;
+                            color: Yaru.error-text;
+                            font-size: 11.5px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+            if !root.display_ddc_available && root.ddc_permission_hint != "" : RowDivider {}
+            if root.external_display_count > 1 : ControlBlock {
+                title: "Target External Monitor";
+                subtitle: root.selected_external_connector != ""
+                    ? "Connector: " + root.selected_external_connector
+                    : "Choose which external monitor to configure";
+                detail: (root.selected_external_index + 1) + " / " + root.external_display_count;
+                ext_picker := ComboBox {
+                    horizontal-stretch: 1;
+                    model: root.external_display_names;
+                    current-index <=> root.ext_combo_idx;
+                    enabled: !root.busy && root.external_display_names.length > 0;
+                    accessible-label: "Select external monitor";
+                    selected => {
+                        if self.current-index >= 0 && self.current-index != root.selected_external_index {
+                            root.input_armed = false;
+                            root.external_display_selected(self.current-index);
+                        }
+                    }
+                }
+            }
+            if root.external_display_count > 1 : RowDivider {}
+            Reading {
+                label: "Connected Output";
+                subtitle: root.display_ddc_available ? "VESA DDC/CI hardware channel online" : "DDC/CI unavailable — check setup banner or monitor OSD";
+                value: root.display_name;
+            }
+            if root.refresh_switch_supported && root.refresh_low > 0 : RowDivider {}
+            if root.refresh_switch_supported && root.refresh_low > 0 : ControlBlock {
+                title: "Monitor Refresh Rate";
+                detail: root.display_mirrored ? "Mirrored" : (root.refresh_current >= 0 ? root.refresh_current + " Hz" : "Unavailable");
+                if root.refresh_mid > 0 : HorizontalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 8px;
+                    for hz in [root.refresh_low, root.refresh_mid, root.refresh_high] : SegmentButton {
+                        horizontal-stretch: 1;
+                        text: hz + " Hz";
+                        active: hz == root.refresh_current;
+                        available: !root.busy && !root.display_mirrored && hz != root.refresh_current;
+                        clicked => { root.apply_refresh(hz); }
+                    }
+                }
+                if root.refresh_mid <= 0 : HorizontalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 8px;
+                    for hz in [root.refresh_low, root.refresh_high] : SegmentButton {
+                        horizontal-stretch: 1;
+                        text: hz + " Hz";
+                        active: hz == root.refresh_current;
+                        available: !root.busy && !root.display_mirrored && hz != root.refresh_current;
+                        clicked => { root.apply_refresh(hz); }
+                    }
+                }
+            }
+            RowDivider {}
+            VerticalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                padding-top: 12px;
+                padding-bottom: 12px;
+                spacing: 10px;
+                HorizontalLayout {
+                    alignment: space-between;
+                    spacing: 12px;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.ddc_min_floor > 0
+                            ? "Monitor Brightness (min " + root.ddc_min_floor + "% floor)"
+                            : "Monitor Backlight Brightness";
+                        color: Yaru.text;
+                        font-size: 13px;
+                        font-weight: 500;
+                        wrap: word-wrap;
+                    }
+                    ValueBadge { text: (root.display_ddc_available && root.display_brightness >= 0) ? round(root.display_bri_draft) + "%" : "Unavailable"; }
+                }
+                if root.display_ddc_available && root.display_brightness >= 0 : YaruSlider {
+                    minimum: 0;
+                    maximum: 100;
+                    step: 1;
+                    enabled: !root.busy;
+                    value <=> root.display_bri_draft;
+                    accessible-label-text: "Monitor hardware brightness";
+                    released(v) => { root.apply_brightness(round(v)); }
+                }
+                if root.display_ddc_available && root.display_brightness >= 0 : HorizontalLayout {
+                    spacing: 8px;
+                    for pct in [25, 50, 75, 100] : SegmentButton {
+                        horizontal-stretch: 1;
+                        compact: true;
+                        text: pct + "%";
+                        active: root.display_brightness == pct;
+                        available: !root.busy;
+                        clicked => { root.apply_brightness(pct); }
+                    }
+                }
+                if root.display_ddc_available && root.display_brightness >= 0 : ControlBlock {
+                    title: "Hardware Minimum Floor";
+                    subtitle: "Keep 0% above black on overly bright or dim panels";
+                    detail: root.ddc_min_floor + "%";
+                    for fl in [0, 10, 20, 30] : SegmentButton {
+                        horizontal-stretch: 1;
+                        compact: true;
+                        text: fl == 0 ? "0%" : fl + "%";
+                        active: root.ddc_min_floor == fl;
+                        available: !root.busy;
+                        clicked => { root.ddc_min_floor_changed(fl); }
+                    }
+                }
+                if !root.display_ddc_available || root.display_brightness < 0 : Text {
+                    text: "DDC/CI brightness register unreachable on I2C bus";
+                    color: Yaru.text-dim;
+                    font-size: 11.5px;
+                    wrap: word-wrap;
+                }
+            }
+            if root.display_ddc_available : RowDivider {}
+            if root.display_ddc_available : VerticalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                padding-top: 12px;
+                padding-bottom: 12px;
+                spacing: 10px;
+                HorizontalLayout {
+                    alignment: space-between;
+                    spacing: 12px;
+                    Text { horizontal-stretch: 1; text: "Panel Contrast"; color: Yaru.text; font-size: 13px; font-weight: 500; wrap: word-wrap; }
+                    ValueBadge { text: round(root.contrast_draft) + "%"; }
+                }
+                YaruSlider {
+                    minimum: 0;
+                    maximum: 100;
+                    step: 1;
+                    enabled: !root.busy;
+                    value <=> root.contrast_draft;
+                    accessible-label-text: "Monitor hardware contrast";
+                    released(v) => { root.display_contrast_changed(round(v)); }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    for c in [
+                        { label: "Soft (50%)", val: 50 },
+                        { label: "Balanced (75%)", val: 75 },
+                        { label: "Full (100%)", val: 100 }
+                    ] : SegmentButton {
+                        horizontal-stretch: 1;
+                        compact: true;
+                        text: c.label;
+                        active: root.display_contrast == c.val;
+                        available: !root.busy;
+                        clicked => { root.display_contrast_changed(c.val); }
+                    }
+                }
+            }
+            if root.display_ddc_available && root.display_input_codes.length > 0 : RowDivider {}
+            if root.display_ddc_available && root.display_input_codes.length > 0 : ControlBlock {
+                title: "Input Source (VCP 0x60)";
+                subtitle: root.input_armed
+                    ? "Click Confirm Switch within 4s to switch to " + root.pending_input_label
+                    : "Two-step confirmation prevents accidental display blackouts";
+                detail: root.display_input_current >= 0
+                    ? root.label_for_code(root.display_input_codes, root.display_input_labels, root.display_input_current, "Input " + root.display_input_current)
+                    : "Unknown";
+                input_picker := ComboBox {
+                    horizontal-stretch: 1;
+                    model: root.display_input_labels;
+                    current-index <=> root.input_combo_idx;
+                    enabled: !root.busy && root.display_input_labels.length > 0;
+                    accessible-label: "Choose monitor input source";
+                    selected => { root.input_armed = false; }
+                }
+                SegmentButton {
+                    compact: true;
+                    primary: root.input_armed;
+                    text: root.input_armed ? "Confirm Switch" : "Switch Input";
+                    available: !root.busy && (root.input_armed
+                        || (root.input_combo_idx >= 0
+                            && root.input_combo_idx < root.display_input_codes.length
+                            && root.display_input_codes[root.input_combo_idx] != root.display_input_current));
+                    clicked => {
+                        if root.input_armed {
+                            let code = root.pending_input_code;
+                            root.input_armed = false;
+                            root.display_input_changed(code);
+                        } else if root.input_combo_idx >= 0 && root.input_combo_idx < root.display_input_codes.length {
+                            root.pending_input_code = root.display_input_codes[root.input_combo_idx];
+                            root.pending_input_label = root.input_combo_idx < root.display_input_labels.length
+                                ? root.display_input_labels[root.input_combo_idx]
+                                : ("Input " + root.pending_input_code);
+                            root.input_armed = true;
+                        }
+                    }
+                }
+            }
+            if root.display_ddc_available && root.display_scaling_codes.length > 0 : RowDivider {}
+            if root.display_ddc_available && root.display_scaling_codes.length > 0 : VerticalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                padding-top: 12px;
+                padding-bottom: 14px;
+                spacing: 10px;
+                VerticalLayout {
+                    spacing: 3px;
+                    HorizontalLayout {
+                        alignment: space-between;
+                        spacing: 12px;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: "Display Scaling (VCP 0x86)";
+                            color: Yaru.text;
+                            font-size: 13px;
+                            font-weight: 500;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                        }
+                        ValueBadge {
+                            max-width: 210px;
+                            text: root.display_scaling_current >= 0
+                                ? root.label_for_code(root.display_scaling_codes, root.display_scaling_labels, root.display_scaling_current, "Mode " + root.display_scaling_current)
+                                : "Unknown";
+                        }
+                    }
+                    Text {
+                        text: "Monitor hardware aspect and scaling behavior";
+                        color: Yaru.text-dim;
+                        font-size: 11.5px;
+                        wrap: word-wrap;
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    scaling_picker := ComboBox {
+                        horizontal-stretch: 1;
+                        model: root.display_scaling_labels;
+                        current-index <=> root.scaling_combo_idx;
+                        enabled: !root.busy && root.display_scaling_labels.length > 0;
+                        accessible-label: "Choose display scaling mode";
+                    }
+                    SegmentButton {
+                        compact: true;
+                        primary: true;
+                        text: "Apply";
+                        available: !root.busy
+                            && root.scaling_combo_idx >= 0
+                            && root.scaling_combo_idx < root.display_scaling_codes.length
+                            && root.display_scaling_codes[root.scaling_combo_idx] != root.display_scaling_current;
+                        clicked => {
+                            if root.scaling_combo_idx >= 0 && root.scaling_combo_idx < root.display_scaling_codes.length {
+                                root.display_scaling_changed(root.display_scaling_codes[root.scaling_combo_idx]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. COLOR CALIBRATION & RGB GAIN (DDC/CI)
+    if root.display_is_external && root.display_ddc_available : VerticalLayout {
+        spacing: 4px;
+        PreferencesGroupTitle {
+            text: "Color Temperature & Calibration";
+            description: "Monitor hardware presets (VCP 0x14) and RGB channel gain (VCP 0x16–0x1A)";
+        }
+        PreferencesCard {
+            VerticalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                padding-top: 12px;
+                padding-bottom: 12px;
+                spacing: 10px;
+                Text { text: "Color Temperature"; color: Yaru.text; font-size: 13px; font-weight: 500; }
+                if root.display_preset_codes.length > 0 : VerticalLayout {
+                    spacing: 8px;
+                    for offset in [0, 3, 6, 9] : VerticalLayout {
+                        if offset < root.display_preset_codes.length : HorizontalLayout {
+                            spacing: 8px;
+                            if offset < root.display_preset_codes.length : SegmentButton {
+                                horizontal-stretch: 1;
+                                compact: true;
+                                text: offset < root.display_preset_labels.length
+                                    ? root.display_preset_labels[offset]
+                                    : ("Preset " + root.display_preset_codes[offset]);
+                                active: root.display_color_preset_raw == root.display_preset_codes[offset];
+                                available: !root.busy;
+                                clicked => { root.display_color_preset_raw_changed(root.display_preset_codes[offset]); }
+                            }
+                            if (offset + 1) < root.display_preset_codes.length : SegmentButton {
+                                horizontal-stretch: 1;
+                                compact: true;
+                                text: (offset + 1) < root.display_preset_labels.length
+                                    ? root.display_preset_labels[offset + 1]
+                                    : ("Preset " + root.display_preset_codes[offset + 1]);
+                                active: root.display_color_preset_raw == root.display_preset_codes[offset + 1];
+                                available: !root.busy;
+                                clicked => { root.display_color_preset_raw_changed(root.display_preset_codes[offset + 1]); }
+                            }
+                            if (offset + 2) < root.display_preset_codes.length : SegmentButton {
+                                horizontal-stretch: 1;
+                                compact: true;
+                                text: (offset + 2) < root.display_preset_labels.length
+                                    ? root.display_preset_labels[offset + 2]
+                                    : ("Preset " + root.display_preset_codes[offset + 2]);
+                                active: root.display_color_preset_raw == root.display_preset_codes[offset + 2];
+                                available: !root.busy;
+                                clicked => { root.display_color_preset_raw_changed(root.display_preset_codes[offset + 2]); }
+                            }
+                        }
+                    }
+                }
+                if root.display_preset_codes.length <= 0 : HorizontalLayout {
+                    spacing: 8px;
+                    for p in [
+                        { label: "Standard", id: 0 },
+                        { label: "6500K Warm", id: 1 },
+                        { label: "9300K Cool", id: 3 }
+                    ] : SegmentButton {
+                        horizontal-stretch: 1;
+                        compact: true;
+                        text: p.label;
+                        active: root.display_color_preset == p.id;
+                        available: !root.busy;
+                        clicked => { root.display_color_preset_changed(p.id); }
+                    }
+                }
+                if root.display_preset_codes.length <= 0 : HorizontalLayout {
+                    spacing: 8px;
+                    for p in [
+                        { label: "sRGB Reference", id: 2 },
+                        { label: "User Custom RGB", id: 4 }
+                    ] : SegmentButton {
+                        horizontal-stretch: 1;
+                        compact: true;
+                        text: p.label;
+                        active: root.display_color_preset == p.id;
+                        available: !root.busy;
+                        clicked => { root.display_color_preset_changed(p.id); }
+                    }
+                }
+            }
+            RowDivider {}
+            VerticalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                padding-top: 12px;
+                padding-bottom: 12px;
+                spacing: 10px;
+                VerticalLayout {
+                    spacing: 2px;
+                    Text { text: "RGB Channel Gain"; color: Yaru.text; font-size: 13px; font-weight: 500; }
+                    Text {
+                        text: "Automatically selects User Custom color mode when adjusted";
+                        color: Yaru.text-dim;
+                        font-size: 11.5px;
+                        wrap: word-wrap;
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: stretch;
+                    Text { text: "Red"; color: Yaru.rgb-red; font-size: 12.5px; font-weight: 600; width: 44px; vertical-alignment: center; }
+                    YaruSlider {
+                        horizontal-stretch: 1;
+                        minimum: 0;
+                        maximum: 100;
+                        step: 1;
+                        enabled: !root.busy;
+                        value <=> root.rgb_r_draft;
+                        accessible-label-text: "Red channel gain";
+                        released(v) => { root.display_rgb_changed(round(v), round(root.rgb_g_draft), round(root.rgb_b_draft)); }
+                    }
+                    ValueBadge { text: round(root.rgb_r_draft) + "%"; }
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: stretch;
+                    Text { text: "Green"; color: Yaru.rgb-green; font-size: 12.5px; font-weight: 600; width: 44px; vertical-alignment: center; }
+                    YaruSlider {
+                        horizontal-stretch: 1;
+                        minimum: 0;
+                        maximum: 100;
+                        step: 1;
+                        enabled: !root.busy;
+                        value <=> root.rgb_g_draft;
+                        accessible-label-text: "Green channel gain";
+                        released(v) => { root.display_rgb_changed(round(root.rgb_r_draft), round(v), round(root.rgb_b_draft)); }
+                    }
+                    ValueBadge { text: round(root.rgb_g_draft) + "%"; }
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: stretch;
+                    Text { text: "Blue"; color: Yaru.rgb-blue; font-size: 12.5px; font-weight: 600; width: 44px; vertical-alignment: center; }
+                    YaruSlider {
+                        horizontal-stretch: 1;
+                        minimum: 0;
+                        maximum: 100;
+                        step: 1;
+                        enabled: !root.busy;
+                        value <=> root.rgb_b_draft;
+                        accessible-label-text: "Blue channel gain";
+                        released(v) => { root.display_rgb_changed(round(root.rgb_r_draft), round(root.rgb_g_draft), round(v)); }
+                    }
+                    ValueBadge { text: round(root.rgb_b_draft) + "%"; }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    SegmentButton {
+                        horizontal-stretch: 1;
+                        compact: true;
+                        text: "Reset RGB";
+                        available: !root.busy;
+                        clicked => {
+                            root.rgb_r_draft = 100;
+                            root.rgb_g_draft = 100;
+                            root.rgb_b_draft = 100;
+                            root.display_rgb_changed(100, 100, 100);
+                        }
+                    }
+                    SegmentButton {
+                        horizontal-stretch: 1;
+                        compact: true;
+                        text: "Warm Tint";
+                        available: !root.busy;
+                        clicked => {
+                            root.rgb_r_draft = 100;
+                            root.rgb_g_draft = 90;
+                            root.rgb_b_draft = 80;
+                            root.display_rgb_changed(100, 90, 80);
+                        }
+                    }
+                    SegmentButton {
+                        horizontal-stretch: 1;
+                        compact: true;
+                        text: "Cool Tint";
+                        available: !root.busy;
+                        clicked => {
+                            root.rgb_r_draft = 85;
+                            root.rgb_g_draft = 92;
+                            root.rgb_b_draft = 100;
+                            root.display_rgb_changed(85, 92, 100);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. AUDIO, POWER & ORIENTATION
+    VerticalLayout {
+        spacing: 4px;
+        PreferencesGroupTitle {
+            text: "Audio, Power & Orientation";
+            description: "Playback volume, monitor hardware standby, and display rotation";
+        }
+        PreferencesCard {
+            VerticalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                padding-top: 12px;
+                padding-bottom: 12px;
+                spacing: 10px;
+                HorizontalLayout {
+                    alignment: space-between;
+                    Text {
+                        text: root.display_ddc_audio ? "Monitor Speaker Volume (DDC)" : "System Audio Volume (PipeWire)";
+                        color: Yaru.text;
+                        font-size: 13px;
+                        font-weight: 500;
+                    }
+                    ValueBadge { text: root.display_muted ? "Muted" : round(root.display_vol_draft) + "%"; }
+                }
+                YaruSlider {
+                    minimum: 0;
+                    maximum: 100;
+                    step: 1;
+                    enabled: !root.busy;
+                    value <=> root.display_vol_draft;
+                    accessible-label-text: "Audio output volume";
+                    released(v) => { root.display_volume_changed(round(v)); }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    SegmentButton {
+                        horizontal-stretch: 1;
+                        compact: true;
+                        text: root.display_muted ? "Unmute" : "Mute";
+                        active: root.display_muted;
+                        available: !root.busy;
+                        clicked => { root.display_mute_toggled(!root.display_muted); }
+                    }
+                    for v in [25, 50, 75, 100] : SegmentButton {
+                        horizontal-stretch: 1;
+                        compact: true;
+                        text: v + "%";
+                        active: !root.display_muted && root.display_volume == v;
+                        available: !root.busy;
+                        clicked => { root.display_volume_changed(v); }
+                    }
+                }
+            }
+            if root.display_is_external && root.display_ddc_available : RowDivider {}
+            if root.display_is_external && root.display_ddc_available : ActionRow {
+                title: "Display Power Standby";
+                subtitle: root.sleep_armed
+                    ? "Click Confirm Standby within 4s (wake via input or power button)"
+                    : "Put external monitor into DDC/CI standby (two-step safety)";
+                SegmentButton {
+                    compact: true;
+                    primary: root.sleep_armed;
+                    text: root.sleep_armed ? "Confirm Standby" : "Put to Sleep";
+                    available: !root.busy;
+                    clicked => {
+                        if root.sleep_armed {
+                            root.sleep_armed = false;
+                            root.display_sleep_requested();
+                        } else {
+                            root.sleep_armed = true;
+                        }
+                    }
+                }
+            }
+            if root.rotation_supported : RowDivider {}
+            if root.rotation_supported : ControlBlock {
+                title: "Screen Orientation";
+                for orient in [
+                    { label: "Landscape", id: 0 },
+                    { label: "90° Left", id: 1 },
+                    { label: "270° Right", id: 3 },
+                    { label: "Inverted", id: 2 }
+                ] : SegmentButton {
+                    horizontal-stretch: 1;
+                    compact: true;
+                    text: orient.label;
+                    available: !root.busy;
+                    clicked => { root.display_orientation_changed(orient.id); }
+                }
+            }
+        }
+    }
+}

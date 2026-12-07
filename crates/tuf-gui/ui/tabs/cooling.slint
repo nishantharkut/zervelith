@@ -1,0 +1,310 @@
+import { LineEdit } from "std-widgets.slint";
+import {
+    ActionRow, ControlBlock, FanCurveGrid, HistoryChart, PreferencesCard,
+    PreferencesGroupTitle, RowDivider, SegmentButton, Yaru
+} from "../components.slint";
+
+export component CoolingTab inherits VerticalLayout {
+    in property <string> cpu_temp_chart;
+    in property <string> gpu_temp_chart;
+    in property <string> cpu_fan_chart;
+    in property <string> gpu_fan_chart;
+    in property <string> temp_peaks;
+    in property <string> fan_peaks;
+    in property <string> fan_chart_max;
+    in property <string> fans;
+    in property <bool> fan_available;
+    in property <bool> custom_fans;
+    in property <bool> fan_curves_available;
+    in property <[int]> cpu_curve_temps;
+    in property <[int]> cpu_curve_pwms;
+    in property <[int]> gpu_curve_temps;
+    in property <[int]> gpu_curve_pwms;
+    in property <bool> ppt_available;
+    in property <bool> ppt_enabled;
+    in property <string> cpu_range;
+    in property <string> spl;
+    in property <bool> sppt_available;
+    in property <string> sppt_range;
+    in property <string> sppt_watts;
+    in property <bool> fppt_available;
+    in property <string> fppt_range;
+    in property <string> fppt_watts;
+    in property <string> gpu_range;
+    in property <string> nv_target;
+    in property <bool> nv_boost_available;
+    in property <string> nv_boost_range;
+    in property <string> nv_boost_watts;
+    in property <bool> busy;
+
+    callback fan_preset(bool);
+    callback custom_fan_curves_applied([int], [int], [int], [int]);
+    callback fan_curves_reset_requested();
+    callback set_cpu_tuning(bool);
+    callback set_cpu_limit(int);
+    callback sppt_limit_requested(int);
+    callback fppt_limit_requested(int);
+    callback set_gpu_temperature(int);
+    callback nv_boost_requested(int);
+
+    spacing: 18px;
+    alignment: start;
+
+    VerticalLayout {
+        spacing: 10px;
+        PreferencesGroupTitle {
+            text: "Thermal & Fan History";
+            description: "Two-minute rolling telemetry (pauses while window is hidden)";
+        }
+        HistoryChart {
+            title: "Temperatures";
+            scale_top: "120°C";
+            scale_bottom: "0°C";
+            legend: "CPU (Blue)  /  GPU (Orange)";
+            first_path: root.cpu_temp_chart;
+            second_path: root.gpu_temp_chart;
+            peaks: root.temp_peaks;
+        }
+        HistoryChart {
+            title: "Fan Speeds";
+            scale_top: root.fan_chart_max;
+            scale_bottom: "0 RPM";
+            legend: "CPU Fan (Blue)  /  GPU Fan (Orange)";
+            first_path: root.cpu_fan_chart;
+            second_path: root.gpu_fan_chart;
+            peaks: root.fan_peaks;
+        }
+    }
+
+    if root.fan_available || root.fan_curves_available : VerticalLayout {
+        spacing: 4px;
+        PreferencesGroupTitle {
+            text: "Fan Curve Control";
+            description: "Switch between BIOS automatic curves and an earlier ramp";
+        }
+        PreferencesCard {
+            ActionRow {
+                title: "Fan Configuration";
+                subtitle: root.fans;
+            }
+            if root.fan_available : RowDivider {}
+            if root.fan_available : ControlBlock {
+                title: "Cooling Curve Preset";
+                SegmentButton {
+                    horizontal-stretch: 1;
+                    text: "Automatic (BIOS)";
+                    active: !root.custom_fans;
+                    available: !root.busy && root.custom_fans;
+                    clicked => { root.fan_preset(false); }
+                }
+                SegmentButton {
+                    horizontal-stretch: 1;
+                    text: "Responsive Preset";
+                    active: root.custom_fans;
+                    available: !root.busy && !root.custom_fans;
+                    clicked => { root.fan_preset(true); }
+                }
+            }
+        }
+    }
+
+    if root.fan_curves_available : VerticalLayout {
+        spacing: 4px;
+        PreferencesGroupTitle {
+            text: "Custom 8-Point Fan Curves";
+            description: root.ppt_enabled
+                ? "Restore Default CPU Power Tuning below before editing custom fan curves"
+                : "Monotonic temperature (30–105°C) and fan duty (0–100%) for active profile";
+        }
+        PreferencesCard {
+            cpu_grid := FanCurveGrid {
+                fan_title: "CPU Fan Curve";
+                subtitle: "Temp (°C) / Duty (%)";
+                accent_color: Yaru.blue;
+                temps: root.cpu_curve_temps;
+                pwms: root.cpu_curve_pwms;
+                enabled: !root.busy && root.fan_curves_available && !root.ppt_enabled;
+            }
+            RowDivider {}
+            gpu_grid := FanCurveGrid {
+                fan_title: "GPU Fan Curve";
+                subtitle: "Temp (°C) / Duty (%)";
+                accent_color: Yaru.accent;
+                temps: root.gpu_curve_temps;
+                pwms: root.gpu_curve_pwms;
+                enabled: !root.busy && root.fan_curves_available && !root.ppt_enabled;
+            }
+            RowDivider {}
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                padding-top: 12px;
+                padding-bottom: 12px;
+                spacing: 8px;
+                SegmentButton {
+                    horizontal-stretch: 1;
+                    compact: true;
+                    text: "Reset to Defaults";
+                    available: !root.busy && root.fan_curves_available && !root.ppt_enabled;
+                    clicked => {
+                        cpu_grid.reset_dirty();
+                        gpu_grid.reset_dirty();
+                        root.fan_curves_reset_requested();
+                    }
+                }
+                SegmentButton {
+                    horizontal-stretch: 1;
+                    compact: true;
+                    primary: true;
+                    text: "Apply Custom Curves";
+                    available: !root.busy && root.fan_curves_available && !root.ppt_enabled;
+                    clicked => {
+                        cpu_grid.mark_pending();
+                        gpu_grid.mark_pending();
+                        root.custom_fan_curves_applied(
+                            cpu_grid.edited_temps,
+                            cpu_grid.edited_pwms,
+                            gpu_grid.edited_temps,
+                            gpu_grid.edited_pwms
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    if root.ppt_available || root.gpu_range != "" || root.sppt_available || root.fppt_available || root.nv_boost_available : VerticalLayout {
+        spacing: 4px;
+        PreferencesGroupTitle {
+            text: "Power & Thermal Limits";
+            description: "Custom wattage envelope and NVIDIA throttle target";
+        }
+        PreferencesCard {
+            if root.ppt_available : ActionRow {
+                title: "CPU Power Tuning";
+                subtitle: root.ppt_enabled ? "Custom sustained wattage enabled" : "Requires a custom fan curve to unlock";
+                SegmentButton {
+                    compact: true;
+                    text: root.ppt_enabled ? "Restore Default" : "Enable Tuning";
+                    available: !root.busy && (root.custom_fans || root.ppt_enabled);
+                    clicked => { root.set_cpu_tuning(!root.ppt_enabled); }
+                }
+            }
+            if root.ppt_available && root.ppt_enabled && root.cpu_range != "" : RowDivider {}
+            if root.ppt_enabled && root.cpu_range != "" : ControlBlock {
+                title: "Sustained CPU Limit (SPL)";
+                subtitle: "Allowed range: " + root.cpu_range;
+                detail: root.spl;
+                cpu := LineEdit {
+                    horizontal-stretch: 1;
+                    placeholder-text: root.cpu_range;
+                    accessible-label: "CPU sustained limit in watts";
+                    accepted => {
+                        if !root.busy && self.text != "" {
+                            root.set_cpu_limit(self.text.is-float() && floor(self.text.to-float()) == self.text.to-float() ? self.text.to-float() : -1);
+                        }
+                    }
+                }
+                SegmentButton {
+                    compact: true;
+                    primary: true;
+                    text: "Apply";
+                    available: !root.busy && cpu.text != "";
+                    clicked => { root.set_cpu_limit(cpu.text.is-float() && floor(cpu.text.to-float()) == cpu.text.to-float() ? cpu.text.to-float() : -1); }
+                }
+            }
+            if (root.ppt_available || (root.ppt_enabled && root.cpu_range != "")) && root.ppt_enabled && root.sppt_available : RowDivider {}
+            if root.ppt_enabled && root.sppt_available : ControlBlock {
+                title: "Short-Term CPU Boost (SPPT)";
+                subtitle: root.sppt_range != "" ? "Allowed range: " + root.sppt_range : "Short-term PPT PL2 boost limit";
+                detail: root.sppt_watts;
+                sppt_input := LineEdit {
+                    horizontal-stretch: 1;
+                    placeholder-text: root.sppt_range != "" ? root.sppt_range : "Watts";
+                    accessible-label: "CPU SPPT short-term boost limit in watts";
+                    accepted => {
+                        if !root.busy && self.text != "" {
+                            root.sppt_limit_requested(self.text.is-float() && floor(self.text.to-float()) == self.text.to-float() ? self.text.to-float() : -1);
+                        }
+                    }
+                }
+                SegmentButton {
+                    compact: true;
+                    primary: true;
+                    text: "Apply";
+                    available: !root.busy && sppt_input.text != "";
+                    clicked => { root.sppt_limit_requested(sppt_input.text.is-float() && floor(sppt_input.text.to-float()) == sppt_input.text.to-float() ? sppt_input.text.to-float() : -1); }
+                }
+            }
+            if (root.ppt_available || (root.ppt_enabled && (root.cpu_range != "" || root.sppt_available))) && root.ppt_enabled && root.fppt_available : RowDivider {}
+            if root.ppt_enabled && root.fppt_available : ControlBlock {
+                title: "Peak CPU Boost (FPPT)";
+                subtitle: root.fppt_range != "" ? "Allowed range: " + root.fppt_range : "Fast PPT PL3 peak boost limit";
+                detail: root.fppt_watts;
+                fppt_input := LineEdit {
+                    horizontal-stretch: 1;
+                    placeholder-text: root.fppt_range != "" ? root.fppt_range : "Watts";
+                    accessible-label: "CPU FPPT peak boost limit in watts";
+                    accepted => {
+                        if !root.busy && self.text != "" {
+                            root.fppt_limit_requested(self.text.is-float() && floor(self.text.to-float()) == self.text.to-float() ? self.text.to-float() : -1);
+                        }
+                    }
+                }
+                SegmentButton {
+                    compact: true;
+                    primary: true;
+                    text: "Apply";
+                    available: !root.busy && fppt_input.text != "";
+                    clicked => { root.fppt_limit_requested(fppt_input.text.is-float() && floor(fppt_input.text.to-float()) == fppt_input.text.to-float() ? fppt_input.text.to-float() : -1); }
+                }
+            }
+            if (root.ppt_available || (root.ppt_enabled && (root.cpu_range != "" || root.sppt_available || root.fppt_available))) && root.gpu_range != "" : RowDivider {}
+            if root.gpu_range != "" : ControlBlock {
+                title: "NVIDIA Thermal Target";
+                subtitle: "Allowed range: " + root.gpu_range;
+                detail: root.nv_target;
+                temp := LineEdit {
+                    horizontal-stretch: 1;
+                    placeholder-text: root.gpu_range;
+                    accessible-label: "NVIDIA thermal target in degrees Celsius";
+                    accepted => {
+                        if !root.busy && self.text != "" {
+                            root.set_gpu_temperature(self.text.is-float() && floor(self.text.to-float()) == self.text.to-float() ? self.text.to-float() : -1);
+                        }
+                    }
+                }
+                SegmentButton {
+                    compact: true;
+                    primary: true;
+                    text: "Apply";
+                    available: !root.busy && temp.text != "";
+                    clicked => { root.set_gpu_temperature(temp.text.is-float() && floor(temp.text.to-float()) == temp.text.to-float() ? temp.text.to-float() : -1); }
+                }
+            }
+            if (root.ppt_available || root.gpu_range != "" || (root.ppt_enabled && (root.sppt_available || root.fppt_available))) && root.nv_boost_available : RowDivider {}
+            if root.nv_boost_available : ControlBlock {
+                title: "NVIDIA Dynamic Boost";
+                subtitle: root.nv_boost_range != "" ? "Allowed range: " + root.nv_boost_range : "GPU Dynamic Boost wattage offset";
+                detail: root.nv_boost_watts;
+                nv_boost_input := LineEdit {
+                    horizontal-stretch: 1;
+                    placeholder-text: root.nv_boost_range != "" ? root.nv_boost_range : "Watts";
+                    accessible-label: "NVIDIA Dynamic Boost in watts";
+                    accepted => {
+                        if !root.busy && self.text != "" {
+                            root.nv_boost_requested(self.text.is-float() && floor(self.text.to-float()) == self.text.to-float() ? self.text.to-float() : -1);
+                        }
+                    }
+                }
+                SegmentButton {
+                    compact: true;
+                    primary: true;
+                    text: "Apply";
+                    available: !root.busy && nv_boost_input.text != "";
+                    clicked => { root.nv_boost_requested(nv_boost_input.text.is-float() && floor(nv_boost_input.text.to-float()) == nv_boost_input.text.to-float() ? nv_boost_input.text.to-float() : -1); }
+                }
+            }
+        }
+    }
+}

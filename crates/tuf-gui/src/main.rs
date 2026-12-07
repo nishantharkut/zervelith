@@ -1,8 +1,10 @@
 mod autostart;
 mod controls;
+mod diagnose;
 mod hardware;
 mod signals;
 mod telemetry;
+mod tray;
 
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,16 +19,17 @@ use zbus::fdo::{RequestNameFlags, RequestNameReply};
 
 use controls::CliCommand;
 use hardware::{Action, ActionOutcome, HardwareQueue};
+use tray::{load_tray_icon, TufTray};
 
 slint::include_modules!();
 
-const APP_NAME: &str = "local.TufHelper";
-const APP_PATH: &str = "/local/TufHelper";
+const APP_NAME: &str = "io.github.nishantharkut.TufHelper";
+const APP_PATH: &str = "/io/github/nishantharkut/TufHelper";
 const CONTROL_DBUS_TIMEOUT: Duration = Duration::from_secs(2);
 const SHORTCUT_WORKER_TIMEOUT: Duration = Duration::from_secs(12);
 const SHORTCUT_DBUS_TIMEOUT: Duration = Duration::from_secs(15);
 
-fn show_window(ui: &Weak<AppWindow>) -> zbus::fdo::Result<()> {
+pub(crate) fn show_window(ui: &Weak<AppWindow>) -> zbus::fdo::Result<()> {
     ui.upgrade_in_event_loop(|app| match app.show() {
         Ok(()) => app.invoke_refresh_requested(),
         Err(error) => eprintln!("Could not show TUF-Helper: {error}"),
@@ -39,7 +42,7 @@ struct Activation {
     queue: HardwareQueue,
 }
 
-#[zbus::interface(name = "local.TufHelper")]
+#[zbus::interface(name = "io.github.nishantharkut.TufHelper")]
 impl Activation {
     fn show(&self) -> zbus::fdo::Result<()> {
         show_window(&self.ui)
@@ -89,132 +92,37 @@ impl Activation {
             Err(error) => Err(zbus::fdo::Error::Failed(error)),
         }
     }
-}
 
-struct TufTray {
-    ui: Weak<AppWindow>,
-    available: Arc<AtomicBool>,
-    icon: Option<ksni::Icon>,
-}
-
-impl ksni::Tray for TufTray {
-    fn id(&self) -> String {
-        "tuf-helper".into()
-    }
-
-    fn icon_name(&self) -> String {
-        if self.icon.is_some() {
-            String::new()
-        } else {
-            "tuf-helper".into()
+    fn step_laptop_brightness(&self, delta: i32) -> zbus::fdo::Result<i32> {
+        if !(-100..=100).contains(&delta) {
+            return Err(zbus::fdo::Error::InvalidArgs(format!(
+                "Brightness step {delta} must be between -100 and 100"
+            )));
+        }
+        match self.queue.execute_blocking(
+            Action::StepLaptopBrightness(delta),
+            SHORTCUT_WORKER_TIMEOUT,
+        ) {
+            Ok(ActionOutcome::BuiltinBrightness(pct)) => Ok(pct),
+            Ok(_) => Err(zbus::fdo::Error::Failed(
+                "Unexpected laptop brightness result".into(),
+            )),
+            Err(error) => Err(zbus::fdo::Error::Failed(error)),
         }
     }
 
-    fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-        self.icon.iter().cloned().collect()
+    fn set_monitor_input(&self, code: u16) -> zbus::fdo::Result<()> {
+        self.queue
+            .execute_blocking(
+                Action::DisplayInput {
+                    connector: None,
+                    vcp: code,
+                },
+                SHORTCUT_WORKER_TIMEOUT,
+            )
+            .map(|_| ())
+            .map_err(zbus::fdo::Error::Failed)
     }
-
-    fn title(&self) -> String {
-        "TUF-Helper".into()
-    }
-
-    fn activate(&mut self, _x: i32, _y: i32) {
-        let _ = self.ui.upgrade_in_event_loop(|app| {
-            if app.window().is_visible() {
-                let _ = app.hide();
-            } else if app.show().is_ok() {
-                app.invoke_refresh_requested();
-            }
-        });
-    }
-
-    fn watcher_online(&self) {
-        self.available.store(true, Ordering::Relaxed);
-    }
-
-    fn watcher_offline(&self, _reason: ksni::OfflineReason) -> bool {
-        self.available.store(false, Ordering::Relaxed);
-        let _ = show_window(&self.ui);
-        true
-    }
-
-    fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
-        use ksni::menu::{StandardItem, SubMenu};
-        vec![
-            StandardItem {
-                label: "Open TUF-Helper".into(),
-                activate: Box::new(|tray: &mut Self| {
-                    let _ = show_window(&tray.ui);
-                }),
-                ..Default::default()
-            }
-            .into(),
-            SubMenu {
-                label: "Operating mode".into(),
-                submenu: [("Quiet", 2), ("Balanced", 0), ("Performance", 1)]
-                    .into_iter()
-                    .map(|(label, value)| {
-                        StandardItem {
-                            label: label.into(),
-                            activate: Box::new(move |tray: &mut Self| {
-                                let _ = tray.ui.upgrade_in_event_loop(move |app| {
-                                    app.invoke_tuning_requested(TuningAction::Profile, value);
-                                });
-                            }),
-                            ..Default::default()
-                        }
-                        .into()
-                    })
-                    .collect(),
-                ..Default::default()
-            }
-            .into(),
-            SubMenu {
-                label: "Battery charge limit".into(),
-                submenu: [60, 80, 100]
-                    .into_iter()
-                    .map(|limit| {
-                        StandardItem {
-                            label: format!("{limit}%"),
-                            activate: Box::new(move |tray: &mut Self| {
-                                let _ = tray.ui.upgrade_in_event_loop(move |app| {
-                                    app.invoke_charge_limit_changed(limit);
-                                });
-                            }),
-                            ..Default::default()
-                        }
-                        .into()
-                    })
-                    .collect(),
-                ..Default::default()
-            }
-            .into(),
-            StandardItem {
-                label: "Quit TUF-Helper".into(),
-                activate: Box::new(|_| {
-                    let _ = slint::quit_event_loop();
-                }),
-                ..Default::default()
-            }
-            .into(),
-        ]
-    }
-}
-
-fn tray_icon() -> Option<ksni::Icon> {
-    let icon = slint::Image::load_from_svg_data(include_bytes!("../../../assets/tuf-helper.svg"))
-        .ok()?
-        .to_rgba8()?;
-    let data = icon
-        .as_slice()
-        .iter()
-        .flat_map(|pixel| [pixel.a, pixel.r, pixel.g, pixel.b])
-        .collect();
-    Some(ksni::Icon {
-        width: i32::try_from(icon.width()).ok()?,
-        height: i32::try_from(icon.height()).ok()?,
-        data,
-    })
 }
 
 fn submit(app: &AppWindow, queue: &HardwareQueue, action: Action) {
@@ -650,6 +558,74 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
             }
         }
     });
+    let ui = app.as_weak();
+    let sender = queue.clone();
+    app.on_linked_brightness_toggled(move |enabled| {
+        if let Some(app) = ui.upgrade() {
+            sender.update_settings(|s| s.linked_brightness = enabled);
+            match controls::save_settings(&sender.settings_snapshot()) {
+                Ok(()) => {
+                    app.set_linked_brightness(enabled);
+                    app.set_status_error(false);
+                    app.set_status(
+                        if enabled {
+                            "Linked display brightness enabled"
+                        } else {
+                            "Linked display brightness disabled"
+                        }
+                        .into(),
+                    );
+                }
+                Err(error) => {
+                    app.set_status_error(true);
+                    app.set_status(format!("Could not save linked brightness setting: {error}").into());
+                }
+            }
+        }
+    });
+    let ui = app.as_weak();
+    let sender = queue.clone();
+    app.on_apply_linked_brightness(move |value| {
+        if let Some(app) = ui.upgrade() {
+            submit(&app, &sender, Action::LinkedBrightness(value));
+        }
+    });
+    let ui = app.as_weak();
+    let sender = queue.clone();
+    app.on_ddc_min_floor_changed(move |floor| {
+        if let Some(app) = ui.upgrade() {
+            let clamped = floor.clamp(0, 80);
+            if let Some(key) = sender.selected_monitor_settings_key() {
+                sender.update_settings(|s| {
+                    if clamped == 0 {
+                        s.ddc_min_floor.remove(&key);
+                    } else {
+                        s.ddc_min_floor.insert(key, clamped);
+                    }
+                });
+                match controls::save_settings(&sender.settings_snapshot()) {
+                    Ok(()) => {
+                        sender.refresh_selected_floor_ui(&app);
+                        app.set_status_error(false);
+                        app.set_status(
+                            if clamped == 0 {
+                                "Removed monitor minimum brightness floor".into()
+                            } else {
+                                format!("Monitor minimum brightness floor set to {clamped}%")
+                            }
+                            .into(),
+                        );
+                    }
+                    Err(error) => {
+                        app.set_status_error(true);
+                        app.set_status(format!("Could not save brightness floor: {error}").into());
+                    }
+                }
+            } else {
+                app.set_ddc_min_floor(clamped);
+            }
+        }
+    });
 }
 
 fn amd_igpu_present() -> bool {
@@ -689,8 +665,12 @@ fn usage_text() -> &'static str {
         "Options:\n",
         "  --minimized                          Start hidden in the system tray\n",
         "  --toggle                             Toggle main window visibility\n",
-        "  --cycle-profile                      Cycle ASUS operating mode cleanly\n",
+        "  --cycle-profile                      Cycle active performance profile\n",
         "  --step-monitor-brightness <DELTA>    Adjust external monitor brightness by DELTA (-100..=100)\n",
+        "  --step-laptop-brightness <DELTA>     Adjust built-in panel brightness by DELTA (-100..=100)\n",
+        "  --set-monitor-input <CODE>           Switch external monitor input source (e.g. 0x11 for HDMI-1)\n",
+        "  --list-displays                      List detected internal/external displays and DDC/CI status\n",
+        "  --diagnose                           Print privacy-sanitized system and display diagnostics\n",
         "  -h, --help                           Print this help text",
     )
 }
@@ -743,9 +723,13 @@ fn try_forward_to_running(cmd: CliCommand) -> Result<bool, Box<dyn std::error::E
             let name: zbus::names::BusName<'_> = APP_NAME.try_into()?;
             Ok(dbus.name_has_owner(name)?)
         }
-        CliCommand::Help | CliCommand::CycleProfile | CliCommand::StepMonitorBrightness(_) => {
-            Ok(false)
-        }
+        CliCommand::Help
+        | CliCommand::CycleProfile
+        | CliCommand::StepMonitorBrightness(_)
+        | CliCommand::StepLaptopBrightness(_)
+        | CliCommand::SetMonitorInput(_)
+        | CliCommand::ListDisplays
+        | CliCommand::Diagnose => Ok(false),
     }
 }
 
@@ -760,8 +744,28 @@ fn run_profile_shortcut() -> Result<(), Box<dyn std::error::Error>> {
         Err(err) if is_instance_absent(&err) => {}
         Err(err) => return Err(err.into()),
     }
-    let profile = tuf_core::AsusDbusClient::new()?.cycle_profile()?;
-    println!("Operating mode: {}", profile.as_str());
+    if let Ok(client) = tuf_core::AsusDbusClient::new() {
+        if let Ok(profile) = client.cycle_profile() {
+            println!("Operating mode: {}", profile.as_str());
+            return Ok(());
+        }
+    }
+    let ppd = tuf_core::platform::PowerProfilesClient::new()?;
+    let avail = ppd.available_profiles().unwrap_or_default();
+    let cur = ppd.active_profile()?;
+    let order = if avail.is_empty() {
+        vec![
+            tuf_core::Profile::Balanced,
+            tuf_core::Profile::Performance,
+            tuf_core::Profile::Quiet,
+        ]
+    } else {
+        avail
+    };
+    let idx = order.iter().position(|&p| p == cur).unwrap_or(0);
+    let next = order[(idx + 1) % order.len()];
+    ppd.set_profile(next)?;
+    println!("Operating mode: {}", next.as_str());
     Ok(())
 }
 
@@ -781,6 +785,92 @@ fn run_brightness_shortcut(delta: i32) -> Result<(), Box<dyn std::error::Error>>
     Ok(())
 }
 
+fn run_laptop_brightness_shortcut(delta: i32) -> Result<(), Box<dyn std::error::Error>> {
+    match call_running(SHORTCUT_DBUS_TIMEOUT, |proxy| {
+        proxy.call::<_, _, i32>("StepLaptopBrightness", &(delta,))
+    }) {
+        Ok(next) => {
+            println!("Laptop brightness: {next}%");
+            return Ok(());
+        }
+        Err(err) if is_instance_absent(&err) => {}
+        Err(err) => return Err(err.into()),
+    }
+    let next = tuf_core::dbus::display::DisplayClient::new()?.step_builtin_brightness(delta)?;
+    println!("Laptop brightness: {next}%");
+    Ok(())
+}
+
+fn run_monitor_input_shortcut(code: u16) -> Result<(), Box<dyn std::error::Error>> {
+    match call_running(SHORTCUT_DBUS_TIMEOUT, |proxy| {
+        proxy.call::<_, _, ()>("SetMonitorInput", &(code,))
+    }) {
+        Ok(()) => {
+            println!("Monitor input set to 0x{code:02X}");
+            return Ok(());
+        }
+        Err(err) if is_instance_absent(&err) => {}
+        Err(err) => return Err(err.into()),
+    }
+    tuf_core::dbus::display::DisplayClient::new()?.set_input_source(None, code)?;
+    println!("Monitor input set to 0x{code:02X}");
+    Ok(())
+}
+
+fn run_list_displays() -> Result<(), Box<dyn std::error::Error>> {
+    let snap = tuf_core::dbus::display::DisplayClient::new()?.snapshot(true)?;
+    println!("Backend: {}", snap.topology_backend);
+    if snap.builtin_available {
+        println!(
+            "Built-in: {} | brightness: {}",
+            snap.builtin_name.as_deref().unwrap_or("Laptop Display"),
+            snap.builtin_brightness
+                .map_or_else(|| "unavailable".into(), |b| format!("{b}%")),
+        );
+    }
+    if snap.external_displays.is_empty() {
+        println!("External: none detected");
+    } else {
+        for ext in snap.external_displays {
+            let status = if ext.ddc_available {
+                format!(
+                    "DDC online (bus={}, brightness={})",
+                    ext.bus.map_or_else(|| "?".into(), |b| b.to_string()),
+                    ext.brightness
+                        .map_or_else(|| "?".into(), |b| format!("{b}%")),
+                )
+            } else {
+                ext.ddc_status
+                    .as_ref()
+                    .and_then(|s| s.remediation_hint())
+                    .unwrap_or("DDC unavailable")
+                    .to_string()
+            };
+            println!(
+                "External [{}]: {} ({} {}) | {}",
+                ext.id, ext.name, ext.edid_vendor, ext.edid_model, status
+            );
+        }
+    }
+    Ok(())
+}
+
+fn read_system_model_name() -> String {
+    if let Ok(raw) = fs::read_to_string("/sys/class/dmi/id/product_name") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("To be filled by O.E.M.") {
+            return trimmed.to_string();
+        }
+    }
+    if let Ok(raw) = fs::read_to_string("/sys/class/dmi/id/board_name") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("To be filled by O.E.M.") {
+            return trimmed.to_string();
+        }
+    }
+    "Linux System".into()
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cmd = match controls::parse_cli_args(std::env::args_os()) {
         Ok(cmd) => cmd,
@@ -794,8 +884,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", usage_text());
             return Ok(());
         }
+        CliCommand::Diagnose => {
+            println!("{}", diagnose::build_diagnostic_report());
+            return Ok(());
+        }
+        CliCommand::ListDisplays => return run_list_displays(),
         CliCommand::CycleProfile => return run_profile_shortcut(),
         CliCommand::StepMonitorBrightness(delta) => return run_brightness_shortcut(delta),
+        CliCommand::StepLaptopBrightness(delta) => return run_laptop_brightness_shortcut(delta),
+        CliCommand::SetMonitorInput(code) => return run_monitor_input_shortcut(code),
         CliCommand::Open | CliCommand::Minimized | CliCommand::Toggle => {}
     }
 
@@ -808,11 +905,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let app = AppWindow::new()?;
     let _ = slint::set_xdg_app_id("tuf-helper");
-    let auto_refresh = controls::load_auto_refresh();
-    app.set_auto_refresh_enabled(auto_refresh);
+    let settings = controls::load_settings();
+    app.set_auto_refresh_enabled(settings.auto_refresh);
+    app.set_linked_brightness(settings.linked_brightness);
     let initial_dark = signals::read_portal_dark_mode();
     app.set_dark_mode(initial_dark);
-    let queue = HardwareQueue::with_auto_refresh(auto_refresh);
+    let queue = HardwareQueue::with_settings(settings);
     let session = Builder::session()?
         .method_timeout(CONTROL_DBUS_TIMEOUT)
         .serve_at(
@@ -828,10 +926,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(RequestNameReply::Exists | RequestNameReply::InQueue) | Err(zbus::Error::NameTaken) => {
             match cmd {
                 CliCommand::Toggle => {
-                    Proxy::new(&session, APP_NAME, APP_PATH, APP_NAME)?.call::<_, _, ()>("Toggle", &())?;
+                    Proxy::new(&session, APP_NAME, APP_PATH, APP_NAME)?
+                        .call::<_, _, ()>("Toggle", &())?;
                 }
                 CliCommand::Open => {
-                    Proxy::new(&session, APP_NAME, APP_PATH, APP_NAME)?.call::<_, _, ()>("Show", &())?;
+                    Proxy::new(&session, APP_NAME, APP_PATH, APP_NAME)?
+                        .call::<_, _, ()>("Show", &())?;
                 }
                 _ => {}
             }
@@ -840,9 +940,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(error) => return Err(error.into()),
     }
 
-    if let Ok(model) = fs::read_to_string("/sys/class/dmi/id/product_name") {
-        app.set_model(model.trim().into());
-    }
+    app.set_model(read_system_model_name().into());
     match autostart::enabled() {
         Ok(enabled) => app.set_autostart_enabled(enabled),
         Err(error) => {
@@ -855,7 +953,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tray = TufTray {
         ui: app.as_weak(),
         available: tray_available.clone(),
-        icon: tray_icon(),
+        charge_available: queue.charge_available_flag(),
+        profile_available: queue.profile_available_flag(),
+        icon: load_tray_icon(),
     };
     let tray_handle = match tray.spawn() {
         Ok(handle) => Some(handle),
@@ -1078,5 +1178,43 @@ mod tests {
                 value: 1
             } if conn == "DP-2"
         ));
+    }
+
+    #[test]
+    fn adaptive_ui_hides_asus_battery_sections_and_wires_linked_brightness() {
+        i_slint_backend_testing::init_no_event_loop();
+        let app = AppWindow::new().unwrap();
+        let queue = HardwareQueue::new();
+        wire_controls(&app, &queue);
+
+        app.window()
+            .set_size(slint::LogicalSize::new(500.0, 620.0));
+        app.set_aura_available(false);
+        app.set_battery_present(false);
+        app.set_power_profiles_available(true);
+        app.set_profile("Balanced".into());
+        app.set_profile_id(0);
+        app.set_profile_choices(0b0111);
+        app.set_topology_backend_label("KScreen".into());
+        app.set_status_summary_label("KScreen · DDC unavailable".into());
+        app.set_display_is_external(true);
+        app.set_display_ddc_available(false);
+        app.set_ddc_permission_hint(
+            "Dell U2723QE: Grant /dev/i2c access: install 60-ddcci-linux-i2c.rules".into(),
+        );
+        for dark in [true, false] {
+            app.set_dark_mode(dark);
+            assert_eq!(app.get_dark_mode(), dark);
+        }
+
+        assert!(!app.get_aura_available());
+        assert!(!app.get_battery_present());
+        assert_eq!(app.get_status_summary_label().as_str(), "KScreen · DDC unavailable");
+
+        app.invoke_apply_linked_brightness(65);
+        assert!(app.get_busy());
+        let (actions, _) = queue.drain_test_state();
+        assert_eq!(actions.len(), 1);
+        assert!(matches!(actions[0], Action::LinkedBrightness(65)));
     }
 }
