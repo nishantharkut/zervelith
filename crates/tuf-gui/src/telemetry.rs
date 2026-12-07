@@ -1,12 +1,21 @@
 use std::collections::VecDeque;
 use std::fmt::Write;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::Receiver;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use slint::{SharedString, Weak};
 use tuf_core::{graphics::NvidiaRuntime, BatteryInfo, BatteryScanner, HwmonScanner, Sensors};
 
 use crate::AppWindow;
+
+/// Shared hints so demo telemetry reacts smoothly to simulated profile and fan toggles.
+#[derive(Debug, Default)]
+pub struct DemoTelemetryHint {
+    pub profile: AtomicU32,
+    pub custom_fans: AtomicBool,
+}
 
 const WINDOW: Duration = Duration::from_secs(120);
 const MAX_GAP: Duration = Duration::from_secs(4);
@@ -82,6 +91,47 @@ struct Frame {
     max_rpm: u32,
 }
 
+fn publish_telemetry_sample(
+    history: &mut History,
+    now: Instant,
+    sensors: Sensors,
+    battery: Option<BatteryInfo>,
+    ac_online: Option<bool>,
+    nvidia: Option<NvidiaRuntime>,
+    ui: &Weak<AppWindow>,
+) -> bool {
+    history.push(now, sensors.clone());
+    let max_rpm = history
+        .samples
+        .iter()
+        .filter_map(|(_, s)| s.cpu_fan_rpm.max(s.gpu_fan_rpm))
+        .max()
+        .unwrap_or_default()
+        .max(3000)
+        .div_ceil(1000)
+        .saturating_mul(1000);
+    let frame = Frame {
+        sensors,
+        battery,
+        ac_online,
+        nvidia,
+        temperatures: [
+            history.series(now, 120.0, |s| s.cpu_temp),
+            history.series(now, 120.0, |s| s.amd_gpu_temp),
+        ],
+        fans: [
+            history.series(now, max_rpm as f32, |s| s.cpu_fan_rpm.map(|rpm| rpm as f32)),
+            history.series(now, max_rpm as f32, |s| s.gpu_fan_rpm.map(|rpm| rpm as f32)),
+        ],
+        max_rpm,
+    };
+    ui.upgrade_in_event_loop(move |app| {
+        frame.display(&app);
+        app.set_sensor_pending(false);
+    })
+    .is_ok()
+}
+
 pub fn run(requests: Receiver<()>, ui: Weak<AppWindow>) {
     let hwmon = HwmonScanner::new();
     let battery = BatteryScanner::new();
@@ -89,38 +139,75 @@ pub fn run(requests: Receiver<()>, ui: Weak<AppWindow>) {
     while requests.recv().is_ok() {
         let sensors = hwmon.read_sensors();
         let now = Instant::now();
-        history.push(now, sensors.clone());
-        let max_rpm = history
-            .samples
-            .iter()
-            .filter_map(|(_, s)| s.cpu_fan_rpm.max(s.gpu_fan_rpm))
-            .max()
-            .unwrap_or_default()
-            .max(3000)
-            .div_ceil(1000)
-            .saturating_mul(1000);
-        let frame = Frame {
+        if !publish_telemetry_sample(
+            &mut history,
+            now,
             sensors,
-            battery: battery.read_battery(),
-            ac_online: is_ac_online(),
-            nvidia: NvidiaRuntime::read(),
-            temperatures: [
-                history.series(now, 120.0, |s| s.cpu_temp),
-                history.series(now, 120.0, |s| s.amd_gpu_temp),
-            ],
-            fans: [
-                history.series(now, max_rpm as f32, |s| s.cpu_fan_rpm.map(|rpm| rpm as f32)),
-                history.series(now, max_rpm as f32, |s| s.gpu_fan_rpm.map(|rpm| rpm as f32)),
-            ],
-            max_rpm,
+            battery.read_battery(),
+            is_ac_online(),
+            NvidiaRuntime::read(),
+            &ui,
+        ) {
+            break;
+        }
+    }
+}
+
+/// Emits oscillating simulated sensor, battery, and D3cold NVIDIA telemetry frames for `--demo`.
+pub fn run_demo(requests: Receiver<()>, ui: Weak<AppWindow>, hint: Arc<DemoTelemetryHint>) {
+    let mut history = History::default();
+    let mut tick: u64 = 0;
+    while requests.recv().is_ok() {
+        let profile = hint.profile.load(Ordering::Relaxed);
+        let boost = hint.custom_fans.load(Ordering::Relaxed);
+        let wave = (tick as f32 * 0.45).sin();
+        tick = tick.wrapping_add(1);
+        let (base_cpu, base_gpu, base_rpm) = match profile {
+            1 => (64.0, 56.0, 3400.0),
+            2 => (47.0, 41.0, 1750.0),
+            _ => (54.0, 46.0, 2400.0),
         };
-        if ui
-            .upgrade_in_event_loop(move |app| {
-                frame.display(&app);
-                app.set_sensor_pending(false);
-            })
-            .is_err()
-        {
+        let rpm_offset = if boost { 350.0 } else { 0.0 };
+        let temp_offset = if boost { -2.0 } else { 0.0 };
+        let cpu_temp = (base_cpu + temp_offset + wave * 1.8).round();
+        let gpu_temp = (base_gpu + temp_offset + wave * 1.4).round();
+        let cpu_rpm = (base_rpm + rpm_offset + wave * 90.0).round().max(0.0) as u32;
+        let gpu_rpm = (base_rpm - 200.0 + rpm_offset + wave * 80.0)
+            .round()
+            .max(0.0) as u32;
+        let sensors = Sensors {
+            cpu_temp: Some(cpu_temp),
+            cpu_critical_temp: Some(95.0),
+            amd_gpu_temp: Some(gpu_temp),
+            amd_gpu_critical_temp: Some(100.0),
+            cpu_fan_rpm: Some(cpu_rpm),
+            gpu_fan_rpm: Some(gpu_rpm),
+        };
+        let battery = Some(BatteryInfo {
+            capacity_percent: Some(80),
+            status: Some("Not charging".into()),
+            power_watts: Some(0.0),
+            charge_limit_percent: Some(80),
+            health_percent: Some(96.4),
+            cycle_count: Some(42),
+        });
+        let nvidia = Some(NvidiaRuntime {
+            state: Some("suspended".into()),
+            outputs: Some(Vec::new()),
+            temp_c: None,
+            temp_unavailable_reason: Some(
+                "NVIDIA GPU is suspended (D3cold); temperature skipped to avoid wakeup".into(),
+            ),
+        });
+        if !publish_telemetry_sample(
+            &mut history,
+            Instant::now(),
+            sensors,
+            battery,
+            Some(true),
+            nvidia,
+            &ui,
+        ) {
             break;
         }
     }

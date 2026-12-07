@@ -368,7 +368,23 @@ export component DisplayTab inherits VerticalLayout {
         }
     }
 
-    // 2. EXTERNAL MONITOR HARDWARE CONTROLS
+    // 2. EXTERNAL MONITOR DISCONNECTED STATE
+    if !root.display_is_external : VerticalLayout {
+        spacing: 4px;
+        PreferencesGroupTitle {
+            text: "External Monitors";
+            description: "VESA DDC/CI luminance, contrast, color presets, input source, and refresh rate";
+        }
+        PreferencesCard {
+            Reading {
+                label: "No External Display Connected";
+                subtitle: "Connect an HDMI, DisplayPort, or USB-C monitor to enable hardware DDC/CI controls over /dev/i2c-*, or run `tuf-gui --demo` for an offline interactive preview.";
+                value: "Disconnected";
+            }
+        }
+    }
+
+    // 3. EXTERNAL MONITOR HARDWARE CONTROLS
     if root.display_is_external : VerticalLayout {
         spacing: 4px;
         PreferencesGroupTitle {
