@@ -148,14 +148,14 @@ enum RequestState {
     Expired,
 }
 
-struct QueuedAction {
-    action: Action,
-    sequence: u64,
-    request_id: Option<u64>,
-    deadline: Option<Instant>,
+pub(crate) struct QueuedAction {
+    pub(crate) action: Action,
+    pub(crate) sequence: u64,
+    pub(crate) request_id: Option<u64>,
+    pub(crate) deadline: Option<Instant>,
 }
 
-enum WorkItem {
+pub(crate) enum WorkItem {
     Action(QueuedAction),
     Refresh(RefreshKind),
     Shutdown,
@@ -189,16 +189,16 @@ impl QueueState {
 }
 
 #[derive(Default)]
-struct DisplaySelectionState {
-    topology_backend: &'static str,
-    supports_refresh_switch: bool,
-    supports_rotation: bool,
-    externals: Vec<ExternalDisplaySnapshot>,
-    selected_connector: Option<String>,
-    ddc_polled: bool,
-    mirrored: bool,
-    system_audio: Option<(i32, bool)>,
-    stale: bool,
+pub(crate) struct DisplaySelectionState {
+    pub(crate) topology_backend: &'static str,
+    pub(crate) supports_refresh_switch: bool,
+    pub(crate) supports_rotation: bool,
+    pub(crate) externals: Vec<ExternalDisplaySnapshot>,
+    pub(crate) selected_connector: Option<String>,
+    pub(crate) ddc_polled: bool,
+    pub(crate) mirrored: bool,
+    pub(crate) system_audio: Option<(i32, bool)>,
+    pub(crate) stale: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -234,14 +234,15 @@ impl DisplaySelectionState {
 #[derive(Clone, Default)]
 pub struct HardwareQueue {
     inner: Arc<(Mutex<QueueState>, Condvar)>,
+    demo_mode: bool,
     auto_refresh: Arc<AtomicBool>,
     auto_refresh_epoch: Arc<AtomicU64>,
-    display_cache: Arc<Mutex<DisplaySelectionState>>,
+    pub(crate) display_cache: Arc<Mutex<DisplaySelectionState>>,
     settings: Arc<Mutex<controls::AppSettings>>,
     charge_available: Arc<AtomicBool>,
     profile_available: Arc<AtomicBool>,
     fan_baseline: Arc<Mutex<FanBaseline>>,
-    fan_editor: Arc<Mutex<FanEditorModel>>,
+    pub(crate) fan_editor: Arc<Mutex<FanEditorModel>>,
     pending_confirmation: Arc<Mutex<Option<PendingConfirmation>>>,
     failed_brightness_draft: Arc<Mutex<Option<(DisplayTarget, i32)>>>,
 }
@@ -261,11 +262,30 @@ impl HardwareQueue {
         }
     }
 
+    /// Creates an isolated in-memory queue for `--demo` without persisting config writes.
+    pub fn new_demo(settings: controls::AppSettings) -> Self {
+        let auto_refresh = settings.auto_refresh;
+        Self {
+            demo_mode: true,
+            auto_refresh: Arc::new(AtomicBool::new(auto_refresh)),
+            settings: Arc::new(Mutex::new(settings)),
+            ..Self::default()
+        }
+    }
+
+    pub fn is_demo_mode(&self) -> bool {
+        self.demo_mode
+    }
+
     pub fn update_settings(
         &self,
         edit: impl FnOnce(&mut controls::AppSettings),
     ) -> std::io::Result<()> {
-        self.update_settings_with(edit, controls::save_settings)
+        if self.demo_mode {
+            self.update_settings_with(edit, |_| Ok(()))
+        } else {
+            self.update_settings_with(edit, controls::save_settings)
+        }
     }
 
     pub(crate) fn update_settings_with(
@@ -756,7 +776,7 @@ impl HardwareQueue {
         Ok(confirmed.then_some(Action::ResetFanCurves(profile)))
     }
 
-    fn set_fan_baseline(&self, next: Option<(u32, Vec<FanCurveProfile>)>) {
+    pub(crate) fn set_fan_baseline(&self, next: Option<(u32, Vec<FanCurveProfile>)>) {
         if let Ok(mut guard) = self.fan_baseline.lock() {
             *guard = next;
         }
@@ -770,7 +790,7 @@ impl HardwareQueue {
         Arc::clone(&self.profile_available)
     }
 
-    fn set_hardware_flags(&self, profile: bool, charge: bool) {
+    pub(crate) fn set_hardware_flags(&self, profile: bool, charge: bool) {
         self.profile_available.store(profile, Ordering::Relaxed);
         self.charge_available.store(charge, Ordering::Relaxed);
     }
@@ -1109,7 +1129,7 @@ impl HardwareQueue {
         cvar.notify_all();
     }
 
-    fn close(&self) {
+    pub(crate) fn close(&self) {
         let (lock, cvar) = &*self.inner;
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
         state.shutdown = true;
@@ -1139,7 +1159,7 @@ impl HardwareQueue {
         cvar.notify_all();
     }
 
-    fn next_work(&self) -> WorkItem {
+    pub(crate) fn next_work(&self) -> WorkItem {
         let (lock, cvar) = &*self.inner;
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
@@ -1186,7 +1206,11 @@ impl HardwareQueue {
         }
     }
 
-    fn finish_action(&self, request_id: Option<u64>, result: Result<ActionOutcome, String>) {
+    pub(crate) fn finish_action(
+        &self,
+        request_id: Option<u64>,
+        result: Result<ActionOutcome, String>,
+    ) {
         let (lock, cvar) = &*self.inner;
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
         state.action_in_flight = false;
@@ -1209,7 +1233,7 @@ impl HardwareQueue {
         cvar.notify_all();
     }
 
-    fn finish_refresh(&self) {
+    pub(crate) fn finish_refresh(&self) {
         let state = &mut *self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
         state.refresh_in_flight = None;
     }
@@ -1582,39 +1606,39 @@ impl Action {
 }
 
 #[derive(Default)]
-struct Snapshot {
-    profile: Option<Profile>,
-    choices: Vec<u32>,
-    asus_present: bool,
-    power_profiles_only: bool,
-    automation: Option<PlatformAutomationState>,
-    gpu_state: Option<GpuModeState>,
-    ppt_enabled: Option<bool>,
-    cpu_spec: Option<(i32, i32, i32)>,
-    sppt_spec: Option<(i32, i32, i32)>,
-    fppt_spec: Option<(i32, i32, i32)>,
-    gpu_spec: Option<(i32, i32, i32)>,
-    nv_boost_spec: Option<(i32, i32, i32)>,
-    builtin_available: bool,
-    builtin_name: Option<String>,
-    builtin_brightness: Option<i32>,
-    builtin_brightness_actual: Option<i32>,
-    builtin_brightness_note: Option<String>,
-    builtin_current_mode_id: Option<String>,
-    builtin_available_modes: Vec<TopologyMode>,
-    builtin_refresh: Option<(i32, i32, i32)>,
-    custom_fans: Option<bool>,
-    fan_curves: Option<Vec<FanCurveProfile>>,
-    fan_support: Option<FanLayoutSupport>,
-    spl: Option<i32>,
-    sppt: Option<i32>,
-    fppt: Option<i32>,
-    nv_target: Option<i32>,
-    nv_boost: Option<i32>,
-    limit: Option<u8>,
-    one_shot_charge_supported: bool,
-    overdrive: Option<bool>,
-    aura_status: Option<AuraStatus>,
+pub(crate) struct Snapshot {
+    pub(crate) profile: Option<Profile>,
+    pub(crate) choices: Vec<u32>,
+    pub(crate) asus_present: bool,
+    pub(crate) power_profiles_only: bool,
+    pub(crate) automation: Option<PlatformAutomationState>,
+    pub(crate) gpu_state: Option<GpuModeState>,
+    pub(crate) ppt_enabled: Option<bool>,
+    pub(crate) cpu_spec: Option<(i32, i32, i32)>,
+    pub(crate) sppt_spec: Option<(i32, i32, i32)>,
+    pub(crate) fppt_spec: Option<(i32, i32, i32)>,
+    pub(crate) gpu_spec: Option<(i32, i32, i32)>,
+    pub(crate) nv_boost_spec: Option<(i32, i32, i32)>,
+    pub(crate) builtin_available: bool,
+    pub(crate) builtin_name: Option<String>,
+    pub(crate) builtin_brightness: Option<i32>,
+    pub(crate) builtin_brightness_actual: Option<i32>,
+    pub(crate) builtin_brightness_note: Option<String>,
+    pub(crate) builtin_current_mode_id: Option<String>,
+    pub(crate) builtin_available_modes: Vec<TopologyMode>,
+    pub(crate) builtin_refresh: Option<(i32, i32, i32)>,
+    pub(crate) custom_fans: Option<bool>,
+    pub(crate) fan_curves: Option<Vec<FanCurveProfile>>,
+    pub(crate) fan_support: Option<FanLayoutSupport>,
+    pub(crate) spl: Option<i32>,
+    pub(crate) sppt: Option<i32>,
+    pub(crate) fppt: Option<i32>,
+    pub(crate) nv_target: Option<i32>,
+    pub(crate) nv_boost: Option<i32>,
+    pub(crate) limit: Option<u8>,
+    pub(crate) one_shot_charge_supported: bool,
+    pub(crate) overdrive: Option<bool>,
+    pub(crate) aura_status: Option<AuraStatus>,
 }
 
 impl Snapshot {
@@ -1689,7 +1713,7 @@ impl Snapshot {
         snap
     }
 
-    fn display(
+    pub(crate) fn display(
         self,
         app: &AppWindow,
         cache: &DisplaySelectionState,
@@ -2241,7 +2265,7 @@ fn gpu_mode_short_label(mode: i32) -> &'static str {
     }
 }
 
-fn apply_gpu_state_to_ui(app: &AppWindow, state: Option<&GpuModeState>) {
+pub(crate) fn apply_gpu_state_to_ui(app: &AppWindow, state: Option<&GpuModeState>) {
     let Some(state) = state else {
         app.set_gpu_mode(-1);
         app.set_gpu_queued(false);
@@ -2298,7 +2322,7 @@ fn vcp_preset_to_ui(vcp: u16) -> i32 {
     }
 }
 
-fn ui_preset_to_vcp(preset: i32) -> u16 {
+pub(crate) fn ui_preset_to_vcp(preset: i32) -> u16 {
     match preset {
         1 => 0x05,
         2 => 0x01,
@@ -2375,6 +2399,262 @@ impl Action {
     }
 }
 
+pub(crate) type LinkedBrightnessExecution = (Option<i32>, Vec<(DisplayTarget, i32)>, Vec<String>);
+
+pub(crate) struct ActionExecution {
+    pub(crate) outcome: ActionOutcome,
+    pub(crate) linked_result: Option<LinkedBrightnessExecution>,
+    pub(crate) automation_readback: Option<PlatformAutomationState>,
+    pub(crate) fan_readback: Option<Vec<FanCurveProfile>>,
+    pub(crate) gpu_refresh: Option<GpuModeState>,
+    pub(crate) resolved_target: Option<DisplayTarget>,
+    pub(crate) step_ext_update: Option<(DisplayTarget, i32)>,
+    pub(crate) rgb_switched_user: bool,
+    pub(crate) rgb_preset_applied: Option<Vec<(&'static str, i32)>>,
+    pub(crate) result: zbus::Result<()>,
+}
+
+pub(crate) fn complete_action_work(
+    queue: &HardwareQueue,
+    ui: &Weak<AppWindow>,
+    pending_topology: &mut Option<PendingTopologyChange>,
+    action: Action,
+    sequence: u64,
+    request_id: Option<u64>,
+    exec: ActionExecution,
+) -> Result<(), ()> {
+    let ActionExecution {
+        outcome,
+        linked_result,
+        automation_readback,
+        fan_readback,
+        gpu_refresh,
+        resolved_target,
+        step_ext_update,
+        rgb_switched_user,
+        rgb_preset_applied,
+        result,
+    } = exec;
+    let label = action.label().unwrap_or("Hardware change");
+    if result.is_ok() {
+        if let Some((_, ref updated_externals, _)) = linked_result {
+            for (target, hw_val) in updated_externals {
+                queue.update_cached_target(target, |ext| {
+                    ext.brightness = Some(*hw_val);
+                });
+            }
+        } else if let Some((ref target, hw_val)) = step_ext_update {
+            queue.update_cached_target(target, |ext| {
+                ext.brightness = Some(hw_val);
+            });
+        } else {
+            update_display_cache_after_action(
+                queue,
+                &action,
+                &outcome,
+                resolved_target.as_ref(),
+                rgb_switched_user,
+                rgb_preset_applied.as_deref(),
+            );
+        }
+    }
+    let report = build_action_report(sequence, &action, &outcome, result.as_ref().err());
+    if report.state == OutcomeState::PendingConfirmation {
+        *pending_topology = Some(PendingTopologyChange {
+            action: action.clone(),
+            report: report.clone(),
+            deadline: Instant::now() + TOPOLOGY_CONFIRM_TIMEOUT,
+        });
+    }
+    let reply_payload = match &result {
+        Ok(()) => Ok(outcome.clone()),
+        Err(error) => Err(format!("{label} could not be confirmed. {error}")),
+    };
+    queue.finish_action(request_id, reply_payload);
+    let queue_for_ui = queue.clone();
+    ui.upgrade_in_event_loop(move |app| {
+        if report.state == OutcomeState::PendingConfirmation {
+            let queue = queue_for_ui.clone();
+            slint::Timer::single_shot(TOPOLOGY_CONFIRM_TIMEOUT, move || queue.request_reconcile());
+        }
+        let succeeded = result.is_ok();
+        apply_action_result_to_ui(
+            &app,
+            &queue_for_ui,
+            &action,
+            sequence,
+            &outcome,
+            rgb_switched_user,
+            linked_result.as_ref().and_then(|(b, _, _)| *b),
+            &report,
+        );
+        if let Some(auto) = automation_readback {
+            app.set_change_profile_on_ac(auto.change_on_ac);
+            app.set_profile_on_ac(auto.profile_on_ac as i32);
+            app.set_change_profile_on_battery(auto.change_on_battery);
+            app.set_profile_on_battery(auto.profile_on_battery as i32);
+        }
+        if let Some(ref curves) = fan_readback {
+            let now = Instant::now();
+            let active_custom = curves.iter().all(|c| c.enabled);
+            app.set_custom_fans(active_custom);
+            let mut editor = queue_for_ui
+                .fan_editor
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match &action {
+                Action::ApplyFanCurves { profile, .. } if succeeded => {
+                    editor.on_apply_succeeded(*profile, Some(curves));
+                }
+                Action::ResetFanCurves(profile) if succeeded => {
+                    editor.on_reset_succeeded(*profile, Some(curves));
+                }
+                Action::ApplyFanCurves { .. } | Action::ResetFanCurves(_) => {
+                    editor.on_action_failed();
+                    editor.sync_hardware(
+                        u32::try_from(app.get_profile_id()).ok(),
+                        Some(active_custom),
+                        Some(curves),
+                        app.get_fan_curves_available(),
+                        app.get_fan_reset_available(),
+                        app.get_ppt_enabled(),
+                        now,
+                    );
+                }
+                Action::FanPreset(profile, _) => {
+                    editor.sync_hardware(
+                        Some(*profile),
+                        Some(active_custom),
+                        Some(curves),
+                        app.get_fan_curves_available(),
+                        app.get_fan_reset_available(),
+                        app.get_ppt_enabled(),
+                        now,
+                    );
+                }
+                _ => {}
+            }
+            editor.push_to_ui(&app, now);
+        } else if matches!(
+            action,
+            Action::ApplyFanCurves { .. } | Action::ResetFanCurves(_)
+        ) && !succeeded
+        {
+            let now = Instant::now();
+            let mut editor = queue_for_ui
+                .fan_editor
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            editor.on_action_failed();
+            editor.push_to_ui(&app, now);
+        }
+        if let Some(ref gpu_state) = gpu_refresh {
+            apply_gpu_state_to_ui(&app, Some(gpu_state));
+        }
+        if !queue_for_ui.has_pending_actions() {
+            app.set_busy(false);
+        }
+        if !succeeded {
+            if !app.window().is_visible() && app.show().is_ok() {
+                app.invoke_refresh_requested();
+            }
+        } else {
+            match &action {
+                Action::Profile(_)
+                | Action::CycleProfile
+                | Action::OneShotCharge
+                | Action::AcAutomation(_, _)
+                | Action::BatteryAutomation(_, _)
+                | Action::DisableNvidiaOnBattery(_)
+                | Action::LinkedEpp(_)
+                | Action::FanPreset(_, _)
+                | Action::ApplyFanCurves { .. }
+                | Action::ResetFanCurves(_)
+                | Action::GpuMode(_)
+                | Action::CancelGpu
+                | Action::CpuTuning { .. }
+                | Action::CpuLimit { .. }
+                | Action::SpptLimit { .. }
+                | Action::FpptLimit { .. }
+                | Action::GpuTemperature(_)
+                | Action::NvBoost(_) => {
+                    queue_for_ui.request_poll();
+                }
+                Action::DisplayRefresh { .. }
+                | Action::BuiltinRefresh(_)
+                | Action::DisplayOrientation { .. }
+                    if app.window().is_visible() =>
+                {
+                    app.invoke_refresh_requested();
+                }
+                _ => {}
+            }
+        }
+    })
+    .map_err(|_| ())
+}
+
+pub(crate) fn complete_refresh_work(
+    queue: &HardwareQueue,
+    ui: &Weak<AppWindow>,
+    force_ddc: bool,
+    refresh_seq: u64,
+    snapshot: Snapshot,
+    auto_refresh_notice: Option<(OutcomeState, String)>,
+    topology_result: Option<ActionResultReport>,
+) -> Result<(), ()> {
+    queue.set_hardware_flags(
+        snapshot.profile.is_some() || !snapshot.choices.is_empty(),
+        snapshot.limit.is_some(),
+    );
+    queue.finish_refresh();
+    let queue_for_ui = queue.clone();
+    ui.upgrade_in_event_loop(move |app| {
+        {
+            let settings = queue_for_ui.settings_snapshot();
+            let cache = queue_for_ui
+                .display_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let selected = cache.selected_connector.clone();
+            let preserve_builtin_bri =
+                !queue_for_ui.can_apply_prop_at(&PropKey::BuiltinBrightness, refresh_seq);
+            let preserve_ext_bri =
+                !queue_for_ui.can_apply_prop_at(&PropKey::DisplayBrightness(selected), refresh_seq);
+            let prev_builtin_bri = app.get_builtin_brightness();
+            let prev_ext_bri = app.get_display_brightness();
+            let failed_draft = queue_for_ui.failed_draft_for_selected(&cache);
+            snapshot.display(&app, &cache, &settings, failed_draft, &queue_for_ui);
+            queue_for_ui.sync_confirmations_after_snapshot(&app, &cache);
+            if preserve_builtin_bri && prev_builtin_bri >= 0 {
+                app.set_builtin_brightness(prev_builtin_bri);
+            }
+            if preserve_ext_bri && prev_ext_bri >= 0 {
+                app.set_display_brightness(prev_ext_bri);
+            }
+        }
+        if let Some((state, message)) = auto_refresh_notice {
+            app.set_status_error(matches!(state, OutcomeState::OutcomeUnknown));
+            app.set_action_outcome_state(state.as_str().into());
+            app.set_action_outcome_target("builtin".into());
+            app.set_status(message.into());
+        }
+        if let Some(report) = topology_result.filter(|report| {
+            let target = report.target.as_label();
+            app.get_action_outcome_target().as_str() == target
+                && app.get_action_outcome_state().as_str() == "pending"
+        }) {
+            app.set_status_error(report.state != OutcomeState::Confirmed);
+            app.set_action_outcome_state(report.state.as_str().into());
+            app.set_status(report.message.into());
+        }
+        if force_ddc && !queue_for_ui.has_full_refresh_active_or_pending() {
+            app.set_refreshing(false);
+        }
+    })
+    .map_err(|_| ())
+}
+
 pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
     let mut client = None;
     let mut ppd: Option<PowerProfilesClient> = None;
@@ -2390,7 +2670,6 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                 request_id,
                 ..
             }) => {
-                let label = action.label().unwrap_or("Hardware change");
                 let mut outcome = ActionOutcome::Done;
                 let mut linked_result = None;
                 let mut automation_readback: Option<PlatformAutomationState> = None;
@@ -2732,164 +3011,26 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                     }
                     _ => connect(&mut client).and_then(|client| action.apply(client)),
                 };
-                if result.is_ok() {
-                    if let Some((_, ref updated_externals, _)) = linked_result {
-                        for (target, hw_val) in updated_externals {
-                            queue.update_cached_target(target, |ext| {
-                                ext.brightness = Some(*hw_val);
-                            });
-                        }
-                    } else if let Some((ref target, hw_val)) = step_ext_update {
-                        queue.update_cached_target(target, |ext| {
-                            ext.brightness = Some(hw_val);
-                        });
-                    } else {
-                        update_display_cache_after_action(
-                            &queue,
-                            &action,
-                            &outcome,
-                            resolved_target.as_ref(),
-                            rgb_switched_user,
-                            rgb_preset_applied.as_deref(),
-                        );
-                    }
-                }
-                let report =
-                    build_action_report(sequence, &action, &outcome, result.as_ref().err());
-                if report.state == OutcomeState::PendingConfirmation {
-                    pending_topology = Some(PendingTopologyChange {
-                        action: action.clone(),
-                        report: report.clone(),
-                        deadline: Instant::now() + TOPOLOGY_CONFIRM_TIMEOUT,
-                    });
-                }
-                let reply_payload = match &result {
-                    Ok(()) => Ok(outcome.clone()),
-                    Err(error) => Err(format!("{label} could not be confirmed. {error}")),
-                };
-                queue.finish_action(request_id, reply_payload);
-                let queue_for_ui = queue.clone();
-                ui.upgrade_in_event_loop(move |app| {
-                    if report.state == OutcomeState::PendingConfirmation {
-                        let queue = queue_for_ui.clone();
-                        slint::Timer::single_shot(TOPOLOGY_CONFIRM_TIMEOUT, move || {
-                            queue.request_reconcile()
-                        });
-                    }
-                    let succeeded = result.is_ok();
-                    apply_action_result_to_ui(
-                        &app,
-                        &queue_for_ui,
-                        &action,
-                        sequence,
-                        &outcome,
+                complete_action_work(
+                    &queue,
+                    &ui,
+                    &mut pending_topology,
+                    action,
+                    sequence,
+                    request_id,
+                    ActionExecution {
+                        outcome,
+                        linked_result,
+                        automation_readback,
+                        fan_readback,
+                        gpu_refresh,
+                        resolved_target,
+                        step_ext_update,
                         rgb_switched_user,
-                        linked_result.as_ref().and_then(|(b, _, _)| *b),
-                        &report,
-                    );
-                    if let Some(auto) = automation_readback {
-                        app.set_change_profile_on_ac(auto.change_on_ac);
-                        app.set_profile_on_ac(auto.profile_on_ac as i32);
-                        app.set_change_profile_on_battery(auto.change_on_battery);
-                        app.set_profile_on_battery(auto.profile_on_battery as i32);
-                    }
-                    if let Some(ref curves) = fan_readback {
-                        let now = Instant::now();
-                        let active_custom = curves.iter().all(|c| c.enabled);
-                        app.set_custom_fans(active_custom);
-                        let mut editor = queue_for_ui
-                            .fan_editor
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        match &action {
-                            Action::ApplyFanCurves { profile, .. } if succeeded => {
-                                editor.on_apply_succeeded(*profile, Some(curves));
-                            }
-                            Action::ResetFanCurves(profile) if succeeded => {
-                                editor.on_reset_succeeded(*profile, Some(curves));
-                            }
-                            Action::ApplyFanCurves { .. } | Action::ResetFanCurves(_) => {
-                                editor.on_action_failed();
-                                editor.sync_hardware(
-                                    u32::try_from(app.get_profile_id()).ok(),
-                                    Some(active_custom),
-                                    Some(curves),
-                                    app.get_fan_curves_available(),
-                                    app.get_fan_reset_available(),
-                                    app.get_ppt_enabled(),
-                                    now,
-                                );
-                            }
-                            Action::FanPreset(profile, _) => {
-                                editor.sync_hardware(
-                                    Some(*profile),
-                                    Some(active_custom),
-                                    Some(curves),
-                                    app.get_fan_curves_available(),
-                                    app.get_fan_reset_available(),
-                                    app.get_ppt_enabled(),
-                                    now,
-                                );
-                            }
-                            _ => {}
-                        }
-                        editor.push_to_ui(&app, now);
-                    } else if matches!(
-                        action,
-                        Action::ApplyFanCurves { .. } | Action::ResetFanCurves(_)
-                    ) && !succeeded
-                    {
-                        let now = Instant::now();
-                        let mut editor = queue_for_ui
-                            .fan_editor
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        editor.on_action_failed();
-                        editor.push_to_ui(&app, now);
-                    }
-                    if let Some(ref gpu_state) = gpu_refresh {
-                        apply_gpu_state_to_ui(&app, Some(gpu_state));
-                    }
-                    if !queue_for_ui.has_pending_actions() {
-                        app.set_busy(false);
-                    }
-                    if !succeeded {
-                        if !app.window().is_visible() && app.show().is_ok() {
-                            app.invoke_refresh_requested();
-                        }
-                    } else {
-                        match &action {
-                            Action::Profile(_)
-                            | Action::CycleProfile
-                            | Action::OneShotCharge
-                            | Action::AcAutomation(_, _)
-                            | Action::BatteryAutomation(_, _)
-                            | Action::DisableNvidiaOnBattery(_)
-                            | Action::LinkedEpp(_)
-                            | Action::FanPreset(_, _)
-                            | Action::ApplyFanCurves { .. }
-                            | Action::ResetFanCurves(_)
-                            | Action::GpuMode(_)
-                            | Action::CancelGpu
-                            | Action::CpuTuning { .. }
-                            | Action::CpuLimit { .. }
-                            | Action::SpptLimit { .. }
-                            | Action::FpptLimit { .. }
-                            | Action::GpuTemperature(_)
-                            | Action::NvBoost(_) => {
-                                queue_for_ui.request_poll();
-                            }
-                            Action::DisplayRefresh { .. }
-                            | Action::BuiltinRefresh(_)
-                            | Action::DisplayOrientation { .. }
-                                if app.window().is_visible() =>
-                            {
-                                app.invoke_refresh_requested();
-                            }
-                            _ => {}
-                        }
-                    }
-                })
+                        rgb_preset_applied,
+                        result,
+                    },
+                )
             }
             WorkItem::Refresh(kind) => {
                 let refresh_seq = queue.current_sequence();
@@ -2996,55 +3137,15 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                 {
                     client = None;
                 }
-                queue.set_hardware_flags(
-                    snapshot.profile.is_some() || !snapshot.choices.is_empty(),
-                    snapshot.limit.is_some(),
-                );
-                queue.finish_refresh();
-                let queue_for_ui = queue.clone();
-                ui.upgrade_in_event_loop(move |app| {
-                    {
-                        let settings = queue_for_ui.settings_snapshot();
-                        let cache = queue_for_ui
-                            .display_cache
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        let selected = cache.selected_connector.clone();
-                        let preserve_builtin_bri = !queue_for_ui
-                            .can_apply_prop_at(&PropKey::BuiltinBrightness, refresh_seq);
-                        let preserve_ext_bri = !queue_for_ui
-                            .can_apply_prop_at(&PropKey::DisplayBrightness(selected), refresh_seq);
-                        let prev_builtin_bri = app.get_builtin_brightness();
-                        let prev_ext_bri = app.get_display_brightness();
-                        let failed_draft = queue_for_ui.failed_draft_for_selected(&cache);
-                        snapshot.display(&app, &cache, &settings, failed_draft, &queue_for_ui);
-                        queue_for_ui.sync_confirmations_after_snapshot(&app, &cache);
-                        if preserve_builtin_bri && prev_builtin_bri >= 0 {
-                            app.set_builtin_brightness(prev_builtin_bri);
-                        }
-                        if preserve_ext_bri && prev_ext_bri >= 0 {
-                            app.set_display_brightness(prev_ext_bri);
-                        }
-                    }
-                    if let Some((state, message)) = auto_refresh_notice {
-                        app.set_status_error(matches!(state, OutcomeState::OutcomeUnknown));
-                        app.set_action_outcome_state(state.as_str().into());
-                        app.set_action_outcome_target("builtin".into());
-                        app.set_status(message.into());
-                    }
-                    if let Some(report) = topology_result.filter(|report| {
-                        let target = report.target.as_label();
-                        app.get_action_outcome_target().as_str() == target
-                            && app.get_action_outcome_state().as_str() == "pending"
-                    }) {
-                        app.set_status_error(report.state != OutcomeState::Confirmed);
-                        app.set_action_outcome_state(report.state.as_str().into());
-                        app.set_status(report.message.into());
-                    }
-                    if force_ddc && !queue_for_ui.has_full_refresh_active_or_pending() {
-                        app.set_refreshing(false);
-                    }
-                })
+                complete_refresh_work(
+                    &queue,
+                    &ui,
+                    force_ddc,
+                    refresh_seq,
+                    snapshot,
+                    auto_refresh_notice,
+                    topology_result,
+                )
             }
         };
         if result.is_err() {
@@ -3378,7 +3479,7 @@ fn auto_refresh_target(
     Some(if ac_online? { high } else { low })
 }
 
-struct PendingTopologyChange {
+pub(crate) struct PendingTopologyChange {
     action: Action,
     report: ActionResultReport,
     deadline: Instant,
@@ -3530,7 +3631,7 @@ fn snapshot_same_monitor(prev: &ExternalDisplaySnapshot, next: &ExternalDisplayS
         && prev.edid_serial_binary == next.edid_serial_binary
 }
 
-fn merge_display_snapshot(
+pub(crate) fn merge_display_snapshot(
     cache: &mut DisplaySelectionState,
     disp: tuf_core::dbus::display::DisplaySnapshot,
     force_ddc: bool,
