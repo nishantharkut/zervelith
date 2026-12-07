@@ -4,7 +4,7 @@ pkgver=0.2.0
 pkgrel=1
 pkgdesc="Linux display brightness, DDC/CI monitor control, and adaptive hardware tuning GUI"
 arch=('x86_64' 'aarch64')
-url="https://github.com/nishantharkut/tuf-helper"
+url="https://github.com/nishantharkut/zervelith"
 license=('GPL-3.0-or-later')
 depends=('dbus' 'fontconfig' 'hicolor-icon-theme')
 makedepends=('cargo' 'git')
@@ -13,30 +13,30 @@ optdepends=(
   'ddcutil: external monitor DDC/CI control'
 )
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('71dab2ba0af6b89ea563a8f07958c5c6cef248cc77c02b6de9ee1ac01f9d6c1f')
+sha256sums=('c3416b7e098bfc8aa1f1aad4895d4bc9fab8529c393ece5ec90dd55b28e8786a')
 
 prepare() {
-  cd "$srcdir/$pkgname-$pkgver"
+  cd "$srcdir/zervelith-$pkgver"
   export RUSTUP_TOOLCHAIN=stable
   cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
 }
 
 build() {
-  cd "$srcdir/$pkgname-$pkgver"
+  cd "$srcdir/zervelith-$pkgver"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
   cargo build --frozen --release --workspace
 }
 
 check() {
-  cd "$srcdir/$pkgname-$pkgver"
+  cd "$srcdir/zervelith-$pkgver"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
   cargo test --frozen --workspace --all-targets
 }
 
 package() {
-  cd "$srcdir/$pkgname-$pkgver"
+  cd "$srcdir/zervelith-$pkgver"
   install -Dm755 "target/release/tuf-gui" "$pkgdir/usr/bin/tuf-gui"
   install -Dm644 "packaging/tuf-helper.desktop" "$pkgdir/usr/share/applications/tuf-helper.desktop"
   install -Dm644 "assets/tuf-helper.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/tuf-helper.svg"

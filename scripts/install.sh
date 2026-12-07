@@ -23,7 +23,7 @@ for arg in "$@"; do
             cat <<'EOF'
 Usage: ./scripts/install.sh [OPTIONS]
 
-Install TUF-Helper for the current desktop user (binary, SVG icon, and desktop launcher).
+Install Zervelith for the current desktop user (binary, SVG icon, and desktop launcher).
 
 Options:
   --no-build    Install existing target/release/tuf-gui without running cargo build
@@ -59,7 +59,7 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
         rm -f -- "$AUTOSTART"
     fi
     refresh_caches
-    echo "Removed TUF-Helper from $BIN_DIR and $DATA_DIR."
+    echo "Removed Zervelith from $BIN_DIR and $DATA_DIR."
     exit 0
 fi
 
@@ -95,7 +95,7 @@ else
 fi
 
 if [[ "$BUILD" -eq 1 ]]; then
-    echo "Building TUF-Helper release binary..."
+    echo "Building Zervelith release binary..."
     (
         cd "$ROOT_DIR"
         if git diff --quiet HEAD 2>/dev/null; then
@@ -187,7 +187,7 @@ done
 complete=true
 refresh_caches
 
-echo "Installed TUF-Helper to $BIN_DIR/tuf-gui"
+echo "Installed Zervelith to $BIN_DIR/tuf-gui"
 echo "Launcher installed at $APP_DIR/tuf-helper.desktop"
 if ! ls /dev/i2c-* >/dev/null 2>&1; then
     echo "Note: No /dev/i2c-* devices detected. Load 'i2c-dev' (sudo modprobe i2c-dev) for external DDC/CI monitors."

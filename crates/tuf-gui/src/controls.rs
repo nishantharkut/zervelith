@@ -257,7 +257,7 @@ fn recover_settings_at(config: &Path, settings: &AppSettings) -> io::Result<Path
     let original = fs::read(&path)?;
     if parse_settings(&original).is_ok() {
         return Err(io::Error::other(
-            "Saved preferences are readable. Reopen TUF-Helper to load them.",
+            "Saved preferences are readable. Reopen Zervelith to load them.",
         ));
     }
     let mut backup = tempfile::Builder::new()
@@ -269,7 +269,7 @@ fn recover_settings_at(config: &Path, settings: &AppSettings) -> io::Result<Path
     fs::File::open(config)?.sync_all()?;
     if fs::read(&path)? != original {
         return Err(io::Error::other(
-            "Saved preferences changed. Reopen TUF-Helper to load them.",
+            "Saved preferences changed. Reopen Zervelith to load them.",
         ));
     }
     write_settings_to(&path, settings)?;
