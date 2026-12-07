@@ -4,9 +4,9 @@
 
 TUF-Helper runs entirely as an unprivileged desktop user process:
 
-- **ASUS platform, fan curve, Aura, GPU, and battery settings** are handled exclusively over D-Bus via `asusd` (`xyz.ljones.Asusd`), subject to `asusd`'s own polkit/system authorization policies.
-- **Internal display brightness, refresh rate, and layout** use GNOME Mutter's session D-Bus API (`org.gnome.Mutter.DisplayConfig`).
-- **External monitor DDC/CI** opens only DRM-associated `/dev/i2c-*` character devices permitted to the active desktop user session via kernel `uaccess` udev rules, after matching connector EDID metadata.
+- **Platform power, cooling, Aura, GPU, and battery settings** are handled over system D-Bus via `asusd` (`xyz.ljones.Asusd`) or freedesktop `UPower.PowerProfiles`, subject to the daemon's own polkit authorization policies.
+- **Internal display brightness, refresh rate, and layout** use compositor session APIs (GNOME Mutter, KDE `kscreen-doctor`, wlroots/Hyprland/Sway, X11 `xrandr`) and `systemd-logind` (`SetBrightness` on system bus).
+- **External monitor DDC/CI (`ddcci-linux`)** opens only DRM-associated `/dev/i2c-*` character devices permitted to the active desktop user session via `uaccess` udev rules, after matching connector EDID metadata.
 - **No elevated `setuid` binaries, background root daemons, network telemetry, or remote updates** are included.
 
 ## Reporting a Vulnerability
