@@ -1,0 +1,474 @@
+import { LineEdit } from "std-widgets.slint";
+import { SegmentButton, StepMiniButton, Yaru } from "components.slint";
+
+export component FanCurveEditor inherits VerticalLayout {
+    in property <int> selected_fan: 0;
+    in property <int> selected_point: 0;
+    in property <[int]> temps;
+    in property <[int]> pwms;
+    in property <[float]> norm_xs;
+    in property <[float]> norm_ys;
+    in property <string> draft_path;
+    in property <string> baseline_path;
+
+    in property <bool> editable: true;
+    in property <bool> busy: false;
+    in property <bool> ppt_enabled: false;
+    in property <bool> custom_fans: false;
+    in property <bool> dirty: false;
+    in property <bool> can_apply: false;
+    in property <bool> profile_mismatch: false;
+    in property <string> draft_profile_name;
+    in property <bool> conflict: false;
+    in property <bool> reset_available: false;
+    in property <bool> reset_armed: false;
+
+    in property <int> point_temp: 40;
+    in property <int> point_pwm: 0;
+    in property <bool> temp_can_dec: true;
+    in property <bool> temp_can_inc: true;
+    in property <bool> pwm_can_dec: true;
+    in property <bool> pwm_can_inc: true;
+    in property <[string]> point_labels: ["P1", "P2", "P3", "P4", "P5", "P6", "P7", "P8"];
+
+    callback fan_selected(int);
+    callback point_selected(int);
+    callback point_stepped(int);
+    callback plot_clicked(float, float);
+    callback plot_dragged(float, float);
+    callback point_nudged(int, int);
+    callback numeric_temp_submitted(int);
+    callback numeric_pwm_submitted(int);
+    callback apply_clicked();
+    callback discard_clicked();
+    callback bios_automatic_clicked();
+    callback reset_firmware_clicked();
+
+    private property <bool> dragging: false;
+    private property <color> active_accent: root.selected_fan == 0 ? Yaru.blue : Yaru.accent;
+
+    changed point_temp => {
+        if !temp_input.has-focus {
+            temp_input.text = root.point_temp;
+        }
+    }
+    changed point_pwm => {
+        if !pwm_input.has-focus {
+            pwm_input.text = root.point_pwm;
+        }
+    }
+    changed selected_point => {
+        temp_input.text = root.point_temp;
+        pwm_input.text = root.point_pwm;
+    }
+
+    padding: 16px;
+    spacing: 10px;
+
+    // Fan selector + draft state badge
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: space-between;
+
+        HorizontalLayout {
+            spacing: 6px;
+            SegmentButton {
+                compact: true;
+                text: "CPU Fan";
+                active: root.selected_fan == 0;
+                clicked => { root.fan_selected(0); }
+            }
+            SegmentButton {
+                compact: true;
+                text: "GPU Fan";
+                active: root.selected_fan == 1;
+                clicked => { root.fan_selected(1); }
+            }
+        }
+
+        Rectangle {
+            border-radius: 6px;
+            background: root.profile_mismatch || root.conflict ? Yaru.error-bg : Yaru.badge-bg;
+            border-width: 1px;
+            border-color: root.profile_mismatch || root.conflict ? Yaru.error-border : Yaru.border;
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                padding-top: 4px;
+                padding-bottom: 4px;
+                Text {
+                    text: root.profile_mismatch ? ("Locked (" + root.draft_profile_name + " draft)")
+                        : (root.conflict ? "Baseline Conflict"
+                        : (root.dirty ? "Draft Unsaved" : "Synced"));
+                    color: root.profile_mismatch || root.conflict ? Yaru.error-text
+                        : (root.dirty ? Yaru.accent : Yaru.text-dim);
+                    font-size: 11px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+
+    if root.ppt_enabled : Rectangle {
+        border-radius: 8px;
+        background: Yaru.surface-2;
+        border-width: 1px;
+        border-color: Yaru.border;
+        HorizontalLayout {
+            padding: 10px;
+            Text {
+                text: "Restore Default CPU Power Tuning below before editing or applying custom fan curves.";
+                color: Yaru.text-dim;
+                font-size: 11.5px;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    if root.profile_mismatch : Rectangle {
+        border-radius: 8px;
+        background: Yaru.error-bg;
+        border-width: 1px;
+        border-color: Yaru.error-border;
+        HorizontalLayout {
+            padding: 10px;
+            Text {
+                text: "Unsaved draft belongs to '" + root.draft_profile_name + "'. Switch back to that profile to Apply, or Discard edits.";
+                color: Yaru.error-text;
+                font-size: 11.5px;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    if root.conflict && !root.profile_mismatch : Rectangle {
+        border-radius: 8px;
+        background: Yaru.error-bg;
+        border-width: 1px;
+        border-color: Yaru.error-border;
+        HorizontalLayout {
+            padding: 10px;
+            Text {
+                text: "Firmware curves changed externally since editing began (dashed line updated). Apply to overwrite or Discard to reload.";
+                color: Yaru.error-text;
+                font-size: 11.5px;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    // Legend row
+    Text {
+        text: "Solid: Draft curve  ·  Dashed: Saved baseline  ·  Keys: ←/→ °C, ↑/↓ %, [/] point";
+        color: Yaru.text-muted;
+        font-size: 10.5px;
+        wrap: word-wrap;
+    }
+
+    // Interactive 8-point plot
+    VerticalLayout {
+        spacing: 4px;
+        HorizontalLayout {
+            spacing: 6px;
+            VerticalLayout {
+                width: 34px;
+                padding-top: 4px;
+                padding-bottom: 4px;
+                alignment: space-between;
+                Text { text: "100%"; color: Yaru.text-muted; font-size: 10px; horizontal-alignment: right; }
+                Text { text: "50%"; color: Yaru.text-muted; font-size: 10px; horizontal-alignment: right; }
+                Text { text: "0%"; color: Yaru.text-muted; font-size: 10px; horizontal-alignment: right; }
+            }
+
+            graph_frame := Rectangle {
+                horizontal-stretch: 1;
+                height: 196px;
+                border-radius: 10px;
+                background: Yaru.chart-bg;
+                border-width: graph_keys.has-focus ? 2px : 1px;
+                border-color: graph_keys.has-focus ? Yaru.focus-ring : Yaru.chart-border;
+
+                graph_keys := FocusScope {
+                    enabled: true;
+                    accessible-role: slider;
+                    accessible-label: "Interactive fan curve editor graph";
+                    key-pressed(event) => {
+                        if event.text == Key.LeftArrow { root.point_nudged(-1, 0); return accept; }
+                        if event.text == Key.RightArrow { root.point_nudged(1, 0); return accept; }
+                        if event.text == Key.UpArrow { root.point_nudged(0, 1); return accept; }
+                        if event.text == Key.DownArrow { root.point_nudged(0, -1); return accept; }
+                        if event.text == Key.PageUp || event.text == "]" { root.point_stepped(1); return accept; }
+                        if event.text == Key.PageDown || event.text == "[" { root.point_stepped(-1); return accept; }
+                        if event.text == "1" { root.point_selected(0); return accept; }
+                        if event.text == "2" { root.point_selected(1); return accept; }
+                        if event.text == "3" { root.point_selected(2); return accept; }
+                        if event.text == "4" { root.point_selected(3); return accept; }
+                        if event.text == "5" { root.point_selected(4); return accept; }
+                        if event.text == "6" { root.point_selected(5); return accept; }
+                        if event.text == "7" { root.point_selected(6); return accept; }
+                        if event.text == "8" { root.point_selected(7); return accept; }
+                        return reject;
+                    }
+                }
+
+                // Padded inner plot matching normalized coordinates (0..1)
+                plot_area := Rectangle {
+                    x: 12px;
+                    y: 12px;
+                    width: parent.width - 24px;
+                    height: parent.height - 24px;
+
+                    // Horizontal duty grid lines (0%, 25%, 50%, 75%, 100%)
+                    for pct in [0.0, 0.25, 0.5, 0.75, 1.0] : Rectangle {
+                        x: 0px;
+                        y: (1.0 - pct) * parent.height;
+                        width: parent.width;
+                        height: 1px;
+                        background: Yaru.chart-grid;
+                    }
+
+                    // Vertical temperature grid lines (20, 50, 80, 110 C)
+                    for tx in [0.0, 0.3333, 0.6667, 1.0] : Rectangle {
+                        x: tx * parent.width;
+                        y: 0px;
+                        width: 1px;
+                        height: parent.height;
+                        background: Yaru.chart-grid;
+                    }
+
+                    // Saved baseline dashed polyline
+                    Path {
+                        width: parent.width;
+                        height: parent.height;
+                        commands: root.baseline_path;
+                        viewbox-x: 0;
+                        viewbox-y: 0;
+                        viewbox-width: 1000;
+                        viewbox-height: 1000;
+                        fit: fill;
+                        stroke: Yaru.text-dim;
+                        stroke-width: 1.7px;
+                    }
+
+                    // Draft solid polyline
+                    Path {
+                        width: parent.width;
+                        height: parent.height;
+                        commands: root.draft_path;
+                        viewbox-x: 0;
+                        viewbox-y: 0;
+                        viewbox-width: 1000;
+                        viewbox-height: 1000;
+                        fit: fill;
+                        stroke: root.active_accent;
+                        stroke-width: 2.6px;
+                    }
+
+                    // Interactive point handles
+                    for i in [0, 1, 2, 3, 4, 5, 6, 7] : Rectangle {
+                        property <float> nx: i < root.norm_xs.length ? root.norm_xs[i] : 0.0;
+                        property <float> ny: i < root.norm_ys.length ? root.norm_ys[i] : 1.0;
+                        property <bool> is_sel: i == root.selected_point;
+                        width: is_sel ? 16px : 11px;
+                        height: is_sel ? 16px : 11px;
+                        x: nx * parent.width - self.width / 2;
+                        y: ny * parent.height - self.height / 2;
+                        border-radius: self.width / 2;
+                        background: is_sel ? Yaru.surface : root.active_accent;
+                        border-width: is_sel ? 3px : 1.5px;
+                        border-color: is_sel ? (graph_keys.has-focus ? Yaru.focus-ring : root.active_accent) : Yaru.surface;
+                    }
+
+                    plot_touch := TouchArea {
+                        width: parent.width;
+                        height: parent.height;
+                        mouse-cursor: root.editable ? crosshair : pointer;
+                        pointer-event(event) => {
+                            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                                graph_keys.focus();
+                                root.dragging = true;
+                                root.plot_clicked(
+                                    clamp(self.mouse-x / max(1px, self.width), 0, 1),
+                                    clamp(self.mouse-y / max(1px, self.height), 0, 1)
+                                );
+                            } else if event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel {
+                                root.dragging = false;
+                            }
+                        }
+                        moved => {
+                            if root.dragging && root.editable {
+                                root.plot_dragged(
+                                    clamp(self.mouse-x / max(1px, self.width), 0, 1),
+                                    clamp(self.mouse-y / max(1px, self.height), 0, 1)
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Bottom temperature axis ticks aligned under graph_frame
+        HorizontalLayout {
+            padding-left: 48px;
+            padding-right: 12px;
+            alignment: space-between;
+            Text { text: "20°C"; color: Yaru.text-muted; font-size: 10px; }
+            Text { text: "50°C"; color: Yaru.text-muted; font-size: 10px; }
+            Text { text: "80°C"; color: Yaru.text-muted; font-size: 10px; }
+            Text { text: "110°C"; color: Yaru.text-muted; font-size: 10px; }
+        }
+    }
+
+    // 8-point selector strip (ensures overlapping points remain individually selectable by pointer & keyboard)
+    HorizontalLayout {
+        spacing: 4px;
+        for lbl[idx] in root.point_labels : SegmentButton {
+            horizontal-stretch: 1;
+            compact: true;
+            text: lbl;
+            active: root.selected_point == idx;
+            accessible_text: "Select point " + (idx + 1) + (idx < root.temps.length && idx < root.pwms.length ? (" (" + root.temps[idx] + "°C, " + root.pwms[idx] + "%)") : "");
+            clicked => { root.point_selected(idx); }
+        }
+    }
+
+    // Selected-point precision numeric + 1-unit controls
+    Rectangle {
+        border-radius: 8px;
+        background: Yaru.surface-2;
+        border-width: 1px;
+        border-color: Yaru.border;
+        HorizontalLayout {
+            padding: 10px;
+            spacing: 8px;
+            alignment: space-between;
+
+            Text {
+                text: "Point " + (root.selected_point + 1) + "/8";
+                color: Yaru.text;
+                font-size: 12px;
+                font-weight: 700;
+                vertical-alignment: center;
+            }
+
+            HorizontalLayout {
+                spacing: 4px;
+                StepMiniButton {
+                    symbol: "−";
+                    label: "Decrease selected point temperature by 1 degree Celsius";
+                    available: root.editable && !root.busy && root.temp_can_dec;
+                    clicked => { root.point_nudged(-1, 0); }
+                }
+                temp_input := LineEdit {
+                    width: 72px;
+                    text: root.point_temp;
+                    enabled: root.editable && !root.busy;
+                    accessible-label: "Selected point temperature in degrees Celsius";
+                    accepted => {
+                        if self.text != "" && self.text.is-float() && floor(self.text.to-float()) == self.text.to-float() {
+                            root.numeric_temp_submitted(self.text.to-float());
+                        } else {
+                            self.text = root.point_temp;
+                        }
+                    }
+                }
+                Text { text: "°C"; color: Yaru.text-dim; font-size: 12px; vertical-alignment: center; }
+                StepMiniButton {
+                    symbol: "+";
+                    label: "Increase selected point temperature by 1 degree Celsius";
+                    available: root.editable && !root.busy && root.temp_can_inc;
+                    clicked => { root.point_nudged(1, 0); }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 4px;
+                StepMiniButton {
+                    symbol: "−";
+                    label: "Decrease selected point fan duty by 1 percent";
+                    available: root.editable && !root.busy && root.pwm_can_dec;
+                    clicked => { root.point_nudged(0, -1); }
+                }
+                pwm_input := LineEdit {
+                    width: 72px;
+                    text: root.point_pwm;
+                    enabled: root.editable && !root.busy;
+                    accessible-label: "Selected point fan duty in percent";
+                    accepted => {
+                        if self.text != "" && self.text.is-float() && floor(self.text.to-float()) == self.text.to-float() {
+                            root.numeric_pwm_submitted(self.text.to-float());
+                        } else {
+                            self.text = root.point_pwm;
+                        }
+                    }
+                }
+                Text { text: "%"; color: Yaru.text-dim; font-size: 12px; vertical-alignment: center; }
+                StepMiniButton {
+                    symbol: "+";
+                    label: "Increase selected point fan duty by 1 percent";
+                    available: root.editable && !root.busy && root.pwm_can_inc;
+                    clicked => { root.point_nudged(0, 1); }
+                }
+            }
+        }
+    }
+
+    if root.reset_armed : Rectangle {
+        border-radius: 8px;
+        background: Yaru.error-bg;
+        border-width: 1px;
+        border-color: Yaru.error-border;
+        HorizontalLayout {
+            padding: 8px;
+            Text {
+                text: "Confirm Firmware Restore: click 'Confirm Reset' within 4s to restore BIOS default curve table and switch off custom curves.";
+                color: Yaru.error-text;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    // Explicit Apply, Discard, BIOS Automatic, and Gated Firmware Restore buttons
+    VerticalLayout {
+        spacing: 6px;
+        HorizontalLayout {
+            spacing: 8px;
+            SegmentButton {
+                horizontal-stretch: 1;
+                compact: true;
+                primary: true;
+                text: "Apply Draft";
+                available: !root.busy && root.can_apply;
+                clicked => { root.apply_clicked(); }
+            }
+            SegmentButton {
+                horizontal-stretch: 1;
+                compact: true;
+                text: "Discard Edits";
+                available: !root.busy && root.dirty;
+                clicked => { root.discard_clicked(); }
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            SegmentButton {
+                horizontal-stretch: 1;
+                compact: true;
+                text: "Use BIOS Automatic";
+                available: !root.busy && root.custom_fans;
+                clicked => { root.bios_automatic_clicked(); }
+            }
+            SegmentButton {
+                horizontal-stretch: 1;
+                compact: true;
+                primary: root.reset_armed;
+                text: root.reset_armed ? "Confirm Firmware Reset" : "Restore Firmware Curves";
+                available: !root.busy && root.editable && root.reset_available;
+                clicked => { root.reset_firmware_clicked(); }
+            }
+        }
+    }
+}

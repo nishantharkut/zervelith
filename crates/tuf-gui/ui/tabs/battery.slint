@@ -1,0 +1,271 @@
+import { LineEdit } from "std-widgets.slint";
+import {
+    ActionRow, ControlBlock, PreferencesCard, PreferencesGroupTitle, Reading, RowDivider,
+    SegmentButton, ToggleSwitch, Yaru
+} from "../components.slint";
+
+export component BatteryTab inherits VerticalLayout {
+    in property <bool> battery_present;
+    in property <bool> charge_available;
+    in property <bool> one_shot_charge_available;
+    in property <int> charge_limit;
+    in property <string> battery_limit;
+    in property <string> battery_health;
+    in property <string> battery_cycles;
+    in property <string> battery_state;
+    in property <string> ac_status;
+    in property <bool> auto_profile_available;
+    in property <bool> change_profile_on_ac;
+    in property <bool> change_profile_on_battery;
+    in property <int> profile_on_ac;
+    in property <int> profile_on_battery;
+    in property <[int]> profile_option_ids;
+    in property <[string]> profile_option_labels;
+    in property <bool> disable_nvidia_on_battery;
+    in property <bool> linked_epp;
+    in property <bool> busy;
+
+    callback charge_limit_changed(int);
+    callback custom_charge_requested(string);
+    callback one_shot_charge_requested();
+    callback ac_automation_changed(bool, int);
+    callback battery_automation_changed(bool, int);
+    callback disable_nvidia_on_battery_changed(bool);
+    callback linked_epp_changed(bool);
+
+    pure function profile_name_for(ids: [int], labels: [string], target: int) -> string {
+        if 0 < ids.length && 0 < labels.length && ids[0] == target { return labels[0]; }
+        if 1 < ids.length && 1 < labels.length && ids[1] == target { return labels[1]; }
+        if 2 < ids.length && 2 < labels.length && ids[2] == target { return labels[2]; }
+        if 3 < ids.length && 3 < labels.length && ids[3] == target { return labels[3]; }
+        if target == 0 { return "Balanced"; }
+        if target == 1 { return "Performance"; }
+        if target == 2 { return "Quiet"; }
+        if target == 3 { return "Low power"; }
+        return "Profile " + target;
+    }
+
+    spacing: 18px;
+    alignment: start;
+
+    if root.battery_present && (root.charge_available || root.one_shot_charge_available) : VerticalLayout {
+        spacing: 4px;
+        PreferencesGroupTitle {
+            text: "Charge Threshold";
+            description: "Stop charging before 100% to extend battery lifespan";
+        }
+        PreferencesCard {
+            if root.charge_available : ControlBlock {
+                title: "Preset Limit";
+                subtitle: "Confirmed firmware readback: " + (root.charge_limit >= 0 ? root.charge_limit + "%" : root.battery_limit);
+                detail: root.charge_limit >= 0 ? root.charge_limit + "%" : root.battery_limit;
+                for limit in [60, 80, 100] : SegmentButton {
+                    horizontal-stretch: 1;
+                    text: limit + "%";
+                    active: root.charge_limit == limit;
+                    available: root.charge_available && !root.busy;
+                    clicked => { root.charge_limit_changed(limit); }
+                }
+            }
+            if root.charge_available : RowDivider {}
+            if root.charge_available : ControlBlock {
+                title: "Custom Limit";
+                subtitle: "Whole percent from 20 to 100 (confirmed: " + (root.charge_limit >= 0 ? root.charge_limit + "%" : root.battery_limit) + ")";
+                target := LineEdit {
+                    horizontal-stretch: 1;
+                    placeholder-text: "20–100%";
+                    enabled: root.charge_available;
+                    accessible-label: "Custom charge limit in percent";
+                    accepted => { if !root.busy { root.custom_charge_requested(self.text); } }
+                }
+                SegmentButton {
+                    compact: true;
+                    primary: true;
+                    text: "Apply";
+                    available: root.charge_available && !root.busy && target.text != "";
+                    clicked => { root.custom_charge_requested(target.text); }
+                }
+            }
+            if root.charge_available && root.one_shot_charge_available : RowDivider {}
+            if root.one_shot_charge_available : ActionRow {
+                title: "One-Shot Full Charge";
+                subtitle: "Request firmware to charge to 100% once, then restore saved threshold (" + (root.charge_available && root.charge_limit >= 0 ? root.charge_limit + "%" : "saved limit") + ")";
+                SegmentButton {
+                    compact: true;
+                    text: "Charge to 100% Once";
+                    available: root.one_shot_charge_available && !root.busy;
+                    clicked => { root.one_shot_charge_requested(); }
+                }
+            }
+        }
+    }
+
+    if root.auto_profile_available : VerticalLayout {
+        spacing: 4px;
+        PreferencesGroupTitle {
+            text: "Power Profile Automation";
+            description: "Automatic asusd profile and GPU power rules on AC or battery";
+        }
+        PreferencesCard {
+            VerticalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                padding-top: 12px;
+                padding-bottom: 12px;
+                spacing: 10px;
+                HorizontalLayout {
+                    alignment: space-between;
+                    spacing: 12px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+                        Text {
+                            text: "Profile on AC Power";
+                            color: Yaru.text;
+                            font-size: 13px;
+                            font-weight: 500;
+                        }
+                        Text {
+                            text: root.change_profile_on_ac
+                                ? ("Confirmed enabled · target: " + root.profile_name_for(root.profile_option_ids, root.profile_option_labels, root.profile_on_ac))
+                                : ("Confirmed disabled · saved target: " + root.profile_name_for(root.profile_option_ids, root.profile_option_labels, root.profile_on_ac));
+                            color: Yaru.text-dim;
+                            font-size: 11.5px;
+                            wrap: word-wrap;
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        ToggleSwitch {
+                            label: "Switch platform profile on AC power";
+                            checked: root.change_profile_on_ac;
+                            available: root.auto_profile_available && !root.busy;
+                            toggled => { root.ac_automation_changed(!root.change_profile_on_ac, root.profile_on_ac); }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    for label[i] in root.profile_option_labels : SegmentButton {
+                        horizontal-stretch: 1;
+                        compact: true;
+                        text: label;
+                        active: root.profile_on_ac == root.profile_option_ids[i];
+                        available: !root.busy && root.auto_profile_available && root.change_profile_on_ac;
+                        clicked => {
+                            root.ac_automation_changed(true, root.profile_option_ids[i]);
+                        }
+                    }
+                }
+            }
+            RowDivider {}
+            VerticalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                padding-top: 12px;
+                padding-bottom: 12px;
+                spacing: 10px;
+                HorizontalLayout {
+                    alignment: space-between;
+                    spacing: 12px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+                        Text {
+                            text: "Profile on Battery Power";
+                            color: Yaru.text;
+                            font-size: 13px;
+                            font-weight: 500;
+                        }
+                        Text {
+                            text: root.change_profile_on_battery
+                                ? ("Confirmed enabled · target: " + root.profile_name_for(root.profile_option_ids, root.profile_option_labels, root.profile_on_battery))
+                                : ("Confirmed disabled · saved target: " + root.profile_name_for(root.profile_option_ids, root.profile_option_labels, root.profile_on_battery));
+                            color: Yaru.text-dim;
+                            font-size: 11.5px;
+                            wrap: word-wrap;
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        ToggleSwitch {
+                            label: "Switch platform profile on battery power";
+                            checked: root.change_profile_on_battery;
+                            available: root.auto_profile_available && !root.busy;
+                            toggled => { root.battery_automation_changed(!root.change_profile_on_battery, root.profile_on_battery); }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    for label[i] in root.profile_option_labels : SegmentButton {
+                        horizontal-stretch: 1;
+                        compact: true;
+                        text: label;
+                        active: root.profile_on_battery == root.profile_option_ids[i];
+                        available: !root.busy && root.auto_profile_available && root.change_profile_on_battery;
+                        clicked => {
+                            root.battery_automation_changed(true, root.profile_option_ids[i]);
+                        }
+                    }
+                }
+            }
+            RowDivider {}
+            ActionRow {
+                title: "Disable NVIDIA Powerd on Battery";
+                subtitle: "Prevents NVIDIA dynamic boost while unplugged";
+                ToggleSwitch {
+                    label: "Disable NVIDIA Powerd on battery";
+                    checked: root.disable_nvidia_on_battery;
+                    available: root.auto_profile_available && !root.busy;
+                    toggled => { root.disable_nvidia_on_battery_changed(!root.disable_nvidia_on_battery); }
+                }
+            }
+            RowDivider {}
+            ActionRow {
+                title: "Link CPU EPP to Platform Profile";
+                subtitle: "Synchronizes processor energy performance preference with active profile";
+                ToggleSwitch {
+                    label: "Link CPU EPP to platform profile";
+                    checked: root.linked_epp;
+                    available: root.auto_profile_available && !root.busy;
+                    toggled => { root.linked_epp_changed(!root.linked_epp); }
+                }
+            }
+        }
+    }
+
+    if root.battery_present : VerticalLayout {
+        spacing: 4px;
+        PreferencesGroupTitle {
+            text: "Battery Condition";
+            description: "Live hardware metrics from Linux power_supply sysfs";
+        }
+        PreferencesCard {
+            Reading {
+                label: "Capacity Health";
+                subtitle: "Current full charge vs design capacity";
+                value: root.battery_health;
+            }
+            RowDivider {}
+            Reading {
+                label: "Cycle Count";
+                subtitle: "Total charge cycles recorded";
+                value: root.battery_cycles;
+            }
+            RowDivider {}
+            Reading {
+                label: "Battery State";
+                subtitle: "Real-time power flow";
+                value: root.battery_state;
+            }
+            RowDivider {}
+            Reading {
+                label: "AC Power Adapter";
+                subtitle: "External charger connection status";
+                value: root.ac_status;
+            }
+        }
+    }
+
+}

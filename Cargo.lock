@@ -914,6 +914,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 
 [[package]]
+name = "ddcci-linux"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tempfile",
+]
+
+[[package]]
 name = "derive_more"
 version = "2.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3991,6 +3999,7 @@ dependencies = [
  "const-field-offset",
  "i-slint-backend-linuxkms",
  "i-slint-backend-selector",
+ "i-slint-backend-winit",
  "i-slint-common",
  "i-slint-core",
  "i-slint-core-macros",
@@ -4550,19 +4559,24 @@ checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 
 [[package]]
 name = "tuf-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
+ "ddcci-linux",
  "libc",
+ "serde",
+ "serde_json",
  "tempfile",
  "zbus",
 ]
 
 [[package]]
 name = "tuf-gui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "i-slint-backend-testing",
  "ksni",
+ "serde",
+ "serde_json",
  "slint",
  "slint-build",
  "tempfile",

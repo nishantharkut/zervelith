@@ -11,3 +11,6 @@
 .idea/
 .vscode/*
 !.vscode/extensions.json
+
+# Local agent instructions and scratch files
+.agents/

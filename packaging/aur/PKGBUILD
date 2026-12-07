@@ -1,0 +1,46 @@
+# Maintainer: Nishant Harkut <nhnishantharkut@gmail.com>
+pkgname=tuf-helper
+pkgver=0.2.0
+pkgrel=1
+pkgdesc="Linux display brightness, DDC/CI monitor control, and adaptive hardware tuning GUI"
+arch=('x86_64' 'aarch64')
+url="https://github.com/nishantharkut/zervelith"
+license=('GPL-3.0-or-later')
+depends=('dbus' 'fontconfig' 'hicolor-icon-theme')
+makedepends=('cargo' 'git')
+optdepends=(
+  'asusd: ASUS laptop fan curves, GPU MUX switching, battery limits, and Aura RGB'
+  'ddcutil: external monitor DDC/CI control'
+)
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('c3416b7e098bfc8aa1f1aad4895d4bc9fab8529c393ece5ec90dd55b28e8786a')
+
+prepare() {
+  cd "$srcdir/zervelith-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$srcdir/zervelith-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release --workspace
+}
+
+check() {
+  cd "$srcdir/zervelith-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen --workspace --all-targets
+}
+
+package() {
+  cd "$srcdir/zervelith-$pkgver"
+  install -Dm755 "target/release/tuf-gui" "$pkgdir/usr/bin/tuf-gui"
+  install -Dm644 "packaging/tuf-helper.desktop" "$pkgdir/usr/share/applications/tuf-helper.desktop"
+  install -Dm644 "assets/tuf-helper.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/tuf-helper.svg"
+  install -Dm644 "packaging/io.github.nishantharkut.TufHelper.metainfo.xml" \
+    "$pkgdir/usr/share/metainfo/io.github.nishantharkut.TufHelper.metainfo.xml"
+  install -Dm644 "LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

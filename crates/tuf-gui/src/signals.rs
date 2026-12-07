@@ -3,7 +3,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use slint::{ComponentHandle, Weak};
+use slint::Weak;
 use zbus::blocking::{connection::Builder, Connection, MessageIterator};
 use zbus::message::Type;
 use zbus::proxy::CacheProperties;
@@ -54,32 +54,6 @@ impl BurstEvent {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ThemeSync {
-    last_portal_dark: bool,
-    overridden: bool,
-}
-
-impl ThemeSync {
-    fn new(initial_dark: bool) -> Self {
-        Self {
-            last_portal_dark: initial_dark,
-            overridden: false,
-        }
-    }
-
-    fn next_dark_mode(&mut self, current_ui_dark: bool, portal_dark: bool) -> Option<bool> {
-        if !self.overridden && current_ui_dark != self.last_portal_dark {
-            self.overridden = true;
-        }
-        if self.overridden {
-            return None;
-        }
-        self.last_portal_dark = portal_dark;
-        Some(portal_dark)
-    }
-}
-
 fn extract_portal_u32(val: &Value<'_>) -> Option<u32> {
     match val {
         Value::U32(n) => Some(*n),
@@ -90,7 +64,7 @@ fn extract_portal_u32(val: &Value<'_>) -> Option<u32> {
 
 /// Reads `org.freedesktop.appearance` `color-scheme` from `org.freedesktop.portal.Settings`
 /// (`1 => dark`, `2 => light`, fallback `true`).
-pub fn read_portal_dark_mode() -> bool {
+fn read_portal_dark_mode() -> bool {
     read_portal_dark_mode_result().unwrap_or(true)
 }
 
@@ -102,13 +76,11 @@ fn read_portal_dark_mode_result() -> zbus::Result<bool> {
         .interface("org.freedesktop.portal.Settings")?
         .cache_properties(CacheProperties::No)
         .build()?;
-    let value: OwnedValue = match proxy.call(
-        "ReadOne",
-        &("org.freedesktop.appearance", "color-scheme"),
-    ) {
-        Ok(val) => val,
-        Err(_) => proxy.call("Read", &("org.freedesktop.appearance", "color-scheme"))?,
-    };
+    let value: OwnedValue =
+        match proxy.call("ReadOne", &("org.freedesktop.appearance", "color-scheme")) {
+            Ok(val) => val,
+            Err(_) => proxy.call("Read", &("org.freedesktop.appearance", "color-scheme"))?,
+        };
     Ok(extract_portal_u32(&value).is_none_or(controls::portal_color_scheme_to_dark))
 }
 
@@ -160,7 +132,7 @@ impl Drop for SignalHandle {
 
 /// Starts background D-Bus signal listeners that coalesce external hardware,
 /// AC power, portal theme, and display topology changes into UI refreshes without idle polling.
-pub fn spawn(queue: HardwareQueue, ui: Weak<AppWindow>, initial_dark: bool) -> SignalHandle {
+pub fn spawn(queue: HardwareQueue, ui: Weak<AppWindow>) -> SignalHandle {
     let (ev_tx, ev_rx) = mpsc::channel::<BurstEvent>();
     let stop = SignalStop::default();
 
@@ -176,6 +148,24 @@ pub fn spawn(queue: HardwareQueue, ui: Weak<AppWindow>, initial_dark: bool) -> S
         .name("tuf-sig-upower".into())
         .spawn(move || listen_upower(&upower_tx, &upower_stop));
 
+    for (name, path) in [
+        ("tuf-sig-ppd", "/org/freedesktop/UPower/PowerProfiles"),
+        ("tuf-sig-ppd-legacy", "/net/hadess/PowerProfiles"),
+    ] {
+        let pp_tx = ev_tx.clone();
+        let pp_stop = stop.clone();
+        let _ = thread::Builder::new()
+            .name(name.into())
+            .spawn(move || listen_power_profiles(path, &pp_tx, &pp_stop));
+    }
+
+    let owner_tx = ev_tx.clone();
+    let owner_stop = stop.clone();
+    let _ = thread::Builder::new()
+        .name("tuf-sig-service-owner".into())
+        .spawn(move || listen_system_service_changes(&owner_tx, &owner_stop));
+
+    // Match rules can be installed before the compositor service owns its name.
     let mutter_monitors_tx = ev_tx.clone();
     let mutter_monitors_stop = stop.clone();
     let _ = thread::Builder::new()
@@ -191,12 +181,12 @@ pub fn spawn(queue: HardwareQueue, ui: Weak<AppWindow>, initial_dark: bool) -> S
     let portal_stop = stop.clone();
     let _ = thread::Builder::new()
         .name("tuf-sig-portal".into())
-        .spawn(move || listen_portal_theme(portal_ui, initial_dark, &portal_stop));
+        .spawn(move || listen_portal_theme(portal_ui, &portal_stop));
 
     let dispatch_stop = stop.clone();
     let _ = thread::Builder::new()
         .name("tuf-sig-dispatch".into())
-        .spawn(move || debounce_loop(ev_rx, queue, ui, dispatch_stop));
+        .spawn(move || debounce_loop(ev_rx, queue, dispatch_stop));
 
     SignalHandle { stop }
 }
@@ -222,12 +212,7 @@ fn collect_burst(
     }
 }
 
-fn debounce_loop(
-    rx: Receiver<BurstEvent>,
-    queue: HardwareQueue,
-    ui: Weak<AppWindow>,
-    stop: SignalStop,
-) {
+fn debounce_loop(rx: Receiver<BurstEvent>, queue: HardwareQueue, stop: SignalStop) {
     while !stop.is_stopped() && !queue.is_shutdown() {
         let Ok(first) = rx.recv() else {
             return;
@@ -241,29 +226,45 @@ fn debounce_loop(
         if stop.is_stopped() || queue.is_shutdown() {
             return;
         }
-        let q = queue.clone();
-        if ui
-            .upgrade_in_event_loop(move |app| {
-                if !app.window().is_visible() {
-                    if pending.power && q.is_auto_refresh_enabled() && !app.get_busy() {
-                        q.request_poll();
-                    }
-                    return;
-                }
-                match pending.refresh {
-                    Some(RefreshKind::Full) => app.invoke_refresh_requested(),
-                    Some(RefreshKind::Fast) | None => {
-                        if !app.get_busy() && !app.get_refreshing() {
-                            q.request_poll();
-                        }
-                    }
-                }
-            })
-            .is_err()
-        {
-            return;
+        match pending.refresh {
+            Some(RefreshKind::Full) => {
+                queue.request_full_refresh();
+            }
+            Some(RefreshKind::Fast) => queue.request_reconcile(),
+            None => {}
         }
     }
+}
+
+fn listen_system_service_changes(tx: &Sender<BurstEvent>, stop: &SignalStop) {
+    run_filtered_listener(
+        stop,
+        Connection::system,
+        || {
+            MatchRule::builder()
+                .msg_type(Type::Signal)
+                .sender("org.freedesktop.DBus")
+                .and_then(|b| b.interface("org.freedesktop.DBus"))
+                .and_then(|b| b.member("NameOwnerChanged"))
+                .map(|b| b.build())
+        },
+        tx,
+        BurstEvent::from_refresh(RefreshKind::Fast),
+        |message| {
+            message
+                .body()
+                .deserialize::<(&str, &str, &str)>()
+                .is_ok_and(|(name, _, _)| {
+                    matches!(
+                        name,
+                        "xyz.ljones.Asusd"
+                            | "org.freedesktop.UPower"
+                            | "org.freedesktop.UPower.PowerProfiles"
+                            | "net.hadess.PowerProfiles"
+                    )
+                })
+        },
+    );
 }
 
 fn listen_asusd(tx: &Sender<BurstEvent>, stop: &SignalStop) {
@@ -300,6 +301,23 @@ fn listen_upower(tx: &Sender<BurstEvent>, stop: &SignalStop) {
     );
 }
 
+fn listen_power_profiles(path: &'static str, tx: &Sender<BurstEvent>, stop: &SignalStop) {
+    run_listener(
+        stop,
+        Connection::system,
+        || {
+            MatchRule::builder()
+                .msg_type(Type::Signal)
+                .path(path)
+                .and_then(|b| b.interface("org.freedesktop.DBus.Properties"))
+                .and_then(|b| b.member("PropertiesChanged"))
+                .map(|b| b.build())
+        },
+        tx,
+        BurstEvent::from_refresh(RefreshKind::Fast),
+    );
+}
+
 fn listen_mutter_monitors(tx: &Sender<BurstEvent>, stop: &SignalStop) {
     run_listener(
         stop,
@@ -333,50 +351,51 @@ fn listen_mutter_properties(tx: &Sender<BurstEvent>, stop: &SignalStop) {
     );
 }
 
-fn listen_portal_theme(ui: Weak<AppWindow>, initial_dark: bool, stop: &SignalStop) {
-    let sync = Arc::new(Mutex::new(ThemeSync::new(initial_dark)));
-    let mut backoff = RECONNECT_INITIAL;
-    let mut had_disconnect = false;
-    while !stop.is_stopped() {
-        let Ok(rule) = MatchRule::builder()
+fn portal_theme_messages() -> zbus::Result<MessageIterator> {
+    let connection = Builder::session()?.method_timeout(PORTAL_TIMEOUT).build()?;
+    let messages = MessageIterator::from(&connection);
+    let bus = zbus::blocking::fdo::DBusProxy::new(&connection)?;
+    bus.add_match_rule(
+        MatchRule::builder()
             .msg_type(Type::Signal)
-            .path("/org/freedesktop/portal/desktop")
-            .and_then(|b| b.interface("org.freedesktop.portal.Settings"))
-            .and_then(|b| b.member("SettingChanged"))
-            .map(|b| b.build())
-        else {
-            return;
-        };
-        match Connection::session() {
-            Ok(conn) => {
-                if let Ok(iter) = MessageIterator::for_match_rule(rule, &conn, Some(8)) {
-                    if std::mem::take(&mut had_disconnect) {
-                        let dark = read_portal_dark_mode();
-                        if apply_portal_theme(&ui, &sync, dark).is_err() {
-                            return;
-                        }
-                    }
-                    backoff = RECONNECT_INITIAL;
-                    for msg in iter {
-                        if stop.is_stopped() {
-                            return;
-                        }
-                        match msg {
-                            Ok(message) => {
-                                if let Some(dark) = parse_portal_setting_changed(&message) {
-                                    if apply_portal_theme(&ui, &sync, dark).is_err() {
-                                        return;
-                                    }
-                                }
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                }
-                had_disconnect = true;
+            .sender("org.freedesktop.portal.Desktop")?
+            .path("/org/freedesktop/portal/desktop")?
+            .interface("org.freedesktop.portal.Settings")?
+            .member("SettingChanged")?
+            .build(),
+    )?;
+    bus.add_match_rule(
+        MatchRule::builder()
+            .msg_type(Type::Signal)
+            .sender("org.freedesktop.DBus")?
+            .path("/org/freedesktop/DBus")?
+            .interface("org.freedesktop.DBus")?
+            .member("NameOwnerChanged")?
+            .add_arg("org.freedesktop.portal.Desktop")?
+            .build(),
+    )?;
+    Ok(messages)
+}
+
+fn listen_portal_theme(ui: Weak<AppWindow>, stop: &SignalStop) {
+    let mut backoff = RECONNECT_INITIAL;
+    while !stop.is_stopped() {
+        if let Ok(messages) = portal_theme_messages() {
+            if apply_portal_theme(&ui, read_portal_dark_mode()).is_err() {
+                return;
             }
-            Err(_) => {
-                had_disconnect = true;
+            backoff = RECONNECT_INITIAL;
+            for message in messages {
+                if stop.is_stopped() {
+                    return;
+                }
+                let Ok(message) = message else { break };
+                let Some(dark) = portal_theme_change(&message) else {
+                    continue;
+                };
+                if apply_portal_theme(&ui, dark).is_err() {
+                    return;
+                }
             }
         }
         if stop.wait_timeout(backoff) {
@@ -388,16 +407,31 @@ fn listen_portal_theme(ui: Weak<AppWindow>, initial_dark: bool, stop: &SignalSto
 
 fn apply_portal_theme(
     ui: &Weak<AppWindow>,
-    sync: &Arc<Mutex<ThemeSync>>,
     portal_dark: bool,
 ) -> Result<(), slint::EventLoopError> {
-    let sync = Arc::clone(sync);
-    ui.upgrade_in_event_loop(move |app| {
-        let mut guard = sync.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(next_dark) = guard.next_dark_mode(app.get_dark_mode(), portal_dark) {
-            app.set_dark_mode(next_dark);
+    ui.upgrade_in_event_loop(move |app| update_system_theme(&app, portal_dark))
+}
+
+fn update_system_theme(app: &AppWindow, portal_dark: bool) {
+    app.set_system_dark_mode(portal_dark);
+    if app.get_theme_preference() == controls::ThemePreference::System as i32 {
+        app.set_dark_mode(portal_dark);
+    }
+}
+
+fn portal_theme_change(msg: &zbus::Message) -> Option<bool> {
+    match msg.header().member()?.as_str() {
+        "SettingChanged" => parse_portal_setting_changed(msg),
+        "NameOwnerChanged" => {
+            let (name, _, owner): (String, String, String) = msg.body().deserialize().ok()?;
+            if name == "org.freedesktop.portal.Desktop" {
+                Some(owner.is_empty() || read_portal_dark_mode())
+            } else {
+                None
+            }
         }
-    })
+        _ => None,
+    }
 }
 
 fn parse_portal_setting_changed(msg: &zbus::Message) -> Option<bool> {
@@ -417,6 +451,17 @@ fn run_listener<'a>(
     tx: &Sender<BurstEvent>,
     event: BurstEvent,
 ) {
+    run_filtered_listener(stop, connect, build_rule, tx, event, |_| true);
+}
+
+fn run_filtered_listener<'a>(
+    stop: &SignalStop,
+    connect: impl Fn() -> zbus::Result<Connection>,
+    build_rule: impl Fn() -> zbus::Result<MatchRule<'a>>,
+    tx: &Sender<BurstEvent>,
+    event: BurstEvent,
+    accept: impl Fn(&zbus::Message) -> bool,
+) {
     let mut backoff = RECONNECT_INITIAL;
     let mut had_disconnect = false;
     while !stop.is_stopped() {
@@ -435,11 +480,10 @@ fn run_listener<'a>(
                             return;
                         }
                         match msg {
-                            Ok(_) => {
-                                if tx.send(event).is_err() {
-                                    return;
-                                }
+                            Ok(message) if accept(&message) && tx.send(event).is_err() => {
+                                return;
                             }
+                            Ok(_) => {}
                             Err(_) => break,
                         }
                     }
@@ -463,9 +507,18 @@ mod tests {
 
     #[test]
     fn refresh_kind_prefers_full_when_burst_mixes_signals() {
-        assert_eq!(RefreshKind::Fast.merge(RefreshKind::Fast), RefreshKind::Fast);
-        assert_eq!(RefreshKind::Fast.merge(RefreshKind::Full), RefreshKind::Full);
-        assert_eq!(RefreshKind::Full.merge(RefreshKind::Fast), RefreshKind::Full);
+        assert_eq!(
+            RefreshKind::Fast.merge(RefreshKind::Fast),
+            RefreshKind::Fast
+        );
+        assert_eq!(
+            RefreshKind::Fast.merge(RefreshKind::Full),
+            RefreshKind::Full
+        );
+        assert_eq!(
+            RefreshKind::Full.merge(RefreshKind::Fast),
+            RefreshKind::Full
+        );
     }
 
     #[test]
@@ -508,15 +561,18 @@ mod tests {
     }
 
     #[test]
-    fn portal_theme_sync_respects_in_session_manual_override() {
-        let mut sync = ThemeSync::new(true);
-        assert_eq!(sync.next_dark_mode(true, false), Some(false));
-        assert_eq!(sync.next_dark_mode(false, true), Some(true));
-
-        // User manually flipped UI dark_mode to false while portal was true.
-        assert_eq!(sync.next_dark_mode(false, false), None);
-        // Subsequent portal updates stay ignored after manual override.
-        assert_eq!(sync.next_dark_mode(false, true), None);
+    fn portal_signal_updates_system_theme_and_preserves_explicit_theme() {
+        i_slint_backend_testing::init_no_event_loop();
+        let app = AppWindow::new().unwrap();
+        update_system_theme(&app, false);
+        assert!(!app.get_dark_mode());
+        app.set_theme_preference(controls::ThemePreference::Light as i32);
+        update_system_theme(&app, true);
+        assert!(!app.get_dark_mode());
+        assert!(app.get_system_dark_mode());
+        app.set_theme_preference(controls::ThemePreference::System as i32);
+        update_system_theme(&app, true);
+        assert!(app.get_dark_mode());
     }
 
     #[test]

@@ -1,10 +1,12 @@
 use std::fs;
 use std::path::Path;
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct NvidiaRuntime {
     pub state: Option<String>,
     pub outputs: Option<Vec<String>>,
+    pub temp_c: Option<f32>,
+    pub temp_unavailable_reason: Option<String>,
 }
 
 impl NvidiaRuntime {
@@ -48,11 +50,67 @@ impl NvidiaRuntime {
             }
         }
         outputs.sort_unstable();
+        let (temp_c, temp_unavailable_reason) = read_nvidia_temp_safely(&path, state.as_deref());
         Some(Self {
             state,
             outputs: complete.then_some(outputs),
+            temp_c,
+            temp_unavailable_reason,
         })
     }
+}
+
+fn read_nvidia_temp_safely(
+    card_path: &Path,
+    runtime_status: Option<&str>,
+) -> (Option<f32>, Option<String>) {
+    match runtime_status {
+        Some("active") => {}
+        Some(state) => {
+            return (
+                None,
+                Some(format!("Unavailable while dGPU is {state} (avoids wakeup)")),
+            );
+        }
+        None => {
+            return (
+                None,
+                Some("Unavailable: dGPU runtime power state unknown".into()),
+            );
+        }
+    }
+    let hwmon_dir = card_path.join("device/hwmon");
+    let Ok(entries) = fs::read_dir(&hwmon_dir) else {
+        return (
+            None,
+            Some("No non-waking kernel hwmon sensor exposed".into()),
+        );
+    };
+    let mut dirs: Vec<_> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("hwmon"))
+        })
+        .collect();
+    dirs.sort();
+    for dir in dirs {
+        let Ok(raw) = fs::read_to_string(dir.join("temp1_input")) else {
+            continue;
+        };
+        if let Ok(millideg) = raw.trim().parse::<i32>() {
+            let deg = millideg as f32 / 1_000.0;
+            if (-20.0..=150.0).contains(&deg) {
+                return (Some(deg), None);
+            }
+        }
+    }
+    (
+        None,
+        Some("No non-waking kernel hwmon sensor exposed".into()),
+    )
 }
 
 #[cfg(test)]
@@ -79,6 +137,29 @@ mod tests {
         let info = NvidiaRuntime::read_at(dir).unwrap();
         assert_eq!(info.state, Some("active".into()));
         assert_eq!(info.outputs, Some(vec!["HDMI-A-1".into()]));
+        assert_eq!(info.temp_c, None);
+        assert!(info
+            .temp_unavailable_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("hwmon")));
+
+        // Add non-waking kernel hwmon sensor under the active card.
+        let hwmon_temp = dir.join("card2/device/hwmon/hwmon3/temp1_input");
+        std::fs::create_dir_all(hwmon_temp.parent().unwrap()).unwrap();
+        std::fs::write(&hwmon_temp, "54000\n").unwrap();
+        let active_with_sensor = NvidiaRuntime::read_at(dir).unwrap();
+        assert_eq!(active_with_sensor.temp_c, Some(54.0));
+        assert_eq!(active_with_sensor.temp_unavailable_reason, None);
+
+        // When dGPU is suspended, hwmon must NOT be polled even if the path exists.
+        std::fs::write(dir.join("card2/device/power/runtime_status"), "suspended\n").unwrap();
+        let suspended = NvidiaRuntime::read_at(dir).unwrap();
+        assert_eq!(suspended.state, Some("suspended".into()));
+        assert_eq!(suspended.temp_c, None);
+        assert!(suspended
+            .temp_unavailable_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("suspended")));
 
         std::fs::remove_file(dir.join("card2-HDMI-A-1/enabled")).unwrap();
         assert_eq!(NvidiaRuntime::read_at(dir).unwrap().outputs, None);

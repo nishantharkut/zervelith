@@ -1,0 +1,193 @@
+import { ComboBox, LineEdit } from "std-widgets.slint";
+import {
+    ActionRow, ColorSwatch, ControlBlock, PreferencesCard, PreferencesGroupTitle,
+    RowDivider, SegmentButton, Yaru
+} from "../components.slint";
+
+export component LightingTab inherits VerticalLayout {
+    in property <bool> aura_ambiguous: false;
+    in property <string> aura_unavailable_reason;
+    in property <int> brightness;
+    in property <int> brightness_choices;
+    in property <[int]> aura_ids;
+    in property <[string]> aura_names;
+    in property <int> aura_mode_id: -1;
+    in property <string> current_effect;
+    in property <bool> static_color_available;
+    in property <string> active_color;
+    in property <bool> busy;
+
+    callback brightness_changed(int);
+    callback aura_mode_changed(int);
+    callback aura_color_selected(string);
+
+    private property <int> draft_effect_idx: -1;
+    private property <bool> effect_dirty: false;
+
+    pure function find_aura_idx(ids: [int], mode: int) -> int {
+        if mode < 0 { return -1; }
+        if 0 < ids.length && ids[0] == mode { return 0; }
+        if 1 < ids.length && ids[1] == mode { return 1; }
+        if 2 < ids.length && ids[2] == mode { return 2; }
+        if 3 < ids.length && ids[3] == mode { return 3; }
+        if 4 < ids.length && ids[4] == mode { return 4; }
+        if 5 < ids.length && ids[5] == mode { return 5; }
+        if 6 < ids.length && ids[6] == mode { return 6; }
+        if 7 < ids.length && ids[7] == mode { return 7; }
+        if 8 < ids.length && ids[8] == mode { return 8; }
+        if 9 < ids.length && ids[9] == mode { return 9; }
+        if 10 < ids.length && ids[10] == mode { return 10; }
+        if 11 < ids.length && ids[11] == mode { return 11; }
+        if 12 < ids.length && ids[12] == mode { return 12; }
+        if 13 < ids.length && ids[13] == mode { return 13; }
+        if 14 < ids.length && ids[14] == mode { return 14; }
+        if 15 < ids.length && ids[15] == mode { return 15; }
+        return -1;
+    }
+
+    init => {
+        root.draft_effect_idx = root.find_aura_idx(root.aura_ids, root.aura_mode_id);
+        root.effect_dirty = false;
+    }
+    changed aura_mode_id => {
+        root.draft_effect_idx = root.find_aura_idx(root.aura_ids, root.aura_mode_id);
+        root.effect_dirty = false;
+    }
+    changed aura_ids => {
+        if !root.effect_dirty {
+            root.draft_effect_idx = root.find_aura_idx(root.aura_ids, root.aura_mode_id);
+        }
+    }
+
+    function supported(mask: int, bit: int) -> bool {
+        return mod(floor(mask / bit), 2) == 1;
+    }
+
+    spacing: 18px;
+    alignment: start;
+
+    if root.aura_ambiguous : Rectangle {
+        border-radius: 10px;
+        background: Yaru.error-bg;
+        border-width: 1px;
+        border-color: Yaru.error-border;
+        HorizontalLayout {
+            padding: 12px;
+            Text {
+                text: root.aura_unavailable_reason != ""
+                    ? root.aura_unavailable_reason
+                    : "Multiple Aura devices detected. Keyboard writes are disabled until the built-in device can be identified safely.";
+                color: Yaru.error-text;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    VerticalLayout {
+        spacing: 4px;
+        PreferencesGroupTitle {
+            text: "Keyboard Backlight";
+            description: "Illumination intensity for the built-in ASUS keyboard";
+        }
+        PreferencesCard {
+            ControlBlock {
+                title: "Brightness Level";
+                detail: root.aura_ambiguous ? "Writes Locked" : (root.brightness_choices == 0 ? "Unavailable" : "");
+                for choice[i] in [
+                    { label: "Off", bit: 1 },
+                    { label: "Low", bit: 2 },
+                    { label: "Medium", bit: 4 },
+                    { label: "High", bit: 8 }
+                ] : SegmentButton {
+                    horizontal-stretch: 1;
+                    text: choice.label;
+                    active: root.brightness == i;
+                    available: !root.aura_ambiguous && root.supported(root.brightness_choices, choice.bit) && !root.busy;
+                    clicked => { root.brightness_changed(i); }
+                }
+            }
+        }
+    }
+
+    VerticalLayout {
+        spacing: 4px;
+        PreferencesGroupTitle {
+            text: "Aura Dynamic Effects";
+            description: "Hardware RGB animation presets (draft selection until Apply)";
+        }
+        PreferencesCard {
+            ControlBlock {
+                title: "Active Effect";
+                subtitle: root.effect_dirty && root.draft_effect_idx >= 0 && root.draft_effect_idx < root.aura_names.length
+                    ? ("Draft selected: " + root.aura_names[root.draft_effect_idx] + " (not yet applied)")
+                    : "Confirmed active effect: " + root.current_effect;
+                detail: root.current_effect;
+                effect := ComboBox {
+                    horizontal-stretch: 1;
+                    model: root.aura_names;
+                    current-index: root.draft_effect_idx;
+                    enabled: !root.aura_ambiguous && root.aura_names.length > 0;
+                    accessible-label: "Choose keyboard effect";
+                    selected(value) => {
+                        root.draft_effect_idx = self.current-index;
+                        root.effect_dirty = self.current-index != root.find_aura_idx(root.aura_ids, root.aura_mode_id);
+                    }
+                }
+                SegmentButton {
+                    compact: true;
+                    primary: true;
+                    text: "Apply Effect";
+                    available: !root.aura_ambiguous && root.draft_effect_idx >= 0 && root.draft_effect_idx < root.aura_ids.length && !root.busy;
+                    clicked => { root.aura_mode_changed(root.aura_ids[root.draft_effect_idx]); }
+                }
+            }
+        }
+    }
+
+    if root.static_color_available && !root.aura_ambiguous : VerticalLayout {
+        spacing: 4px;
+        PreferencesGroupTitle {
+            text: "Static LED Color";
+            description: "Quick color swatches or custom #RRGGBB hex value";
+        }
+        PreferencesCard {
+            ActionRow {
+                title: "Preset Swatches";
+                subtitle: root.active_color == "" ? "Choose a color" : "Active: " + root.active_color;
+                for preset in [
+                    { swatch: #E95420, code: "#E95420", label: "Orange" },
+                    { swatch: #00ffff, code: "#00FFFF", label: "Cyan" },
+                    { swatch: #ff0033, code: "#FF0033", label: "Red" },
+                    { swatch: #aa00ff, code: "#AA00FF", label: "Purple" },
+                    { swatch: #00ff66, code: "#00FF66", label: "Green" },
+                    { swatch: #ffffff, code: "#FFFFFF", label: "White" },
+                ] : ColorSwatch {
+                    swatch_color: preset.swatch;
+                    label: preset.label;
+                    selected: root.active_color == preset.code;
+                    available: !root.busy;
+                    clicked => { root.aura_color_selected(preset.code); }
+                }
+            }
+            RowDivider {}
+            ControlBlock {
+                title: "Custom Hex Color";
+                subtitle: root.brightness == 0 ? "Applying a color turns backlight on" : "Six-digit hex value";
+                hex := LineEdit {
+                    horizontal-stretch: 1;
+                    placeholder-text: "#RRGGBB";
+                    accessible-label: "Six-digit hex color";
+                    accepted => { if !root.busy { root.aura_color_selected(self.text); } }
+                }
+                SegmentButton {
+                    compact: true;
+                    primary: true;
+                    text: "Apply Color";
+                    available: hex.text != "" && !root.busy;
+                    clicked => { root.aura_color_selected(hex.text); }
+                }
+            }
+        }
+    }
+}
