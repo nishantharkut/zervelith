@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/ddcci-linux",
     "crates/tuf-core",
     "crates/tuf-gui",
 ]
