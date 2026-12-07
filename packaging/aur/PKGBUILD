@@ -1,6 +1,6 @@
 # Maintainer: Nishant Harkut <nhnishantharkut@gmail.com>
 pkgname=tuf-helper
-pkgver=0.2.0
+pkgver=0.3.0
 pkgrel=1
 pkgdesc="Linux display brightness, DDC/CI monitor control, and adaptive hardware tuning GUI"
 arch=('x86_64' 'aarch64')
@@ -13,7 +13,7 @@ optdepends=(
   'ddcutil: external monitor DDC/CI control'
 )
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('c3416b7e098bfc8aa1f1aad4895d4bc9fab8529c393ece5ec90dd55b28e8786a')
+sha256sums=('8754a1108d03625aa14cead319af1de5f134df957b7b8b5c1e1672e93b556444')
 
 prepare() {
   cd "$srcdir/zervelith-$pkgver"
