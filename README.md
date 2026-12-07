@@ -1,40 +1,72 @@
 <div align="center">
-  <img src="assets/tuf-helper.svg" alt="Zervelith emblem" width="68" height="68" />
+  <img src="assets/tuf-helper.svg" alt="Zervelith emblem" width="72" height="72" />
   <h1>Zervelith</h1>
   <p>
     <strong>Linux Display &amp; Hardware Control Center</strong><br />
-    Unified brightness, refresh rate, and DDC/CI external monitor calibration across Wayland &amp; X11, plus power &amp; thermal controls
+    Native Rust &amp; Slint app for Wayland/X11 brightness, VESA DDC/CI monitor calibration, power profiles, and thermal controls
   </p>
   <p>
     <a href="https://github.com/nishantharkut/zervelith/actions/workflows/ci.yml"><img src="https://github.com/nishantharkut/zervelith/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <a href="https://github.com/nishantharkut/zervelith/releases"><img src="https://img.shields.io/github/v/release/nishantharkut/zervelith?display_name=tag&amp;style=flat&amp;labelColor=1c1c1c&amp;color=E95420" alt="Latest Release" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--or--later-2b2b2b?style=flat&amp;labelColor=1c1c1c" alt="License: GPL-3.0-or-later" /></a>
+    <img src="https://img.shields.io/badge/Rust%20%2B%20Slint-1.18-2b2b2b?style=flat&amp;labelColor=1c1c1c" alt="Rust and Slint" />
+  </p>
+  <p>
+    <a href="#interface-overview">Overview</a> &middot;
+    <a href="#screenshots">Screenshots</a> &middot;
+    <a href="#compatibility">Compatibility</a> &middot;
+    <a href="#architecture">Architecture</a> &middot;
+    <a href="#installation">Install</a> &middot;
+    <a href="#standalone-rust-library-ddcci-linux">ddcci-linux</a> &middot;
+    <a href="docs/DISPLAY_AND_DDCCI.md">DDC/CI Guide</a>
   </p>
 </div>
 
-Zervelith, previously called TUF-Helper, controls laptop screens, DDC/CI monitors, and supported ASUS hardware from one Rust and Slint app. Controls appear according to your monitor, desktop session, and hardware capabilities. The features below describe the current source. Use `tuf-gui --help` to check the options on your installed release.
+---
 
-## What You Can Control
+## Interface Overview
 
-- **Internal + External Displays:** Independent or linked brightness sliders, per-monitor minimum hardware floor calibration, refresh-rate switching, AC/Battery auto-refresh, and orientation.
-- **External Monitor Calibration (DDC/CI):** Brightness, contrast, dynamic color presets, per-channel RGB gain, guarded input source switching and standby (two-step 4s confirm), scaling mode, and monitor speaker volume (with PipeWire fallback).
-- **Power, Cooling & Telemetry:** Performance profiles (`Quiet` / `Balanced` / `Performance`) via `UPower.PowerProfiles` or `asusd`, live CPU/GPU thermal & fan charts without waking a suspended NVIDIA dGPU, plus ASUS 8-point fan curves, wattage targets (`SPL`/`SPPT`/`FPPT`), GPU MUX switching, keyboard Aura RGB, and battery charge limits.
-- **CLI & Compositor Shortcuts:** Run `--minimized` in the system tray, bind `--toggle`, `--cycle-profile`, `--step-monitor-brightness +10`, `--step-laptop-brightness +10`, `--set-monitor-input 0x11`, or inspect `--list-displays` and `--diagnose`.
+<table>
+  <tr>
+    <td align="center" valign="middle" width="36%">
+      <img src="docs/media/zervelith-tour.webp" alt="Zervelith Dark and Light UI tour" width="280" />
+    </td>
+    <td valign="middle" width="64%">
+      <p><strong>Single-window control center with adaptive hardware discovery and Yaru Dark/Light theme sync:</strong></p>
+      <ul>
+        <li><strong>Internal + External Displays:</strong> Independent or linked brightness sliders, per-monitor minimum hardware floor calibration, refresh-rate switching, AC/Battery auto-refresh, and orientation across Wayland and X11.</li>
+        <li><strong>External Monitor Calibration (DDC/CI):</strong> Brightness, contrast, dynamic color presets, per-channel RGB gain, guarded two-step input switching and standby, scaling mode, and monitor audio (with PipeWire fallback) via <code>ddcci-linux</code>.</li>
+        <li><strong>Power, Cooling &amp; Telemetry:</strong> Profiles via <code>UPower.PowerProfiles</code> or <code>asusd</code>, live CPU/GPU thermal &amp; fan charts without waking a <code>D3cold</code> NVIDIA dGPU, plus interactive 8-point fan curves, power targets (<code>SPL</code>/<code>SPPT</code>/<code>FPPT</code>), GPU MUX switching, Aura RGB, and charge limits.</li>
+        <li><strong>Tray, CLI &amp; Shortcuts:</strong> Run <code>--minimized</code> in the tray, bind <code>--toggle</code>, <code>--cycle-profile</code>, <code>--step-monitor-brightness</code>, <code>--step-laptop-brightness</code>, <code>--set-monitor-input</code>, or inspect <code>--list-displays</code> and <code>--diagnose</code>.</li>
+      </ul>
+    </td>
+  </tr>
+</table>
 
 Custom fan curves must reach at least 88% duty by 80°C and 100% duty by 88°C. The application checks the active profile, fan layout, daemon readback, and exposed kernel modes before reporting a change. These checks do not measure the actual cooling response, which depends on the laptop and firmware.
 
-<details>
-<summary>Screenshots (Overview, Cooling, Multi-Display DDC/CI, Light Mode)</summary>
-<br />
+### Screenshots
+
 <table>
   <tr>
-    <td align="center" width="25%"><a href="docs/media/overview.png"><img src="docs/media/overview.png" alt="Overview tab" width="100%" /></a><br /><sub><strong>Overview</strong></sub></td>
-    <td align="center" width="25%"><a href="docs/media/cooling.png"><img src="docs/media/cooling.png" alt="Cooling tab" width="100%" /></a><br /><sub><strong>Cooling</strong></sub></td>
-    <td align="center" width="25%"><a href="docs/media/display-controls.png"><img src="docs/media/display-controls.png" alt="Display controls" width="100%" /></a><br /><sub><strong>Display &amp; DDC/CI</strong></sub></td>
-    <td align="center" width="25%"><a href="docs/media/battery-light.png"><img src="docs/media/battery-light.png" alt="Light theme" width="100%" /></a><br /><sub><strong>Light Theme</strong></sub></td>
+    <td align="center" width="25%">
+      <a href="docs/media/overview.png"><img src="docs/media/overview.png" alt="Overview tab" width="100%" /></a><br />
+      <sub><strong>Overview (Dark)</strong></sub>
+    </td>
+    <td align="center" width="25%">
+      <a href="docs/media/cooling.png"><img src="docs/media/cooling.png" alt="Cooling and 8-point fan curve editor" width="100%" /></a><br />
+      <sub><strong>Cooling &amp; 8-Pt Curves</strong></sub>
+    </td>
+    <td align="center" width="25%">
+      <a href="docs/media/display-controls.png"><img src="docs/media/display-controls.png" alt="Display and DDC/CI controls tab" width="100%" /></a><br />
+      <sub><strong>Multi-Display DDC/CI</strong></sub>
+    </td>
+    <td align="center" width="25%">
+      <a href="docs/media/battery-light.png"><img src="docs/media/battery-light.png" alt="Battery and automation in Light theme" width="100%" /></a><br />
+      <sub><strong>Battery (Yaru Light)</strong></sub>
+    </td>
   </tr>
 </table>
-</details>
 
 ---
 
@@ -61,6 +93,26 @@ This table lists the available backends. Hardware, display servers, and drivers 
 | **ASUS models supported by `asusd`** | Per-profile fan editing on a verified CPU/GPU fan pair and hardware-dependent power limits, GPU mode switching, Aura RGB, panel overdrive, and charge limits. |
 
 If you use [G-Helper](https://github.com/seerge/g-helper) on Windows, the closest controls are the Cooling editor for the active ASUS profile, System for available power and GPU settings, and desktop shortcuts bound to Zervelith's CLI. ASUS firmware or `asusd` determine which controls your model provides. Zervelith covers display and laptop controls within this scope. Firmware updates, GPU clock tuning and undervolting, AniMe Matrix, and Slash Lighting are outside it.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    CLI["CLI & Shortcuts<br/>io.github.nishantharkut.TufHelper"] --> UI["Slint UI (tuf-gui)<br/>Yaru Dark / Light / System"]
+    SIG["D-Bus Signals<br/>asusd · Mutter · UPower · Portal"] -->|"Debounced"| UI
+    UI -->|"HardwareQueue"| HW["tuf-hardware Worker"]
+    CLI -->|"execute_blocking"| HW
+    UI -->|"1.5s visible tick"| SENS["tuf-sensors Worker"]
+
+    HW --> ASUS["tuf-core: asusd / UPower<br/>Profiles · Curves · Aura"]
+    HW --> DISP["tuf-core: Display<br/>Mutter · KScreen · wlroots · X11 · logind"]
+    DISP --> I2C["ddcci-linux (MIT/Apache-2.0)<br/>/dev/i2c-* + EDID + MCCS 0xF3 + ddcutil"]
+    SENS --> SYSFS["Linux sysfs<br/>hwmon · power_supply · drm"]
+```
+
+For `HardwareQueue` coalescing, target-pinning invariants, Portal theme sync, and DDC/CI details, see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`docs/DISPLAY_AND_DDCCI.md`](docs/DISPLAY_AND_DDCCI.md).
 
 ---
 
@@ -119,6 +171,22 @@ sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=i2
 ```
 
 For a portable archive containing the rule, use `./60-ddcci-linux-i2c.rules` as the source path in the copy command.
+
+<details>
+<summary>CLI shortcuts &amp; diagnostic commands</summary>
+
+```sh
+tuf-gui --minimized                   # Start hidden in the system tray
+tuf-gui --toggle                      # Toggle main window visibility
+tuf-gui --cycle-profile               # Cycle active performance profile
+tuf-gui --step-monitor-brightness +10 # Adjust external monitor brightness (-100..=100)
+tuf-gui --step-laptop-brightness +10  # Adjust built-in panel brightness (-100..=100)
+tuf-gui --set-monitor-input 0x11      # Switch external monitor input (e.g. HDMI-1)
+tuf-gui --list-displays               # List detected displays and DDC/CI status
+tuf-gui --diagnose                    # Print privacy-redacted diagnostics
+```
+
+</details>
 
 ---
 
