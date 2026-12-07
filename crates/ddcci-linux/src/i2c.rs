@@ -1,13 +1,13 @@
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::io::{AsRawFd, RawFd};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::edid::{
-    cached_edid_valid, candidate_i2c_buses, drm_bus_for_connector, drm_card_for_connector,
-    drm_connector_dpms_on, drm_edid_for_connector, read_edid_over_i2c, EdidSummary, MonitorHint,
+    cached_edid_valid, candidate_i2c_buses, drm_bus_for_dir, drm_edid_bytes_for_dir,
+    find_drm_target_dir, read_edid_over_i2c, EdidSummary, MonitorHint,
 };
 use crate::mccs::VCP_BRIGHTNESS;
 use crate::quirk::quirk_for_edid;
@@ -92,7 +92,9 @@ impl I2cRawOps for LinuxI2cRawOps {
     fn select_ddc_addr(&self, fd: RawFd) -> Result<(), DdcError> {
         unsafe {
             if libc::ioctl(fd, I2C_SLAVE, DDC_ADDR) < 0 {
-                return Err(DdcError::Io("Failed to select DDC/CI I2C address 0x37".into()));
+                return Err(DdcError::Io(
+                    "Failed to select DDC/CI I2C address 0x37".into(),
+                ));
             }
         }
         Ok(())
@@ -110,6 +112,7 @@ impl I2cRawOps for LinuxI2cRawOps {
 /// Direct Linux `/dev/i2c-N` DDC/CI transport with cross-process `flock`, DRM lookup, and adaptive delays.
 pub struct LinuxI2cTransport {
     connector: Option<String>,
+    drm_path: Option<PathBuf>,
     file: File,
     bus: u8,
     edid: EdidSummary,
@@ -119,7 +122,10 @@ pub struct LinuxI2cTransport {
 
 impl LinuxI2cTransport {
     /// Opens the matching external monitor `/dev/i2c-N` device via DRM symlink or safe unambiguous lookup.
-    pub fn open_target(connector: Option<&str>, hint: Option<&MonitorHint>) -> Result<Self, DdcError> {
+    pub fn open_target(
+        connector: Option<&str>,
+        hint: Option<&MonitorHint>,
+    ) -> Result<Self, DdcError> {
         Self::open_verified_target(connector, None, hint)
     }
 
@@ -129,23 +135,25 @@ impl LinuxI2cTransport {
         drm_device: Option<&str>,
         hint: Option<&MonitorHint>,
     ) -> Result<Self, DdcError> {
-        if let Some(conn) = connector {
-            if !drm_connector_dpms_on(conn) {
-                return Err(DdcError::Io("Monitor is asleep (DPMS off)".into()));
-            }
-            if let (Some(expected_card), Some(actual_card)) =
-                (drm_device, drm_card_for_connector(conn))
-            {
-                if expected_card != actual_card {
-                    return Err(DdcError::TargetMismatch(format!(
-                        "Connector {conn} moved from DRM device {expected_card} to {actual_card}"
-                    )));
-                }
-            }
+        let drm_path = connector
+            .and_then(|conn| find_drm_target_dir(Path::new("/sys/class/drm"), conn, drm_device));
+        if connector.is_some() && drm_device.is_some() && drm_path.is_none() {
+            return Err(DdcError::TargetMismatch(
+                "Connector is unavailable on its expected DRM device".into(),
+            ));
+        }
+        if drm_path.as_ref().is_some_and(|dir| {
+            fs::read_to_string(dir.join("dpms"))
+                .is_ok_and(|state| matches!(state.trim(), "Standby" | "Suspend" | "Off"))
+        }) {
+            return Err(DdcError::Io("Monitor is asleep (DPMS off)".into()));
         }
 
-        let drm_bus = connector.and_then(drm_bus_for_connector);
-        let drm_edid = connector.and_then(drm_edid_for_connector);
+        let drm_bus = drm_path.as_deref().and_then(drm_bus_for_dir);
+        let drm_edid = drm_path
+            .as_deref()
+            .and_then(drm_edid_bytes_for_dir)
+            .and_then(|block| EdidSummary::from_bytes(&block));
         if let (Some(expected_hint), Some(sysfs_edid)) = (hint, drm_edid.as_ref()) {
             if !expected_hint.matches_edid(sysfs_edid) {
                 return Err(DdcError::TargetMismatch(format!(
@@ -166,7 +174,9 @@ impl LinuxI2cTransport {
                 .iter()
                 .any(|(c, h, _)| *c == conn_key && h.as_ref() == hint)
             {
-                return Err(DdcError::Io("DDC/CI recently unavailable on target connector".into()));
+                return Err(DdcError::Io(
+                    "DDC/CI recently unavailable on target connector".into(),
+                ));
             }
             if let Some(entry) = cache.entries.iter().find(|entry| {
                 let conn_ok = match connector {
@@ -181,7 +191,7 @@ impl LinuxI2cTransport {
                     (Some(_), None) => false,
                     (None, _) => true,
                 };
-                let bus_ok = drm_bus.is_none_or(|b| entry.bus == b);
+                let bus_ok = drm_bus == Some(entry.bus);
                 let hint_ok = match hint {
                     Some(h) => entry.hint.as_ref() == Some(h) || h.matches_edid(&entry.edid),
                     None => true,
@@ -198,15 +208,16 @@ impl LinuxI2cTransport {
                         read_edid_over_i2c(file.as_raw_fd())
                     };
                     if cached_edid_valid(live_edid.as_ref(), &cached_edid, hint)
-                        && drm_edid
-                            .as_ref()
-                            .is_none_or(|de| live_edid.as_ref().is_some_and(|le| le.matches_strict(de)))
+                        && drm_edid.as_ref().is_none_or(|de| {
+                            live_edid.as_ref().is_some_and(|le| le.matches_strict(de))
+                        })
                     {
                         let settle_ms = quirk_for_edid(&cached_edid)
                             .settle_ms
                             .unwrap_or(BASE_SETTLE_MS);
                         return Ok(Self {
                             connector: connector.map(str::to_string),
+                            drm_path,
                             file,
                             bus,
                             edid: cached_edid,
@@ -227,10 +238,14 @@ impl LinuxI2cTransport {
             None => candidate_i2c_buses(),
         };
 
-        let require_unique_edid_recovery = drm_bus.is_none();
-        if require_unique_edid_recovery && hint.is_none() {
+        let has_serial = drm_edid
+            .as_ref()
+            .is_some_and(EdidSummary::has_distinguishing_serial)
+            || hint.is_some_and(|id| !id.serial.is_empty() || id.serial_binary != 0);
+        if drm_bus.is_none() && !has_serial {
             return Err(DdcError::AmbiguousTarget(
-                "Cannot target an external monitor without DRM mapping or EDID identity".into(),
+                "Cannot target an external monitor without DRM mapping or a unique EDID serial"
+                    .into(),
             ));
         }
 
@@ -256,6 +271,12 @@ impl LinuxI2cTransport {
                 if !h.matches_edid(&edid) {
                     continue;
                 }
+                if drm_bus.is_none()
+                    && h.serial_binary != 0
+                    && h.serial_binary != edid.serial_binary
+                {
+                    continue;
+                }
             }
             if let Some(ref sysfs_edid) = drm_edid {
                 if !sysfs_edid.matches_strict(&edid) {
@@ -268,6 +289,7 @@ impl LinuxI2cTransport {
             let settle_ms = quirk.settle_ms.unwrap_or(BASE_SETTLE_MS);
             let mut transport = Self {
                 connector: connector.map(str::to_string),
+                drm_path: drm_path.clone(),
                 file,
                 bus,
                 edid,
@@ -355,7 +377,9 @@ impl LinuxI2cTransport {
         }
         if let Some(bus) = drm_bus {
             let live = probe_bus_edid(bus)?.ok_or_else(|| {
-                DdcError::TargetMismatch(format!("Could not read live EDID on mapped bus i2c-{bus}"))
+                DdcError::TargetMismatch(format!(
+                    "Could not read live EDID on mapped bus i2c-{bus}"
+                ))
             })?;
             if let Some(h) = hint {
                 if !h.matches_edid(&live) {
@@ -393,7 +417,8 @@ impl LinuxI2cTransport {
                 "No candidate I2C bus matched target monitor EDID".into(),
             )),
             _ => Err(DdcError::AmbiguousTarget(
-                "Multiple I2C buses match EDID without DRM mapping; refusing ambiguous target".into(),
+                "Multiple I2C buses match EDID without DRM mapping; refusing ambiguous target"
+                    .into(),
             )),
         }
     }
@@ -451,6 +476,15 @@ impl DdcTransport for LinuxI2cTransport {
 
     fn write_vcp_raw(&mut self, opcode: u8, value: u16) -> Result<(), DdcError> {
         let _lock = acquire_i2c_lock(&self.file)?;
+        if self.drm_path.as_ref().is_some_and(|dir| {
+            fs::read_to_string(dir.join("status")).is_ok_and(|value| value.trim() == "disconnected")
+                || drm_bus_for_dir(dir).is_some_and(|bus| bus != self.bus)
+                || !dir.exists()
+        }) {
+            return Err(DdcError::TargetMismatch(
+                "DRM attachment changed before native DDC/CI access".into(),
+            ));
+        }
         let fd = self.file.as_raw_fd();
         // Recheck native EDID identity on this exact fd under the same flock protecting the VCP write.
         let Some(live_edid) = self.ops.read_edid(fd) else {
@@ -580,6 +614,7 @@ mod tests {
             bus: 5,
             edid: expected,
             settle_ms: 0,
+            drm_path: None,
             ops: Arc::new(SpyOps {
                 live_edid: Arc::clone(&live_edid),
                 writes: Arc::clone(&writes),

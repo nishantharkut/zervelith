@@ -4,9 +4,9 @@ use std::path::PathBuf;
 
 use crate::edid::EdidSummary;
 use crate::mccs::{
-    parse_mccs_capabilities, MonitorCapabilities, VCP_AUDIO_MUTE, VCP_AUDIO_VOLUME,
-    VCP_BRIGHTNESS, VCP_COLOR_PRESET, VCP_CONTRAST, VCP_GAIN_B, VCP_GAIN_G, VCP_GAIN_R,
-    VCP_INPUT_SOURCE, VCP_POWER_MODE, VCP_SCALING_MODE,
+    parse_mccs_capabilities, MonitorCapabilities, VCP_AUDIO_MUTE, VCP_AUDIO_VOLUME, VCP_BRIGHTNESS,
+    VCP_COLOR_PRESET, VCP_CONTRAST, VCP_GAIN_B, VCP_GAIN_G, VCP_GAIN_R, VCP_INPUT_SOURCE,
+    VCP_POWER_MODE, VCP_SCALING_MODE,
 };
 use crate::quirk::quirk_for_edid;
 
@@ -71,7 +71,9 @@ pub struct RgbBatchOutcome {
 impl fmt::Display for DdcError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unsupported(rc) => write!(f, "Monitor reported unsupported VCP result (0x{rc:02X})"),
+            Self::Unsupported(rc) => {
+                write!(f, "Monitor reported unsupported VCP result (0x{rc:02X})")
+            }
             Self::FeatureUnsupported(op) => {
                 write!(f, "VCP feature 0x{op:02X} is not supported by this monitor")
             }

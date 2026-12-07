@@ -20,10 +20,10 @@ pub use edid::{
 };
 pub use i2c::LinuxI2cTransport;
 pub use mccs::{
-    mccs_color_preset_name, mccs_input_source_name, mccs_scaling_mode_name, parse_mccs_capabilities,
-    MonitorCapabilities, VCP_AUDIO_MUTE, VCP_AUDIO_VOLUME, VCP_BRIGHTNESS, VCP_COLOR_PRESET,
-    VCP_CONTRAST, VCP_GAIN_B, VCP_GAIN_G, VCP_GAIN_R, VCP_INPUT_SOURCE, VCP_POWER_MODE,
-    VCP_SCALING_MODE,
+    mccs_color_preset_name, mccs_input_source_name, mccs_scaling_mode_name,
+    parse_mccs_capabilities, MonitorCapabilities, VCP_AUDIO_MUTE, VCP_AUDIO_VOLUME, VCP_BRIGHTNESS,
+    VCP_COLOR_PRESET, VCP_CONTRAST, VCP_GAIN_B, VCP_GAIN_G, VCP_GAIN_R, VCP_INPUT_SOURCE,
+    VCP_POWER_MODE, VCP_SCALING_MODE,
 };
 pub use quirk::{quirk_for_edid, MonitorQuirk};
 pub use transport::{
@@ -58,7 +58,13 @@ mod tests {
         fn write_vcp_raw(&mut self, opcode: u8, value: u16) -> Result<(), DdcError> {
             self.writes.push((opcode, value));
             let max = self.vcp.get(&opcode).map(|v| v.max).unwrap_or(100);
-            self.vcp.insert(opcode, VcpValue { max, current: value });
+            self.vcp.insert(
+                opcode,
+                VcpValue {
+                    max,
+                    current: value,
+                },
+            );
             Ok(())
         }
 
@@ -84,11 +90,19 @@ mod tests {
         assert!(parsed.supported_vcp.contains(&0x60));
         assert!(parsed.supported_vcp.contains(&0xd6));
         assert_eq!(
-            parsed.color_presets.iter().map(|(c, _)| *c).collect::<Vec<_>>(),
+            parsed
+                .color_presets
+                .iter()
+                .map(|(c, _)| *c)
+                .collect::<Vec<_>>(),
             vec![0x05, 0x07, 0x08, 0x0b]
         );
         assert_eq!(
-            parsed.input_sources.iter().map(|(c, _)| *c).collect::<Vec<_>>(),
+            parsed
+                .input_sources
+                .iter()
+                .map(|(c, _)| *c)
+                .collect::<Vec<_>>(),
             vec![0x30, 0x33, 0x04]
         );
 
@@ -107,7 +121,13 @@ mod tests {
         doubled.extend_from_slice(&payload[1..]);
         doubled.push(chk);
         let parsed = parse_vcp_reply(&doubled, 0x10).unwrap();
-        assert_eq!(parsed, VcpValue { max: 100, current: 75 });
+        assert_eq!(
+            parsed,
+            VcpValue {
+                max: 100,
+                current: 75
+            }
+        );
     }
 
     #[test]
@@ -175,7 +195,13 @@ mod tests {
     #[test]
     fn shared_monitor_eeprom_dedup_and_guarded_vcp_enforce_safety() {
         let mock = MockTransport {
-            vcp: HashMap::from([(0x10, VcpValue { max: 100, current: 60 })]),
+            vcp: HashMap::from([(
+                0x10,
+                VcpValue {
+                    max: 100,
+                    current: 60,
+                },
+            )]),
             unsupported: vec![0xD6],
             writes: Vec::new(),
             caps: "(vcp(10 12))".into(),
@@ -214,7 +240,8 @@ mod tests {
         std::fs::create_dir_all(i2c.join("i2c-5")).unwrap();
         std::fs::write(i2c.join("i2c-5/name"), "amdgpu dm").unwrap();
         std::fs::write(dev.join("i2c-5"), "").unwrap();
-        std::fs::set_permissions(dev.join("i2c-5"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::set_permissions(dev.join("i2c-5"), std::fs::Permissions::from_mode(0o000))
+            .unwrap();
 
         let status = diagnose_connector_in(&drm, &i2c, &dev, Some("HDMI-1"));
         let _ = std::fs::set_permissions(dev.join("i2c-5"), std::fs::Permissions::from_mode(0o600));
@@ -337,9 +364,12 @@ mod tests {
         });
 
         // 1. Unverified bus (`new(...)` without DRM verification): zero `setvcp` calls allowed!
-        let mut unverified =
-            DdcutilCliTransport::new(Some(5), Some(MonitorHint::from_edid(&edid)), Some(edid.clone()))
-                .with_runner(runner.clone(), Some((2, 2, 5)));
+        let mut unverified = DdcutilCliTransport::new(
+            Some(5),
+            Some(MonitorHint::from_edid(&edid)),
+            Some(edid.clone()),
+        )
+        .with_runner(runner.clone(), Some((2, 2, 5)));
         assert!(unverified.write_vcp_raw(0x10, 80).is_err());
         assert!(runner
             .calls
@@ -370,6 +400,44 @@ mod tests {
                 && args.contains(&"--bus".to_string())
                 && args.contains(&"--edid".to_string())
         }));
+    }
+
+    #[test]
+    fn ddcutil_never_writes_after_its_drm_attachment_moves() {
+        let root = tempfile::tempdir().unwrap();
+        let (edid_bytes, edid) = make_test_edid(12345);
+        for (card, bus) in [("card0", "i2c-3"), ("card1", "i2c-5")] {
+            let dir = root.path().join(format!("{card}-DP-1"));
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("status"), "connected").unwrap();
+            std::fs::write(dir.join("enabled"), "enabled").unwrap();
+            std::fs::write(dir.join("edid"), edid_bytes).unwrap();
+            std::os::unix::fs::symlink(bus, dir.join("ddc")).unwrap();
+        }
+        let hint = MonitorHint::from_edid(&edid);
+        assert!(
+            DdcutilCliTransport::from_drm_connector_in(root.path(), "DP-1", Some(&hint)).is_err()
+        );
+        let runner = std::sync::Arc::new(MockDdcutilRunner {
+            calls: Default::default(),
+            setvcp_succeeds: true,
+            getvcp_response: std::sync::Mutex::new(Ok("VCP 10 C 80 100\n".into())),
+        });
+        let mut transport = DdcutilCliTransport::from_drm_target_in(
+            root.path(),
+            "DP-1",
+            Some("card1"),
+            Some(&hint),
+        )
+        .unwrap()
+        .with_runner(runner.clone(), Some((2, 2, 5)));
+        assert_eq!(transport.bus, Some(5));
+        std::fs::write(root.path().join("card1-DP-1/status"), "disconnected").unwrap();
+        assert!(matches!(
+            transport.write_vcp_raw(0x10, 80),
+            Err(DdcError::TargetMismatch(_))
+        ));
+        assert!(runner.calls.lock().unwrap().is_empty());
     }
 
     struct MismatchedReadbackTransport {
@@ -411,7 +479,8 @@ mod tests {
     }
 
     #[test]
-    fn brightness_verification_fails_on_unreadable_or_mismatched_readback_and_enforces_single_rgb_channel() {
+    fn brightness_verification_fails_on_unreadable_or_mismatched_readback_and_enforces_single_rgb_channel(
+    ) {
         let t_fail = MismatchedReadbackTransport {
             fail_readback_after_write: true,
             wrote_once: false,
@@ -438,10 +507,34 @@ mod tests {
         // Single-channel RGB writes ONLY User preset (if needed) + requested channel, not all 3.
         let mock = MockTransport {
             vcp: HashMap::from([
-                (VCP_COLOR_PRESET, VcpValue { max: 0, current: 0x05 }),
-                (VCP_GAIN_R, VcpValue { max: 100, current: 100 }),
-                (VCP_GAIN_G, VcpValue { max: 100, current: 100 }),
-                (VCP_GAIN_B, VcpValue { max: 100, current: 100 }),
+                (
+                    VCP_COLOR_PRESET,
+                    VcpValue {
+                        max: 0,
+                        current: 0x05,
+                    },
+                ),
+                (
+                    VCP_GAIN_R,
+                    VcpValue {
+                        max: 100,
+                        current: 100,
+                    },
+                ),
+                (
+                    VCP_GAIN_G,
+                    VcpValue {
+                        max: 100,
+                        current: 100,
+                    },
+                ),
+                (
+                    VCP_GAIN_B,
+                    VcpValue {
+                        max: 100,
+                        current: 100,
+                    },
+                ),
             ]),
             unsupported: vec![VCP_GAIN_G],
             writes: Vec::new(),
@@ -451,7 +544,10 @@ mod tests {
         let mut rgb_mon = MccsMonitor::new(mock);
         let switched = rgb_mon.set_rgb_channel_gain(RgbChannel::Red, 85).unwrap();
         assert!(switched);
-        assert_eq!(rgb_mon.transport().writes, vec![(VCP_COLOR_PRESET, 0x0b), (VCP_GAIN_R, 85)]);
+        assert_eq!(
+            rgb_mon.transport().writes,
+            vec![(VCP_COLOR_PRESET, 0x0b), (VCP_GAIN_R, 85)]
+        );
 
         // Multi-channel partial failure reports both applied and failed channels.
         let report = rgb_mon
