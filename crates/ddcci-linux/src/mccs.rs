@@ -254,7 +254,7 @@ fn push_vcp_tokens(tok: &str, dest: &mut Vec<u8>) -> Option<u8> {
     // Real LG / Samsung monitors sometimes omit spaces between 2-hex-digit VCP opcodes: `0203(10 00)0405...`.
     if tok.len() >= 4 && tok.len().is_multiple_of(2) && tok.bytes().all(|b| b.is_ascii_hexdigit()) {
         let mut last = None;
-        for chunk in tok.as_bytes().chunks_exact(2) {
+        for chunk in tok.as_bytes().as_chunks::<2>().0 {
             let Ok(pair) = std::str::from_utf8(chunk) else {
                 continue;
             };
@@ -272,25 +272,17 @@ fn push_vcp_tokens(tok: &str, dest: &mut Vec<u8>) -> Option<u8> {
 
 fn parse_discrete_values(feature: u8, inner_text: &str, caps: &mut MonitorCapabilities) {
     let mut push_val = |val: u16| match feature {
-        VCP_COLOR_PRESET => {
-            if !caps.color_presets.iter().any(|(c, _)| *c == val) {
-                caps.color_presets.push((val, mccs_color_preset_name(val)));
-            }
+        VCP_COLOR_PRESET if !caps.color_presets.iter().any(|(c, _)| *c == val) => {
+            caps.color_presets.push((val, mccs_color_preset_name(val)));
         }
-        VCP_INPUT_SOURCE => {
-            if !caps.input_sources.iter().any(|(c, _)| *c == val) {
-                caps.input_sources.push((val, mccs_input_source_name(val)));
-            }
+        VCP_INPUT_SOURCE if !caps.input_sources.iter().any(|(c, _)| *c == val) => {
+            caps.input_sources.push((val, mccs_input_source_name(val)));
         }
-        VCP_SCALING_MODE => {
-            if !caps.scaling_modes.iter().any(|(c, _)| *c == val) {
-                caps.scaling_modes.push((val, mccs_scaling_mode_name(val)));
-            }
+        VCP_SCALING_MODE if !caps.scaling_modes.iter().any(|(c, _)| *c == val) => {
+            caps.scaling_modes.push((val, mccs_scaling_mode_name(val)));
         }
-        VCP_POWER_MODE => {
-            if !caps.power_modes.contains(&val) {
-                caps.power_modes.push(val);
-            }
+        VCP_POWER_MODE if !caps.power_modes.contains(&val) => {
+            caps.power_modes.push(val);
         }
         _ => {}
     };
@@ -303,13 +295,13 @@ fn parse_discrete_values(feature: u8, inner_text: &str, caps: &mut MonitorCapabi
             if let Ok(val) = u16::from_str_radix(tok, 16) {
                 push_val(val);
             }
-        } else if tok.len() % 2 == 0 && tok.bytes().all(|b| b.is_ascii_hexdigit()) {
+        } else if tok.len().is_multiple_of(2) && tok.bytes().all(|b| b.is_ascii_hexdigit()) {
             // LG Ultra HD emits `60(3033 04)`; standard VCP 0x14/0x60/0x86/0xD6 SL codes are 1-byte pairs.
             if matches!(
                 feature,
                 VCP_COLOR_PRESET | VCP_INPUT_SOURCE | VCP_SCALING_MODE | VCP_POWER_MODE
             ) {
-                for chunk in tok.as_bytes().chunks_exact(2) {
+                for chunk in tok.as_bytes().as_chunks::<2>().0 {
                     if let Ok(pair) = std::str::from_utf8(chunk) {
                         if let Ok(val) = u16::from_str_radix(pair, 16) {
                             push_val(val);

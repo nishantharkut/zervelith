@@ -2341,7 +2341,7 @@ impl Action {
             Self::ResetFanCurves(_) => Some("Default fan curves"),
             Self::GpuMode(_) => Some("GPU mode"),
             Self::CancelGpu => Some("GPU change cancellation"),
-            Self::CpuTuning { enabled: _, .. } => Some("CPU tuning"),
+            Self::CpuTuning { .. } => Some("CPU tuning"),
             Self::CpuLimit { .. } => Some("CPU sustained limit"),
             Self::SpptLimit { .. } => Some("CPU SPPT boost limit"),
             Self::FpptLimit { .. } => Some("CPU FPPT boost limit"),
@@ -2881,10 +2881,10 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                             }
                             Action::DisplayRefresh { .. }
                             | Action::BuiltinRefresh(_)
-                            | Action::DisplayOrientation { .. } => {
-                                if app.window().is_visible() {
-                                    app.invoke_refresh_requested();
-                                }
+                            | Action::DisplayOrientation { .. }
+                                if app.window().is_visible() =>
+                            {
+                                app.invoke_refresh_requested();
                             }
                             _ => {}
                         }
