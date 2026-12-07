@@ -2,28 +2,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::edid::{
-    candidate_i2c_buses_in, drm_bus_for_connector_in, drm_connector_dpms_on_in, drm_edid_for_connector_in,
-    EdidSummary,
+    candidate_i2c_buses_in, drm_bus_for_connector_in, drm_connector_dpms_on_in,
+    drm_edid_for_connector_in, EdidSummary,
 };
 
 /// Actionable diagnosis explaining why external DDC/CI control succeeded or failed on a connector.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DdcAccessStatus {
-    Available {
-        bus: u8,
-        edid: Option<EdidSummary>,
-    },
-    PermissionDenied {
-        dev_path: PathBuf,
-    },
+    Available { bus: u8, edid: Option<EdidSummary> },
+    PermissionDenied { dev_path: PathBuf },
     KernelModuleMissing,
-    MonitorAsleep {
-        connector: String,
-    },
-    OsdDisabledOrNoAck {
-        connector: String,
-        bus: Option<u8>,
-    },
+    MonitorAsleep { connector: String },
+    OsdDisabledOrNoAck { connector: String, bus: Option<u8> },
     NoExternalMonitor,
 }
 
@@ -70,7 +60,11 @@ pub fn diagnose_connector_in(
         }
         if let Some(bus) = drm_bus_for_connector_in(drm_root, conn) {
             let dev_path = dev_root.join(format!("i2c-{bus}"));
-            match fs::OpenOptions::new().read(true).write(true).open(&dev_path) {
+            match fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&dev_path)
+            {
                 Ok(_) => {
                     return DdcAccessStatus::Available {
                         bus,
@@ -89,7 +83,11 @@ pub fn diagnose_connector_in(
     let mut usable_bus = None;
     for bus in buses_sys {
         let dev_path = dev_root.join(format!("i2c-{bus}"));
-        match fs::OpenOptions::new().read(true).write(true).open(&dev_path) {
+        match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&dev_path)
+        {
             Ok(_) => {
                 usable_bus = usable_bus.or(Some(bus));
             }

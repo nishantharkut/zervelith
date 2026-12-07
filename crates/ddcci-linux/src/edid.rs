@@ -65,7 +65,9 @@ impl EdidSummary {
         if !self.vendor.eq_ignore_ascii_case(&other.vendor) {
             return false;
         }
-        if self.product_code != 0 && other.product_code != 0 && self.product_code != other.product_code
+        if self.product_code != 0
+            && other.product_code != 0
+            && self.product_code != other.product_code
         {
             return false;
         }
@@ -114,7 +116,11 @@ impl EdidSummary {
 
     /// Returns a combined EDID ID string (`VEN0xPROD`, e.g. `DEL41D9`) useful for monitor quirk tables.
     pub fn pnp_product_id(&self) -> String {
-        format!("{}{:04X}", self.vendor.to_ascii_uppercase(), self.product_code)
+        format!(
+            "{}{:04X}",
+            self.vendor.to_ascii_uppercase(),
+            self.product_code
+        )
     }
 
     /// Privacy-sanitized display identifier omitting serial numbers.
@@ -153,14 +159,16 @@ impl MonitorHint {
         if self.vendor.is_empty() || !edid.vendor.eq_ignore_ascii_case(&self.vendor) {
             return false;
         }
-        if !self.model.is_empty()
-            && !edid.model.eq_ignore_ascii_case(&self.model)
-            && !edid.model.contains(&self.model)
-            && !( !edid.model.is_empty() && self.model.contains(&edid.model) )
-        {
+        let model_matches = self.model.is_empty()
+            || edid.model.eq_ignore_ascii_case(&self.model)
+            || edid.model.contains(&self.model)
+            || (!edid.model.is_empty() && self.model.contains(&edid.model));
+        if !model_matches {
             return false;
         }
-        if self.product_code != 0 && edid.product_code != 0 && self.product_code != edid.product_code
+        if self.product_code != 0
+            && edid.product_code != 0
+            && self.product_code != edid.product_code
         {
             return false;
         }
@@ -227,16 +235,26 @@ pub fn connector_matches_drm(compositor_conn: &str, drm_suffix: &str) -> bool {
 
 /// Resolves `/sys/class/drm/card*-<CONNECTOR>`, ranking active connected DRM connectors above disconnected phantom entries.
 pub fn find_drm_connector_dir_in(drm_root: &Path, connector: &str) -> Option<PathBuf> {
+    find_drm_target_dir(drm_root, connector, None)
+}
+
+pub(crate) fn find_drm_target_dir(
+    drm_root: &Path,
+    connector: &str,
+    drm_device: Option<&str>,
+) -> Option<PathBuf> {
     let mut candidates: Vec<(u8, PathBuf)> = Vec::new();
     for entry in fs::read_dir(drm_root).ok()?.flatten() {
         let path = entry.path();
         let Some(name_str) = entry.file_name().to_str().map(str::to_string) else {
             continue;
         };
-        let Some((_, suffix)) = name_str.split_once('-') else {
+        let Some((card, suffix)) = name_str.split_once('-') else {
             continue;
         };
-        if !connector_matches_drm(connector, suffix) {
+        if drm_device.is_some_and(|expected| expected != card)
+            || !connector_matches_drm(connector, suffix)
+        {
             continue;
         }
         let status = read_trimmed(&path.join("status"));
@@ -252,7 +270,12 @@ pub fn find_drm_connector_dir_in(drm_root: &Path, connector: &str) -> Option<Pat
         }
     }
     candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    candidates.into_iter().next().map(|(_, path)| path)
+    let mut candidates = candidates.into_iter();
+    let (best_rank, path) = candidates.next()?;
+    if candidates.next().is_some_and(|(rank, _)| rank == best_rank) {
+        return None;
+    }
+    Some(path)
 }
 
 pub fn drm_bus_for_connector(connector: &str) -> Option<u8> {
@@ -261,6 +284,10 @@ pub fn drm_bus_for_connector(connector: &str) -> Option<u8> {
 
 pub fn drm_bus_for_connector_in(drm_root: &Path, connector: &str) -> Option<u8> {
     let dir = find_drm_connector_dir_in(drm_root, connector)?;
+    drm_bus_for_dir(&dir)
+}
+
+pub(crate) fn drm_bus_for_dir(dir: &Path) -> Option<u8> {
     let link = fs::read_link(dir.join("ddc")).ok()?;
     let leaf = Path::new(&link).file_name()?.to_str()?;
     leaf.strip_prefix("i2c-")?.parse::<u8>().ok()
@@ -283,6 +310,10 @@ pub fn drm_edid_bytes_for_connector(connector: &str) -> Option<[u8; 128]> {
 
 pub fn drm_edid_bytes_for_connector_in(drm_root: &Path, connector: &str) -> Option<[u8; 128]> {
     let dir = find_drm_connector_dir_in(drm_root, connector)?;
+    drm_edid_bytes_for_dir(&dir)
+}
+
+pub(crate) fn drm_edid_bytes_for_dir(dir: &Path) -> Option<[u8; 128]> {
     let bytes = fs::read(dir.join("edid")).ok()?;
     bytes.get(..128)?.try_into().ok()
 }
@@ -305,10 +336,10 @@ pub fn drm_connector_dpms_on_in(drm_root: &Path, connector: &str) -> bool {
     let Some(dir) = find_drm_connector_dir_in(drm_root, connector) else {
         return true;
     };
-    match read_trimmed(&dir.join("dpms")).as_deref() {
-        Some("Standby" | "Suspend" | "Off") => false,
-        _ => true,
-    }
+    !matches!(
+        read_trimmed(&dir.join("dpms")).as_deref(),
+        Some("Standby" | "Suspend" | "Off")
+    )
 }
 
 /// Enumerates likely GPU display `/dev/i2c-N` buses without waking a suspended (D3cold) GPU.
@@ -327,8 +358,13 @@ pub fn candidate_i2c_buses_in(i2c_dev_root: &Path, drm_root: &Path) -> Vec<u8> {
 
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(bus_name) = name.to_str() else { continue };
-        let Some(num) = bus_name.strip_prefix("i2c-").and_then(|s| s.parse::<u8>().ok()) else {
+        let Some(bus_name) = name.to_str() else {
+            continue;
+        };
+        let Some(num) = bus_name
+            .strip_prefix("i2c-")
+            .and_then(|s| s.parse::<u8>().ok())
+        else {
             continue;
         };
         let sys = entry.path();
@@ -399,9 +435,7 @@ fn suspended_disconnected_drm_cards(drm_root: &Path) -> HashSet<String> {
         let prefix = format!("{card}-");
         let any_connected = entries.iter().any(|conn| {
             let cname = conn.file_name();
-            cname
-                .to_str()
-                .is_some_and(|n| n.starts_with(&prefix))
+            cname.to_str().is_some_and(|n| n.starts_with(&prefix))
                 && read_trimmed(&conn.path().join("status")).as_deref() == Some("connected")
         });
         if !any_connected {

@@ -252,7 +252,7 @@ fn push_vcp_tokens(tok: &str, dest: &mut Vec<u8>) -> Option<u8> {
         return Some(code);
     }
     // Real LG / Samsung monitors sometimes omit spaces between 2-hex-digit VCP opcodes: `0203(10 00)0405...`.
-    if tok.len() >= 4 && tok.len() % 2 == 0 && tok.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if tok.len() >= 4 && tok.len().is_multiple_of(2) && tok.bytes().all(|b| b.is_ascii_hexdigit()) {
         let mut last = None;
         for chunk in tok.as_bytes().chunks_exact(2) {
             let Ok(pair) = std::str::from_utf8(chunk) else {

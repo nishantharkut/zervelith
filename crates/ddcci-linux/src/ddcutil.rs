@@ -1,9 +1,9 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
 use crate::edid::{
-    drm_bus_for_connector_in, drm_edid_bytes_for_connector_in, EdidSummary, MonitorHint,
+    drm_bus_for_dir, drm_edid_bytes_for_dir, find_drm_target_dir, EdidSummary, MonitorHint,
 };
 use crate::mccs::{VCP_INPUT_SOURCE, VCP_POWER_MODE};
 use crate::transport::{DdcError, DdcTransport, VcpValue};
@@ -40,7 +40,9 @@ impl DdcutilCommandRunner for SystemDdcutilRunner {
 
 pub fn parse_ddcutil_version(text: &str) -> Option<(u32, u32, u32)> {
     for tok in text.split_whitespace() {
-        let mut parts = tok.trim_matches(|c: char| !c.is_ascii_digit() && c != '.').split('.');
+        let mut parts = tok
+            .trim_matches(|c: char| !c.is_ascii_digit() && c != '.')
+            .split('.');
         let (Some(maj), Some(min)) = (parts.next(), parts.next()) else {
             continue;
         };
@@ -78,6 +80,7 @@ pub struct DdcutilCliTransport {
     pub hint: Option<MonitorHint>,
     pub edid: Option<EdidSummary>,
     pub edid_bytes: Option<[u8; 128]>,
+    drm_path: Option<PathBuf>,
     runner: Arc<dyn DdcutilCommandRunner>,
     version_override: Option<(u32, u32, u32)>,
 }
@@ -91,6 +94,7 @@ impl DdcutilCliTransport {
             hint,
             edid,
             edid_bytes: None,
+            drm_path: None,
             runner: Arc::new(SystemDdcutilRunner),
             version_override: None,
         }
@@ -105,6 +109,7 @@ impl DdcutilCliTransport {
             hint,
             edid: Some(edid),
             edid_bytes: Some(edid_bytes),
+            drm_path: None,
             runner: Arc::new(SystemDdcutilRunner),
             version_override: None,
         }
@@ -116,12 +121,29 @@ impl DdcutilCliTransport {
         connector: &str,
         expected: Option<&MonitorHint>,
     ) -> Result<Self, DdcError> {
-        let Some(bus) = drm_bus_for_connector_in(drm_root, connector) else {
+        Self::from_drm_target_in(drm_root, connector, None, expected)
+    }
+
+    /// Pins both the bus and EDID to one DRM connector on the expected device.
+    pub fn from_drm_target_in(
+        drm_root: &Path,
+        connector: &str,
+        drm_device: Option<&str>,
+        expected: Option<&MonitorHint>,
+    ) -> Result<Self, DdcError> {
+        let dir = find_drm_target_dir(drm_root, connector, drm_device)
+            .filter(|dir| drm_is_connected(dir))
+            .ok_or_else(|| {
+                DdcError::TargetMismatch(format!(
+                    "No unique connected DRM target for {connector}; refusing ddcutil write"
+                ))
+            })?;
+        let Some(bus) = drm_bus_for_dir(&dir) else {
             return Err(DdcError::TargetMismatch(format!(
                 "No DRM I2C bus mapping for {connector}; refusing unverified ddcutil write"
             )));
         };
-        let Some(raw_bytes) = drm_edid_bytes_for_connector_in(drm_root, connector) else {
+        let Some(raw_bytes) = drm_edid_bytes_for_dir(&dir) else {
             return Err(DdcError::TargetMismatch(format!(
                 "No DRM EDID for {connector}; refusing unverified ddcutil write"
             )));
@@ -138,7 +160,9 @@ impl DdcutilCliTransport {
                 )));
             }
         }
-        Ok(Self::verified(bus, edid, raw_bytes))
+        let mut transport = Self::verified(bus, edid, raw_bytes);
+        transport.drm_path = Some(dir);
+        Ok(transport)
     }
 
     /// Injects a custom command runner for offline unit tests (never forks real `ddcutil`).
@@ -201,6 +225,15 @@ impl DdcutilCliTransport {
                 "Missing full 128-byte EDID required for ddcutil --edid selector".into(),
             ));
         };
+        if self.drm_path.as_ref().is_some_and(|dir| {
+            !drm_is_connected(dir)
+                || drm_bus_for_dir(dir) != Some(bus)
+                || drm_edid_bytes_for_dir(dir).as_ref() != Some(bytes)
+        }) {
+            return Err(DdcError::TargetMismatch(
+                "DRM attachment changed before ddcutil access".into(),
+            ));
+        }
         Ok(vec![
             "--bus".into(),
             bus.to_string(),
@@ -212,10 +245,15 @@ impl DdcutilCliTransport {
 
 impl DdcTransport for DdcutilCliTransport {
     fn read_vcp_raw(&mut self, opcode: u8) -> Result<VcpValue, DdcError> {
-        let _ = self.effective_version()?;
+        let version = self.effective_version()?;
         let hex_op = format!("{opcode:02x}");
-        let mut args = Vec::new();
-        self.apply_discovery_target(&mut args);
+        let mut args = if self.bus_verified && supports_combined_bus_and_edid(version) {
+            self.build_verified_write_args()?
+        } else {
+            let mut args = Vec::new();
+            self.apply_discovery_target(&mut args);
+            args
+        };
         args.extend(["getvcp".into(), hex_op, "--terse".into()]);
         let out = self.runner.run(&args)?;
         if !out.success {
@@ -278,6 +316,10 @@ impl DdcTransport for DdcutilCliTransport {
     fn edid(&self) -> Option<&EdidSummary> {
         self.edid.as_ref()
     }
+}
+
+fn drm_is_connected(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join("status")).is_ok_and(|status| status.trim() == "connected")
 }
 
 pub fn parse_ddcutil_hex_or_dec(tok: &str) -> Option<u16> {
