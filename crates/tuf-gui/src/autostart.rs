@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 const ENTRY: &str = "autostart/tuf-helper.desktop";
 const GROUP: &str = "[Desktop Entry]";
-const TEMPLATE: &str = "[Desktop Entry]\nType=Application\nName=TUF-Helper\nIcon=tuf-helper\nStartupWMClass=tuf-helper\nTerminal=false\nX-TUF-Helper-Managed=true\n";
+const TEMPLATE: &str = "[Desktop Entry]\nType=Application\nName=Zervelith\nIcon=tuf-helper\nStartupWMClass=tuf-helper\nTerminal=false\nX-TUF-Helper-Managed=true\n";
 // GIO resolves the first token before expanding percent field codes.
 const SHELL_PREFIX: &str = r#"/bin/sh -c "exec \\"\\$0\\" \\"\\$@\\"" "#;
 
@@ -161,7 +161,7 @@ impl Autostart {
                 .ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::NotFound,
-                        "Install TUF-Helper before enabling launch at login",
+                        "Install Zervelith before enabling launch at login",
                     )
                 })?;
             let quoted = desktop_exec(&exec)?;
@@ -351,7 +351,7 @@ mod tests {
         let command = desktop_exec(&bin).unwrap();
         fs::write(
             &system,
-            format!("[Desktop Entry]\nType=Application\nName=TUF-Helper\nExec={command} --minimized\nOnlyShowIn=GNOME;\n"),
+            format!("[Desktop Entry]\nType=Application\nName=Zervelith\nExec={command} --minimized\nOnlyShowIn=GNOME;\n"),
         )
         .unwrap();
         let config = Autostart {

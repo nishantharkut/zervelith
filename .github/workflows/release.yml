@@ -151,7 +151,7 @@ jobs:
           SOURCE_COMMIT: ${{ steps.source.outputs.commit }}
           RELEASE_TAG: ${{ steps.source.outputs.tag }}
         run: |
-          stage_name="tuf-helper-${VERSION}-linux-$(uname -m)"
+          stage_name="zervelith-${VERSION}-linux-$(uname -m)"
           stage_dir="$(mktemp -d)"
           trap 'rm -rf -- "$stage_dir"' EXIT
           archive="$stage_dir/$stage_name"
@@ -178,7 +178,7 @@ jobs:
       - name: Upload release build artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: tuf-helper-release-assets
+          name: zervelith-release-assets
           path: dist/
           if-no-files-found: error
 
@@ -193,7 +193,7 @@ jobs:
       - name: Download release build artifacts
         uses: actions/download-artifact@v8
         with:
-          name: tuf-helper-release-assets
+          name: zervelith-release-assets
           path: dist
 
       - name: Publish GitHub release

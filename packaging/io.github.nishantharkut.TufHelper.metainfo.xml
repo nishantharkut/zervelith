@@ -3,14 +3,14 @@
   <id>io.github.nishantharkut.TufHelper</id>
   <metadata_license>FSFAP</metadata_license>
   <project_license>GPL-3.0-or-later</project_license>
-  <name>TUF-Helper</name>
+  <name>Zervelith</name>
   <summary>Control built-in panels, DDC/CI monitors, power profiles, and hardware tuning on Linux</summary>
   <developer id="io.github.nishantharkut">
     <name>Nishant Harkut</name>
   </developer>
   <description>
     <p>
-      TUF-Helper is a native Rust and Slint desktop control center for Linux laptops and desktops,
+      Zervelith is a native Rust and Slint desktop control center for Linux laptops and desktops,
       combining built-in panel control, multi-monitor VESA DDC/CI hardware calibration, UPower power
       profiles, and optional ASUS TUF/ROG tuning through asusd.
     </p>
@@ -25,25 +25,25 @@
   <provides>
     <binary>tuf-gui</binary>
   </provides>
-  <url type="homepage">https://github.com/nishantharkut/tuf-helper</url>
-  <url type="bugtracker">https://github.com/nishantharkut/tuf-helper/issues</url>
-  <url type="vcs-browser">https://github.com/nishantharkut/tuf-helper</url>
+  <url type="homepage">https://github.com/nishantharkut/zervelith</url>
+  <url type="bugtracker">https://github.com/nishantharkut/zervelith/issues</url>
+  <url type="vcs-browser">https://github.com/nishantharkut/zervelith</url>
   <screenshots>
     <screenshot type="default">
       <caption>Overview tab showing power profile, dual-display brightness, and system controls</caption>
-      <image type="source" width="620" height="780">https://raw.githubusercontent.com/nishantharkut/tuf-helper/main/docs/media/overview.png</image>
+      <image type="source" width="620" height="780">https://raw.githubusercontent.com/nishantharkut/zervelith/main/docs/media/overview.png</image>
     </screenshot>
     <screenshot>
       <caption>Cooling tab with live sysfs temperature, fan telemetry, and custom 8-point curves</caption>
-      <image type="source" width="620" height="780">https://raw.githubusercontent.com/nishantharkut/tuf-helper/main/docs/media/cooling.png</image>
+      <image type="source" width="620" height="780">https://raw.githubusercontent.com/nishantharkut/zervelith/main/docs/media/cooling.png</image>
     </screenshot>
     <screenshot>
       <caption>Display tab with multi-monitor DDC/CI, linked brightness, and calibration controls</caption>
-      <image type="source" width="620" height="780">https://raw.githubusercontent.com/nishantharkut/tuf-helper/main/docs/media/display-controls.png</image>
+      <image type="source" width="620" height="780">https://raw.githubusercontent.com/nishantharkut/zervelith/main/docs/media/display-controls.png</image>
     </screenshot>
     <screenshot>
       <caption>Settings and battery care view in Light theme</caption>
-      <image type="source" width="620" height="780">https://raw.githubusercontent.com/nishantharkut/tuf-helper/main/docs/media/battery-light.png</image>
+      <image type="source" width="620" height="780">https://raw.githubusercontent.com/nishantharkut/zervelith/main/docs/media/battery-light.png</image>
     </screenshot>
   </screenshots>
   <content_rating type="oars-1.1" />
@@ -65,13 +65,13 @@
   </keywords>
   <releases>
     <release version="0.2.0" date="2026-11-25">
-      <url type="details">https://github.com/nishantharkut/tuf-helper/releases/tag/v0.2.0</url>
+      <url type="details">https://github.com/nishantharkut/zervelith/releases/tag/v0.2.0</url>
       <description>
         <p>Adds multi-monitor MCCS 0xF3 discovery, VCP 0x60 input switching and 0x86 scaling, interactive 8-point CPU/GPU fan curves, AC/battery automation, One-Shot 100% charge, reactive D-Bus signals, CLI/D-Bus shortcuts, and GNOME Yaru Light/Dark theme sync.</p>
       </description>
     </release>
     <release version="0.1.0" date="2026-11-25">
-      <url type="details">https://github.com/nishantharkut/tuf-helper/releases/tag/v0.1.0</url>
+      <url type="details">https://github.com/nishantharkut/zervelith/releases/tag/v0.1.0</url>
       <description>
         <p>Initial release featuring dual-display brightness and refresh-rate control, VESA DDC/CI calibration, ASUS asusd firmware tuning, and dGPU-safe sysfs telemetry.</p>
       </description>

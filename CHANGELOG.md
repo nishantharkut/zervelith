@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Multi-Distro Packaging & Udev Assets:** Shipped `packaging/60-ddcci-linux-i2c.rules`, `packaging/modules-ddcci.conf`, and `packaging/aur/PKGBUILD`; updated `.deb` packaging to install udev/modules-load rules and relax `ddcutil` to `Recommends`.
 
 ### Changed
+- Renamed the application and GitHub repository to Zervelith. Existing executable, desktop, configuration, and D-Bus identifiers remain compatible.
 - **Proper Reverse-DNS D-Bus & Tray ID:** Migrated session D-Bus service name from `local.TufHelper` to `io.github.nishantharkut.TufHelper` (`/io/github/nishantharkut/TufHelper`) and gated Mutter D-Bus signal listeners on Mutter availability.
 - **Documentation Cleanup:** Rewrote `README.md` with compositor/hardware compatibility matrices and removed internal micro-benchmark comparisons and `.agents/` workspace tracking.
 

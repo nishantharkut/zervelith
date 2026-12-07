@@ -1,6 +1,6 @@
 # Multi-Display & VESA DDC/CI Guide
 
-TUF-Helper separates **compositor display topology & built-in panel control** (`tuf_core::display`) from the standalone **`ddcci-linux`** (`MIT OR Apache-2.0`) monitor I2C/MCCS crate so Linux multi-monitor setups work reliably across desktop environments without proprietary vendor tools.
+Zervelith separates **compositor display topology & built-in panel control** (`tuf_core::display`) from the standalone **`ddcci-linux`** (`MIT OR Apache-2.0`) monitor I2C/MCCS crate so Linux multi-monitor setups work reliably across desktop environments without proprietary vendor tools.
 
 ---
 
