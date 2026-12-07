@@ -184,6 +184,7 @@ impl Frame {
 }
 
 fn update_battery(app: &AppWindow, data: Option<BatteryInfo>, ac_online: Option<bool>) {
+    app.set_battery_present(data.is_some());
     let charge = data.as_ref().and_then(|b| b.capacity_percent);
     let limit = data.as_ref().and_then(|b| b.charge_limit_percent);
     let rate = data.as_ref().and_then(|b| b.power_watts);
