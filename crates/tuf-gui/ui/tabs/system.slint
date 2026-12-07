@@ -1,0 +1,127 @@
+import {
+    ControlBlock, PreferencesCard, PreferencesGroupTitle, Reading, RowDivider, SegmentButton
+} from "../components.slint";
+
+export component SystemTab inherits VerticalLayout {
+    in property <string> profile;
+    in property <int> profile_id;
+    in property <int> profile_choices;
+    in property <bool> power_profiles_available;
+    in property <string> spl;
+    in property <string> graphics;
+    in property <int> gpu_mode;
+    in property <bool> gpu_queued;
+    in property <string> nvidia_runtime;
+    in property <string> nvidia_outputs;
+    in property <bool> hardware_available;
+    in property <bool> busy;
+
+    callback select_profile(int);
+    callback select_gpu(int);
+    callback cancel_gpu();
+
+    function supported(mask: int, bit: int) -> bool {
+        return mod(floor(mask / bit), 2) == 1;
+    }
+
+    spacing: 18px;
+    alignment: start;
+
+    VerticalLayout {
+        spacing: 4px;
+        PreferencesGroupTitle {
+            text: "Platform Power";
+            description: "Active system profile and processor sustained power limit";
+        }
+        PreferencesCard {
+            Reading {
+                label: "Platform Profile";
+                subtitle: root.hardware_available ? "Active hardware power preset" : "Active freedesktop power profile";
+                value: root.profile;
+            }
+            if root.power_profiles_available : RowDivider {}
+            if root.power_profiles_available : ControlBlock {
+                title: "Operating Mode";
+                for mode[i] in [
+                    { label: "Quiet", id: 2, bit: 4 },
+                    { label: "Balanced", id: 0, bit: 1 },
+                    { label: "Performance", id: 1, bit: 2 }
+                ] : SegmentButton {
+                    horizontal-stretch: 1;
+                    text: mode.label;
+                    active: root.profile_id == mode.id || (i == 0 && root.profile_id == 3);
+                    available: !root.busy && (root.supported(root.profile_choices, mode.bit) || (i == 0 && root.supported(root.profile_choices, 8)));
+                    clicked => { root.select_profile(i == 0 && !root.supported(root.profile_choices, 4) ? 3 : mode.id); }
+                }
+            }
+            if root.spl != "Unavailable" : RowDivider {}
+            if root.spl != "Unavailable" : Reading {
+                label: "CPU Sustained Power Limit";
+                subtitle: "Current platform SPL target";
+                value: root.spl;
+            }
+        }
+    }
+
+    if root.gpu_mode >= 0 || root.graphics != "Unavailable" : VerticalLayout {
+        spacing: 4px;
+        PreferencesGroupTitle {
+            text: "GPU Mode Switching";
+            description: "Changes take effect on the next system restart";
+        }
+        PreferencesCard {
+            Reading {
+                label: "Active Mode";
+                subtitle: "Current GPU mux and display routing state";
+                value: root.graphics;
+            }
+            if root.gpu_mode >= 0 : RowDivider {}
+            if root.gpu_mode >= 0 : ControlBlock {
+                title: "Select Firmware GPU Mode";
+                subtitle: root.gpu_queued ? "A mode change is already queued for reboot."
+                    : "Eco requires no active NVIDIA displays; switch through Hybrid between Eco and Ultimate.";
+                if root.gpu_queued : SegmentButton {
+                    horizontal-stretch: 1;
+                    primary: true;
+                    text: "Cancel Queued GPU Change";
+                    available: !root.busy;
+                    clicked => { root.cancel_gpu(); }
+                }
+                if !root.gpu_queued : HorizontalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 8px;
+                    for mode[i] in ["Eco", "Hybrid", "Ultimate"] : SegmentButton {
+                        horizontal-stretch: 1;
+                        text: mode;
+                        active: root.gpu_mode == i;
+                        available: !root.busy && i != root.gpu_mode
+                            && (i == 1 || root.gpu_mode == 1)
+                            && (i != 0 || root.nvidia_outputs == "None enabled");
+                        clicked => { root.select_gpu(i); }
+                    }
+                }
+            }
+        }
+    }
+
+    if root.nvidia_runtime != "Unavailable" : VerticalLayout {
+        spacing: 4px;
+        PreferencesGroupTitle {
+            text: "NVIDIA dGPU Activity";
+            description: "Displays routed through NVIDIA keep the dGPU active";
+        }
+        PreferencesCard {
+            Reading {
+                label: "Runtime Power State";
+                subtitle: "PCIe runtime suspend state";
+                value: root.nvidia_runtime;
+            }
+            RowDivider {}
+            Reading {
+                label: "Enabled Outputs";
+                subtitle: "Display connectors driven by the NVIDIA card";
+                value: root.nvidia_outputs;
+            }
+        }
+    }
+}

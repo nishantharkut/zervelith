@@ -176,16 +176,26 @@ pub fn spawn(queue: HardwareQueue, ui: Weak<AppWindow>, initial_dark: bool) -> S
         .name("tuf-sig-upower".into())
         .spawn(move || listen_upower(&upower_tx, &upower_stop));
 
-    let mutter_monitors_tx = ev_tx.clone();
-    let mutter_monitors_stop = stop.clone();
+    let pp_tx = ev_tx.clone();
+    let pp_stop = stop.clone();
     let _ = thread::Builder::new()
-        .name("tuf-sig-mutter".into())
-        .spawn(move || listen_mutter_monitors(&mutter_monitors_tx, &mutter_monitors_stop));
+        .name("tuf-sig-ppd".into())
+        .spawn(move || listen_power_profiles(&pp_tx, &pp_stop));
 
-    let mutter_props_stop = stop.clone();
-    let _ = thread::Builder::new()
-        .name("tuf-sig-backlight".into())
-        .spawn(move || listen_mutter_properties(&ev_tx, &mutter_props_stop));
+    let mutter_available =
+        tuf_core::display::DisplayClient::new().is_ok_and(|client| client.is_mutter_available());
+    if mutter_available {
+        let mutter_monitors_tx = ev_tx.clone();
+        let mutter_monitors_stop = stop.clone();
+        let _ = thread::Builder::new()
+            .name("tuf-sig-mutter".into())
+            .spawn(move || listen_mutter_monitors(&mutter_monitors_tx, &mutter_monitors_stop));
+
+        let mutter_props_stop = stop.clone();
+        let _ = thread::Builder::new()
+            .name("tuf-sig-backlight".into())
+            .spawn(move || listen_mutter_properties(&ev_tx, &mutter_props_stop));
+    }
 
     let portal_ui = ui.clone();
     let portal_stop = stop.clone();
@@ -297,6 +307,46 @@ fn listen_upower(tx: &Sender<BurstEvent>, stop: &SignalStop) {
         },
         tx,
         BurstEvent::power_event(),
+    );
+}
+
+fn listen_power_profiles(tx: &Sender<BurstEvent>, stop: &SignalStop) {
+    let path = Connection::system()
+        .ok()
+        .and_then(|conn| {
+            let dbus = zbus::blocking::fdo::DBusProxy::new(&conn).ok()?;
+            let has_upower = dbus
+                .name_has_owner(
+                    "org.freedesktop.UPower.PowerProfiles"
+                        .try_into()
+                        .ok()?,
+                )
+                .unwrap_or(false);
+            if has_upower {
+                Some("/org/freedesktop/UPower/PowerProfiles")
+            } else if dbus
+                .name_has_owner("net.hadess.PowerProfiles".try_into().ok()?)
+                .unwrap_or(false)
+            {
+                Some("/net/hadess/PowerProfiles")
+            } else {
+                None
+            }
+        })
+        .unwrap_or("/org/freedesktop/UPower/PowerProfiles");
+    run_listener(
+        stop,
+        Connection::system,
+        || {
+            MatchRule::builder()
+                .msg_type(Type::Signal)
+                .path(path)
+                .and_then(|b| b.interface("org.freedesktop.DBus.Properties"))
+                .and_then(|b| b.member("PropertiesChanged"))
+                .map(|b| b.build())
+        },
+        tx,
+        BurstEvent::from_refresh(RefreshKind::Fast),
     );
 }
 

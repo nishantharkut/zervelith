@@ -4,15 +4,16 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme = "../../README.md"
-description = "Native Slint desktop control center for ASUS laptops and DDC/CI external displays on Linux"
+description = "Linux desktop display brightness, VESA DDC/CI monitor calibration, and adaptive hardware control center"
 build = "build.rs"
 
 [dependencies]
 tuf-core = { path = "../tuf-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 zbus = { version = "5", features = ["blocking-api"] }
 tempfile = "3"
 slint = "=1.18.1"
@@ -29,17 +30,20 @@ maintainer = "Nishant Harkut <nhnishantharkut@gmail.com>"
 copyright = "2026, Nishant Harkut <nhnishantharkut@gmail.com>"
 license-file = ["../../LICENSE", "4"]
 extended-description = """\
-Native Slint desktop control center for ASUS TUF/ROG laptops and VESA DDC/CI \
-external displays on Linux. Supports dual-display brightness and refresh-rate \
-controls, DDC/CI monitor calibration, asusd firmware tuning, and dGPU-safe \
-sysfs telemetry."""
+Universal Linux display and hardware control center built with Rust and Slint. \
+Supports built-in panel backlight and refresh control across GNOME Mutter, KDE \
+KScreen, wlroots/Hyprland/Sway, and X11; direct VESA DDC/CI external monitor \
+controls via ddcci-linux; UPower power profiles; and full ASUS TUF/ROG tuning \
+when asusd is present."""
 section = "utils"
 priority = "optional"
-depends = "$auto, dbus, ddcutil"
-recommends = "asusd"
+depends = "$auto, dbus"
+recommends = "asusd, ddcutil"
 assets = [
     ["target/release/tuf-gui", "usr/bin/tuf-gui", "755"],
     ["../../packaging/tuf-helper.desktop", "usr/share/applications/tuf-helper.desktop", "644"],
     ["../../assets/tuf-helper.svg", "usr/share/icons/hicolor/scalable/apps/tuf-helper.svg", "644"],
     ["../../packaging/io.github.nishantharkut.TufHelper.metainfo.xml", "usr/share/metainfo/io.github.nishantharkut.TufHelper.metainfo.xml", "644"],
+    ["../../packaging/60-ddcci-linux-i2c.rules", "usr/lib/udev/rules.d/60-ddcci-linux-i2c.rules", "644"],
+    ["../../packaging/modules-ddcci.conf", "usr/lib/modules-load.d/ddcci-linux.conf", "644"],
 ]

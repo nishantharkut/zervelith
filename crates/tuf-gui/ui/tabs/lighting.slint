@@ -1,0 +1,126 @@
+import { ComboBox, LineEdit } from "std-widgets.slint";
+import {
+    ActionRow, ColorSwatch, ControlBlock, PreferencesCard, PreferencesGroupTitle,
+    RowDivider, SegmentButton
+} from "../components.slint";
+
+export component LightingTab inherits VerticalLayout {
+    in property <int> brightness;
+    in property <int> brightness_choices;
+    in property <[int]> aura_ids;
+    in property <[string]> aura_names;
+    in property <string> current_effect;
+    in property <bool> static_color_available;
+    in property <string> active_color;
+    in property <bool> busy;
+
+    callback brightness_changed(int);
+    callback aura_mode_changed(int);
+    callback aura_color_selected(string);
+
+    function supported(mask: int, bit: int) -> bool {
+        return mod(floor(mask / bit), 2) == 1;
+    }
+
+    spacing: 18px;
+    alignment: start;
+
+    VerticalLayout {
+        spacing: 4px;
+        PreferencesGroupTitle {
+            text: "Keyboard Backlight";
+            description: "Illumination intensity for the built-in ASUS keyboard";
+        }
+        PreferencesCard {
+            ControlBlock {
+                title: "Brightness Level";
+                detail: root.brightness_choices == 0 ? "Unavailable" : "";
+                for choice[i] in [
+                    { label: "Off", bit: 1 },
+                    { label: "Low", bit: 2 },
+                    { label: "Medium", bit: 4 },
+                    { label: "High", bit: 8 }
+                ] : SegmentButton {
+                    horizontal-stretch: 1;
+                    text: choice.label;
+                    active: root.brightness == i;
+                    available: root.supported(root.brightness_choices, choice.bit) && !root.busy;
+                    clicked => { root.brightness_changed(i); }
+                }
+            }
+        }
+    }
+
+    VerticalLayout {
+        spacing: 4px;
+        PreferencesGroupTitle {
+            text: "Aura Dynamic Effects";
+            description: "Hardware RGB animation presets";
+        }
+        PreferencesCard {
+            ControlBlock {
+                title: "Active Effect";
+                detail: root.current_effect;
+                effect := ComboBox {
+                    horizontal-stretch: 1;
+                    model: root.aura_names;
+                    enabled: root.aura_names.length > 0;
+                    accessible-label: "Choose keyboard effect";
+                }
+                SegmentButton {
+                    compact: true;
+                    primary: true;
+                    text: "Apply Effect";
+                    available: effect.current-index >= 0 && effect.current-index < root.aura_ids.length && !root.busy;
+                    clicked => { root.aura_mode_changed(root.aura_ids[effect.current-index]); }
+                }
+            }
+        }
+    }
+
+    if root.static_color_available : VerticalLayout {
+        spacing: 4px;
+        PreferencesGroupTitle {
+            text: "Static LED Color";
+            description: "Quick color swatches or custom #RRGGBB hex value";
+        }
+        PreferencesCard {
+            ActionRow {
+                title: "Preset Swatches";
+                subtitle: root.active_color == "" ? "Choose a color" : "Active: " + root.active_color;
+                for preset in [
+                    { swatch: #E95420, code: "#E95420", label: "Orange" },
+                    { swatch: #00ffff, code: "#00FFFF", label: "Cyan" },
+                    { swatch: #ff0033, code: "#FF0033", label: "Red" },
+                    { swatch: #aa00ff, code: "#AA00FF", label: "Purple" },
+                    { swatch: #00ff66, code: "#00FF66", label: "Green" },
+                    { swatch: #ffffff, code: "#FFFFFF", label: "White" },
+                ] : ColorSwatch {
+                    swatch_color: preset.swatch;
+                    label: preset.label;
+                    selected: root.active_color == preset.code;
+                    available: !root.busy;
+                    clicked => { root.aura_color_selected(preset.code); }
+                }
+            }
+            RowDivider {}
+            ControlBlock {
+                title: "Custom Hex Color";
+                subtitle: root.brightness == 0 ? "Applying a color turns backlight on" : "Six-digit hex value";
+                hex := LineEdit {
+                    horizontal-stretch: 1;
+                    placeholder-text: "#RRGGBB";
+                    accessible-label: "Six-digit hex color";
+                    accepted => { if !root.busy { root.aura_color_selected(self.text); } }
+                }
+                SegmentButton {
+                    compact: true;
+                    primary: true;
+                    text: "Apply Color";
+                    available: hex.text != "" && !root.busy;
+                    clicked => { root.aura_color_selected(hex.text); }
+                }
+            }
+        }
+    }
+}
