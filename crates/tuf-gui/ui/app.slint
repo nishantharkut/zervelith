@@ -8,6 +8,7 @@ import { CoolingTab } from "tabs/cooling.slint";
 import { DisplayTab } from "tabs/display.slint";
 import { LightingTab } from "tabs/lighting.slint";
 import { BatteryTab } from "tabs/battery.slint";
+import { DesktopSettingsTab } from "tabs/desktop-settings.slint";
 
 export { TuningAction }
 
@@ -132,6 +133,12 @@ export component AppWindow inherits Window {
     in-out property <string> active_color;
     in-out property <bool> autostart_enabled;
     in-out property <bool> dark_mode <=> Yaru.dark-mode;
+    in-out property <int> theme_preference;
+    in-out property <bool> system_dark_mode: true;
+    in-out property <string> settings_load_error;
+    in-out property <bool> settings_can_recover;
+    in-out property <string> desktop_settings_status;
+    in-out property <string> desktop_notice;
 
     in-out property <bool> one_shot_charge_available: false;
     in-out property <bool> auto_profile_available: false;
@@ -207,6 +214,15 @@ export component AppWindow inherits Window {
     in-out property <bool> display_input_armed: false;
     in-out property <bool> display_sleep_armed: false;
     in-out property <string> display_pending_input_label;
+    in-out property <[string]> display_mode_ids;
+    in-out property <[string]> display_mode_labels;
+    in-out property <int> display_mode_index: -1;
+    in-out property <int> display_orientation_current: -1;
+    in-out property <int> display_mirror_count;
+    in-out property <string> builtin_brightness_note;
+    in-out property <[string]> builtin_mode_ids;
+    in-out property <[string]> builtin_mode_labels;
+    in-out property <int> builtin_mode_index: -1;
 
     private property <int> tab: 0;
     private property <int> detail_tab: 1;
@@ -227,12 +243,33 @@ export component AppWindow inherits Window {
             root.open_page(0);
         }
     }
+    changed battery_present => {
+        if !root.battery_present && !root.auto_profile_available && root.tab == 5 {
+            root.open_page(0);
+        }
+    }
+    changed auto_profile_available => {
+        if !root.battery_present && !root.auto_profile_available && root.tab == 5 {
+            root.open_page(0);
+        }
+    }
 
     function open_page(index: int) {
         if index > 0 { root.detail_tab = index; }
         root.tab = index;
         page.content-y = 0px;
         root.page_changed(index);
+    }
+
+    function tab_is_visible(index: int) -> bool {
+        return (index != 4 || root.aura_available || root.aura_ambiguous)
+            && (index != 5 || root.battery_present || root.auto_profile_available);
+    }
+
+    function move_tab(direction: int) {
+        let next = Math.mod(root.tab + direction + 7, 7);
+        let first = root.tab_is_visible(next) ? next : next + direction;
+        root.open_page(root.tab_is_visible(first) ? first : first + direction);
     }
 
     callback page_changed(int);
@@ -247,6 +284,8 @@ export component AppWindow inherits Window {
     callback aura_mode_changed(int);
     callback aura_color_selected(string);
     callback autostart_toggled(bool);
+    callback theme_preference_changed(int);
+    callback recover_settings_requested();
     callback display_contrast_changed(int);
     callback display_color_preset_changed(int);
     callback display_rgb_changed(int, int, int);
@@ -262,6 +301,7 @@ export component AppWindow inherits Window {
     callback display_retry_failed_brightness();
     callback display_discard_failed_brightness();
     callback display_orientation_changed(int);
+    callback display_mode_selected(bool, int);
     callback one_shot_charge_requested();
     callback ac_automation_changed(bool, int);
     callback battery_automation_changed(bool, int);
@@ -348,18 +388,6 @@ export component AppWindow inherits Window {
                             alignment: center;
                             SegmentButton {
                                 compact: true;
-                                text: root.dark_mode ? "Light" : "Dark";
-                                accessible_text: root.dark_mode ? "Switch to light theme" : "Switch to dark theme";
-                                clicked => {
-                                    root.dark_mode = !root.dark_mode;
-                                    Palette.color-scheme = root.dark_mode ? ColorScheme.dark : ColorScheme.light;
-                                }
-                            }
-                        }
-                        VerticalLayout {
-                            alignment: center;
-                            SegmentButton {
-                                compact: true;
                                 text: root.refreshing ? "Refreshing…" : "Refresh";
                                 available: !root.busy && !root.refreshing;
                                 clicked => { root.refresh_requested(); }
@@ -383,16 +411,40 @@ export component AppWindow inherits Window {
                     background: Yaru.tab-tray-bg;
                     border-width: 1px;
                     border-color: Yaru.tab-tray-border;
+                    accessible-role: tab-list;
+                    accessible-orientation: Orientation.horizontal;
+                    forward-focus: nav_focus;
+
+                    nav_focus := FocusScope {
+                        width: 0px;
+                        key-pressed(event) => {
+                            if event.text == Key.LeftArrow {
+                                root.move_tab(-1);
+                            } else if event.text == Key.RightArrow {
+                                root.move_tab(1);
+                            } else if event.text == Key.Home {
+                                root.open_page(0);
+                            } else if event.text == Key.End {
+                                root.open_page(6);
+                            } else if event.text == Key.Space || event.text == Key.Return {
+                                root.open_page(root.tab);
+                            } else {
+                                return reject;
+                            }
+                            return accept;
+                        }
+                    }
 
                     HorizontalLayout {
                         padding: 3px;
                         spacing: 3px;
-                        ViewTabButton { text: "Overview"; active: root.tab == 0; horizontal-stretch: 1; clicked => { root.open_page(0); } }
-                        ViewTabButton { text: "System"; active: root.tab == 1; horizontal-stretch: 1; clicked => { root.open_page(1); } }
-                        ViewTabButton { text: "Cooling"; active: root.tab == 2; horizontal-stretch: 1; clicked => { root.open_page(2); } }
-                        ViewTabButton { text: "Display"; active: root.tab == 3; horizontal-stretch: 1; clicked => { root.open_page(3); } }
-                        if root.aura_available || root.aura_ambiguous : ViewTabButton { text: "Lighting"; active: root.tab == 4; horizontal-stretch: 1; clicked => { root.open_page(4); } }
-                        ViewTabButton { text: root.battery_present ? "Battery" : "Settings"; active: root.tab == 5; horizontal-stretch: 1; clicked => { root.open_page(5); } }
+                        ViewTabButton { text: "Overview"; active: root.tab == 0; keyboard_focus: self.active && nav_focus.has-focus; horizontal-stretch: 1; clicked => { nav_focus.focus(); root.open_page(0); } }
+                        ViewTabButton { text: "System"; active: root.tab == 1; keyboard_focus: self.active && nav_focus.has-focus; horizontal-stretch: 1; clicked => { nav_focus.focus(); root.open_page(1); } }
+                        ViewTabButton { text: "Cooling"; active: root.tab == 2; keyboard_focus: self.active && nav_focus.has-focus; horizontal-stretch: 1; clicked => { nav_focus.focus(); root.open_page(2); } }
+                        ViewTabButton { text: "Display"; active: root.tab == 3; keyboard_focus: self.active && nav_focus.has-focus; horizontal-stretch: 1; clicked => { nav_focus.focus(); root.open_page(3); } }
+                        if root.aura_available || root.aura_ambiguous : ViewTabButton { text: "Lighting"; active: root.tab == 4; keyboard_focus: self.active && nav_focus.has-focus; horizontal-stretch: 1; clicked => { nav_focus.focus(); root.open_page(4); } }
+                        if root.battery_present || root.auto_profile_available : ViewTabButton { text: root.battery_present ? "Battery" : "Power"; active: root.tab == 5; keyboard_focus: self.active && nav_focus.has-focus; horizontal-stretch: 1; clicked => { nav_focus.focus(); root.open_page(5); } }
+                        ViewTabButton { text: "Settings"; active: root.tab == 6; keyboard_focus: self.active && nav_focus.has-focus; horizontal-stretch: 1; clicked => { nav_focus.focus(); root.open_page(6); } }
                     }
                 }
             }
@@ -497,14 +549,12 @@ export component AppWindow inherits Window {
                             battery_limit: root.battery_limit;
                             battery_percent: root.battery_percent;
                             battery_rate: root.battery_rate;
-                            autostart_enabled: root.autostart_enabled;
                             busy: root.busy;
                             detail(index) => { root.open_page(index); }
                             apply_limit(value) => { root.charge_limit_changed(value); }
                             set_overdrive(value) => { root.overdrive_changed(value); }
                             set_brightness(value) => { root.brightness_changed(value); }
                             set_effect(value) => { root.aura_mode_changed(value); }
-                            set_autostart(value) => { root.autostart_toggled(value); }
                         }
 
                         if root.tab == 1 : SystemTab {
@@ -657,6 +707,13 @@ export component AppWindow inherits Window {
                             external_display_count: root.external_display_count;
                             selected_external_index: root.selected_external_index;
                             selected_external_connector: root.selected_external_connector;
+                            display_mode_labels: root.display_mode_labels;
+                            display_mode_index: root.display_mode_index;
+                            display_orientation_current: root.display_orientation_current;
+                            display_mirror_count: root.display_mirror_count;
+                            builtin_brightness_note: root.builtin_brightness_note;
+                            builtin_mode_labels: root.builtin_mode_labels;
+                            builtin_mode_index: root.builtin_mode_index;
                             external_display_names: root.external_display_names;
                             display_preset_codes: root.display_preset_codes;
                             display_preset_labels: root.display_preset_labels;
@@ -700,6 +757,7 @@ export component AppWindow inherits Window {
                             system_volume_changed(v) => { root.system_volume_changed(v); }
                             system_mute_toggled(m) => { root.system_mute_toggled(m); }
                             display_orientation_changed(o) => { root.display_orientation_changed(o); }
+                            display_mode_selected(builtin, i) => { root.display_mode_selected(builtin, i); }
                         }
 
                         if root.tab == 4 && (root.aura_available || root.aura_ambiguous) : LightingTab {
@@ -719,7 +777,7 @@ export component AppWindow inherits Window {
                             aura_color_selected(c) => { root.aura_color_selected(c); }
                         }
 
-                        if root.tab == 5 : BatteryTab {
+                        if root.tab == 5 && (root.battery_present || root.auto_profile_available) : BatteryTab {
                             battery_present: root.battery_present;
                             charge_available: root.charge_available;
                             one_shot_charge_available: root.one_shot_charge_available;
@@ -738,8 +796,6 @@ export component AppWindow inherits Window {
                             profile_option_labels: root.profile_option_labels;
                             disable_nvidia_on_battery: root.disable_nvidia_on_battery;
                             linked_epp: root.linked_epp;
-                            autostart_enabled: root.autostart_enabled;
-                            dark_mode <=> root.dark_mode;
                             busy: root.busy;
                             charge_limit_changed(l) => { root.charge_limit_changed(l); }
                             custom_charge_requested(t) => { root.custom_charge_requested(t); }
@@ -748,7 +804,18 @@ export component AppWindow inherits Window {
                             battery_automation_changed(e, p) => { root.battery_automation_changed(e, p); }
                             disable_nvidia_on_battery_changed(e) => { root.disable_nvidia_on_battery_changed(e); }
                             linked_epp_changed(e) => { root.linked_epp_changed(e); }
+                        }
+
+                        if root.tab == 6 : DesktopSettingsTab {
+                            theme_preference: root.theme_preference;
+                            autostart_enabled: root.autostart_enabled;
+                            settings_load_error: root.settings_load_error;
+                            settings_can_recover: root.settings_can_recover;
+                            status: root.desktop_settings_status;
+                            desktop_notice: root.desktop_notice;
                             autostart_toggled(e) => { root.autostart_toggled(e); }
+                            theme_changed(theme) => { root.theme_preference_changed(theme); }
+                            recover_requested => { root.recover_settings_requested(); }
                         }
                     }
                 }
@@ -779,7 +846,7 @@ export component AppWindow inherits Window {
                             height: 8px;
                             border-radius: 4px;
                             background: root.status_error || root.thermal_alert || root.action_outcome_state == "rejected" ? Yaru.red
-                                : (root.action_outcome_state == "partial" || root.action_outcome_state == "unknown" || root.refreshing || root.busy ? Yaru.yellow
+                                : (root.action_outcome_state == "partial" || root.action_outcome_state == "unknown" || root.action_outcome_state == "pending" || root.refreshing || root.busy ? Yaru.yellow
                                 : ((root.hardware_available || root.power_profiles_available || root.builtin_available || (root.display_is_external && root.display_ddc_available)) ? Yaru.green : Yaru.text-dim));
                         }
                     }
@@ -787,7 +854,8 @@ export component AppWindow inherits Window {
                     Text {
                         horizontal-stretch: 1;
                         text: root.thermal_alert ? root.thermal_notice
-                            : (root.status != "" ? root.status : "Ready");
+                            : (root.status != "" ? root.status
+                            : (root.desktop_notice != "" && root.tab != 6 ? root.desktop_notice : "Ready"));
                         color: root.status_error || root.thermal_alert || root.action_outcome_state == "rejected" ? Yaru.error-text : Yaru.text-dim;
                         font-size: 12px;
                         font-weight: 500;

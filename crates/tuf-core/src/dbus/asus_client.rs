@@ -259,10 +259,10 @@ impl AsusDbusClient {
     }
 
     fn fan_curves(&self, profile: u32) -> Result<Vec<FanCurveRaw>> {
-        let curves: Vec<FanCurveRaw> = self
-            .fan_curves_proxy()?
-            .call("FanCurveData", &(profile,))
-            .map_err(|err| map_missing_error("Fan curve control", err))?;
+        let curves: Vec<FanCurveRaw> =
+            self.fan_curves_proxy()?
+                .call("FanCurveData", &(profile,))
+                .map_err(|err| map_missing_error("Fan curve control", err))?;
         if curves.is_empty() {
             return Err(failure("Fan curve data is unavailable"));
         }
@@ -417,6 +417,10 @@ impl AsusDbusClient {
             });
         }
 
+        if enable {
+            validate_hot_fan_duty(&merged)?;
+        }
+
         if !enable && !has_effective_edit {
             self.set_responsive_fans_with(profile, false, read_modes)?;
             let updated = self.get_fan_curves(profile)?;
@@ -483,6 +487,7 @@ impl AsusDbusClient {
             return Err(failure("This platform profile is unavailable"));
         }
         validate_fan_curves(curves)?;
+        validate_hot_fan_duty(curves)?;
         self.ensure_fan_write_context(profile)?;
         let saved = self.fan_curves(profile)?;
         let all_enabled = verify_supported_two_fan_raw(&saved)?;
@@ -627,7 +632,9 @@ impl AsusDbusClient {
             verify_unique_raw_names(&actual)?;
             confirmed(
                 actual.len() == staged.len()
-                    && staged.iter().all(|requested| actual.iter().any(|curve| curve == requested)),
+                    && staged
+                        .iter()
+                        .all(|requested| actual.iter().any(|curve| curve == requested)),
                 true,
             )?;
             self.ensure_fan_write_context(profile)?;
@@ -724,7 +731,9 @@ impl AsusDbusClient {
     fn ensure_fan_write_context(&self, profile: u32) -> Result<()> {
         confirmed(self.platform()?.get_property("PlatformProfile")?, profile)?;
         if self.ppt_enabled()? {
-            return Err(failure("Restore default CPU limits before changing fan control"));
+            return Err(failure(
+                "Restore default CPU limits before changing fan control",
+            ));
         }
         Ok(())
     }
@@ -913,8 +922,13 @@ impl AsusDbusClient {
     }
 
     pub fn set_spl_limit(&self, watts: i32) -> Result<()> {
-        self.set_spl_limit_with(watts, TuningContext::default(), kernel_fan_modes, current_ac_online)
-            .map(|_| ())
+        self.set_spl_limit_with(
+            watts,
+            TuningContext::default(),
+            kernel_fan_modes,
+            current_ac_online,
+        )
+        .map(|_| ())
     }
 
     /// Sets `ppt_pl1_spl` within firmware bounds, step increments, `<= SPPT`, and verified context.
@@ -942,7 +956,9 @@ impl AsusDbusClient {
                 ));
             }
             Ok(_) => {}
-            Err(err) if is_missing_dbus_target(&err) || err.to_string().contains("unavailable on this device") => {}
+            Err(err)
+                if is_missing_dbus_target(&err)
+                    || err.to_string().contains("unavailable on this device") => {}
             Err(err) => return Err(err),
         }
         self.set_bounded_armoury("ppt_pl1_spl", watts)?;
@@ -960,8 +976,13 @@ impl AsusDbusClient {
 
     /// Sets the CPU slow package power tracking limit (`ppt_pl2_sppt`) within firmware defaults.
     pub fn set_sppt_limit(&self, watts: i32) -> Result<()> {
-        self.set_sppt_limit_with(watts, TuningContext::default(), kernel_fan_modes, current_ac_online)
-            .map(|_| ())
+        self.set_sppt_limit_with(
+            watts,
+            TuningContext::default(),
+            kernel_fan_modes,
+            current_ac_online,
+        )
+        .map(|_| ())
     }
 
     /// Sets `ppt_pl2_sppt` within firmware bounds, step increments, `>= SPL`, and verified context.
@@ -989,7 +1010,9 @@ impl AsusDbusClient {
                 ));
             }
             Ok(_) => {}
-            Err(err) if is_missing_dbus_target(&err) || err.to_string().contains("unavailable on this device") => {}
+            Err(err)
+                if is_missing_dbus_target(&err)
+                    || err.to_string().contains("unavailable on this device") => {}
             Err(err) => return Err(err),
         }
         self.set_bounded_armoury("ppt_pl2_sppt", watts)?;
@@ -1271,7 +1294,9 @@ impl AsusDbusClient {
             return Ok(AuraStatus::AmbiguousMultiple { count: paths.len() });
         }
         let proxy = self.proxy(paths.into_iter().next().unwrap(), AURA)?;
-        Ok(AuraStatus::Available(read_keyboard_state_from_proxy(&proxy)?))
+        Ok(AuraStatus::Available(read_keyboard_state_from_proxy(
+            &proxy,
+        )?))
     }
 
     pub fn keyboard_state(&self) -> Result<KeyboardState> {
@@ -1372,7 +1397,11 @@ impl AsusDbusClient {
                     && !cur_enabled
                     && cur_target == target
                     && self.resolve_profile_target(prev_target).is_ok();
-                if safe_to_restore && self.set_platform_profile_property(target_prop, prev_target).is_ok() {
+                if safe_to_restore
+                    && self
+                        .set_platform_profile_property(target_prop, prev_target)
+                        .is_ok()
+                {
                     let restored = self.platform_automation_state()?;
                     let (restored_enabled, restored_target) = extract(&restored);
                     return Err(failure(&format!(
@@ -1483,7 +1512,7 @@ fn read_optional_armoury_possible(proxy: &Proxy<'_>) -> Result<Vec<i32>> {
 }
 
 fn current_ac_online() -> Option<bool> {
-    crate::battery::BatteryScanner::new().ac_online()
+    crate::battery::system_ac_online()
 }
 
 fn profile_label(id: u32) -> &'static str {
@@ -1703,8 +1732,7 @@ fn verify_baseline_matches_saved(
                 "Fan curve identities changed externally; refresh before applying",
             ));
         };
-        if current.temp != base.temp || current.pwm != base.pwm || current.enabled != base.enabled
-        {
+        if current.temp != base.temp || current.pwm != base.pwm || current.enabled != base.enabled {
             return Err(failure(
                 "Fan curves changed externally since the draft was loaded; refresh before applying",
             ));
@@ -1780,6 +1808,32 @@ fn validate_fan_curves(curves: &[FanCurveProfile]) -> Result<()> {
             return Err(failure(
                 "Fan curve temperatures must be non-decreasing and at most 110°C",
             ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_hot_fan_duty(curves: &[FanCurveProfile]) -> Result<()> {
+    for curve in curves {
+        // Require the existing responsive preset's hot-end duty before activating
+        // a user curve. Checking an explicit point avoids relying on interpolation.
+        for (temperature, raw_duty, percent) in [(80, 224, 88), (88, 255, 100)] {
+            let reaches_duty = curve
+                .temp
+                .iter()
+                .zip(curve.pwm)
+                .any(|(&point, duty)| duty >= raw_duty && point <= temperature);
+            let lower_duty_at_threshold = curve
+                .temp
+                .iter()
+                .zip(curve.pwm)
+                .any(|(&point, duty)| duty < raw_duty && point == temperature);
+            if !reaches_duty || lower_duty_at_threshold {
+                return Err(failure(&format!(
+                    "{} cooling duty must reach at least {percent}% by {temperature}°C before enabling custom control",
+                    curve.fan_name
+                )));
+            }
         }
     }
     Ok(())

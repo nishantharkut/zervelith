@@ -71,7 +71,6 @@ export component QuickPanel inherits VerticalLayout {
     in property <string> battery_limit;
     in property <string> battery_percent;
     in property <string> battery_rate;
-    in property <bool> autostart_enabled;
     in property <bool> busy;
 
     callback detail(int);
@@ -90,7 +89,6 @@ export component QuickPanel inherits VerticalLayout {
     callback set_overdrive(bool);
     callback set_brightness(int);
     callback set_effect(int);
-    callback set_autostart(bool);
     callback select-gpu(int);
     callback cancel-gpu();
 
@@ -558,12 +556,10 @@ export component QuickPanel inherits VerticalLayout {
         }
     }
 
-    // GROUP 5: BATTERY & STARTUP
-    VerticalLayout {
+    if root.battery-present : VerticalLayout {
         spacing: 4px;
         PreferencesGroupTitle {
-            text: root.battery-present ? "Battery Care & Startup" : "System Integration";
-            description: root.battery-present ? "Charge threshold limits and background launch" : "Background tray launch";
+            text: "Battery Care";
         }
         PreferencesCard {
             if root.battery-present && root.charge-available : VerticalLayout {
@@ -647,16 +643,6 @@ export component QuickPanel inherits VerticalLayout {
                     compact: true;
                     text: "Battery Details →";
                     clicked => { root.detail(5); }
-                }
-            }
-            if root.battery-present : RowDivider {}
-            ActionRow {
-                title: "Start at Login";
-                subtitle: "Run minimized in the system tray";
-                ToggleSwitch {
-                    checked: root.autostart_enabled;
-                    label: "Run TUF-Helper at login";
-                    toggled => { root.set_autostart(!root.autostart_enabled); }
                 }
             }
         }

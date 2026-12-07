@@ -13,13 +13,13 @@ use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ksni::blocking::TrayMethods;
+use slint::winit_030::{winit, WinitWindowAccessor};
 use slint::{ComponentHandle, Weak};
 use zbus::blocking::{connection::Builder, Proxy};
 use zbus::fdo::{RequestNameFlags, RequestNameReply};
 
-use controls::CliCommand;
-use hardware::{Action, ActionOutcome, HardwareQueue, PropKey};
+use controls::{CliCommand, ThemePreference};
+use hardware::{Action, ActionOutcome, DisplayRefreshSelection, HardwareQueue, PropKey};
 use tray::{load_tray_icon, TufTray};
 
 slint::include_modules!();
@@ -31,11 +31,50 @@ const SHORTCUT_WORKER_TIMEOUT: Duration = Duration::from_secs(12);
 const SHORTCUT_DBUS_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(crate) fn show_window(ui: &Weak<AppWindow>) -> zbus::fdo::Result<()> {
-    ui.upgrade_in_event_loop(|app| match app.show() {
-        Ok(()) => app.invoke_refresh_requested(),
-        Err(error) => eprintln!("Could not show TUF-Helper: {error}"),
+    ui.upgrade_in_event_loop(|app| present_window(&app))
+        .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))
+}
+
+fn present_window(app: &AppWindow) {
+    if let Err(error) = app.show() {
+        eprintln!("Could not show TUF-Helper: {error}");
+        return;
+    }
+    app.window().set_minimized(false);
+    app.window().with_winit_window(|window| {
+        // On Wayland focus_window is a no-op. The compositor decides whether to
+        // focus or mark the app after a request for attention.
+        if !window.has_focus() {
+            match window.is_minimized() {
+                Some(true) => window.set_minimized(false),
+                Some(false) => window.focus_window(),
+                None => window
+                    .request_user_attention(Some(winit::window::UserAttentionType::Informational)),
+            }
+        }
+    });
+    app.invoke_refresh_requested();
+}
+
+pub(crate) fn toggle_window(ui: &Weak<AppWindow>) -> zbus::fdo::Result<()> {
+    ui.upgrade_in_event_loop(|app| {
+        let window = app.window();
+        let needs_activation = window.with_winit_window(|native| {
+            // Wayland does not expose WM-minimized state. An unfocused
+            // mapped window should be presented before it can be hidden.
+            native.is_minimized().unwrap_or_else(|| !native.has_focus())
+        });
+        if window.is_visible() && !needs_activation.unwrap_or_else(|| window.is_minimized()) {
+            let _ = app.hide();
+        } else {
+            present_window(&app);
+        }
     })
     .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))
+}
+
+fn sampling_visible(app: &AppWindow) -> bool {
+    app.window().is_visible() && !app.window().is_minimized()
 }
 
 struct Activation {
@@ -50,17 +89,7 @@ impl Activation {
     }
 
     fn toggle(&self) -> zbus::fdo::Result<()> {
-        self.ui
-            .upgrade_in_event_loop(|app| {
-                if app.window().is_visible() {
-                    let _ = app.hide();
-                } else if let Err(error) = app.show() {
-                    eprintln!("Could not show TUF-Helper: {error}");
-                } else {
-                    app.invoke_refresh_requested();
-                }
-            })
-            .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))
+        toggle_window(&self.ui)
     }
 
     fn cycle_profile(&self) -> zbus::fdo::Result<String> {
@@ -69,9 +98,7 @@ impl Activation {
             .execute_blocking(Action::CycleProfile, SHORTCUT_WORKER_TIMEOUT)
         {
             Ok(ActionOutcome::Profile(profile)) => Ok(profile.as_str().into()),
-            Ok(ActionOutcome::PartiallyApplied { detail }) => {
-                Err(zbus::fdo::Error::Failed(detail))
-            }
+            Ok(ActionOutcome::PartiallyApplied { detail }) => Err(zbus::fdo::Error::Failed(detail)),
             Ok(_) => Err(zbus::fdo::Error::Failed(
                 "Unexpected operating mode result".into(),
             )),
@@ -90,9 +117,7 @@ impl Activation {
             SHORTCUT_WORKER_TIMEOUT,
         ) {
             Ok(ActionOutcome::Brightness(pct)) => Ok(pct),
-            Ok(ActionOutcome::PartiallyApplied { detail }) => {
-                Err(zbus::fdo::Error::Failed(detail))
-            }
+            Ok(ActionOutcome::PartiallyApplied { detail }) => Err(zbus::fdo::Error::Failed(detail)),
             Ok(_) => Err(zbus::fdo::Error::Failed(
                 "Unexpected monitor brightness result".into(),
             )),
@@ -106,14 +131,12 @@ impl Activation {
                 "Brightness step {delta} must be between -100 and 100"
             )));
         }
-        match self.queue.execute_blocking(
-            Action::StepLaptopBrightness(delta),
-            SHORTCUT_WORKER_TIMEOUT,
-        ) {
+        match self
+            .queue
+            .execute_blocking(Action::StepLaptopBrightness(delta), SHORTCUT_WORKER_TIMEOUT)
+        {
             Ok(ActionOutcome::BuiltinBrightness(pct)) => Ok(pct),
-            Ok(ActionOutcome::PartiallyApplied { detail }) => {
-                Err(zbus::fdo::Error::Failed(detail))
-            }
+            Ok(ActionOutcome::PartiallyApplied { detail }) => Err(zbus::fdo::Error::Failed(detail)),
             Ok(_) => Err(zbus::fdo::Error::Failed(
                 "Unexpected laptop brightness result".into(),
             )),
@@ -148,7 +171,7 @@ fn require_selected_target(
     }
     app.set_status_error(true);
     app.set_action_outcome_state("rejected".into());
-    app.set_status("No external monitor selected".into());
+    app.set_status("Refresh displays and select a connected external monitor".into());
     None
 }
 
@@ -208,6 +231,44 @@ fn observed_tuning_context(app: &AppWindow) -> tuf_core::dbus::asus_client::Tuni
     tuf_core::dbus::asus_client::TuningContext { profile, ac_online }
 }
 
+fn apply_theme_preference(app: &AppWindow, preference: ThemePreference) {
+    app.set_theme_preference(preference as i32);
+    app.set_dark_mode(preference.is_dark(app.get_system_dark_mode()));
+}
+
+fn show_settings_read_error(app: &AppWindow, error: &std::io::Error) {
+    app.set_settings_load_error(format!("The original file is preserved. {error}").into());
+    app.set_settings_can_recover(error.kind() == std::io::ErrorKind::InvalidData);
+}
+
+fn report_display_setting_save_failure(app: &AppWindow, setting: &str, error: &std::io::Error) {
+    if error.kind() == std::io::ErrorKind::InvalidData {
+        show_settings_read_error(app, error);
+    }
+    app.set_status_error(true);
+    app.set_status(format!("Could not save {setting}: {error}").into());
+}
+
+fn update_theme_preference(
+    app: &AppWindow,
+    queue: &HardwareQueue,
+    preference: ThemePreference,
+    save: impl FnOnce(&controls::AppSettings) -> std::io::Result<()>,
+) {
+    match queue.update_settings_with(|s| s.theme = preference, save) {
+        Ok(()) => {
+            apply_theme_preference(app, preference);
+            app.set_desktop_settings_status("Appearance saved.".into());
+        }
+        Err(error) => {
+            if error.kind() == std::io::ErrorKind::InvalidData {
+                show_settings_read_error(app, &error);
+            }
+            app.set_desktop_settings_status(format!("Could not save appearance: {error}").into());
+        }
+    }
+}
+
 fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
     let ui = app.as_weak();
     let sender = queue.clone();
@@ -241,7 +302,9 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
             },
             TuningAction::GpuTemperature => Action::GpuTemperature(value),
             TuningAction::BuiltinBrightness => Action::BuiltinBrightness(value),
-            TuningAction::BuiltinRefresh => Action::BuiltinRefresh(value),
+            TuningAction::BuiltinRefresh => {
+                Action::BuiltinRefresh(DisplayRefreshSelection::Rate(value))
+            }
             TuningAction::DisplayBrightness => {
                 let Some(target) = require_selected_target(&app, &sender) else {
                     return;
@@ -252,7 +315,10 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
                 let Some(target) = require_selected_target(&app, &sender) else {
                     return;
                 };
-                Action::DisplayRefresh { target, value }
+                Action::DisplayRefresh {
+                    target,
+                    value: DisplayRefreshSelection::Rate(value),
+                }
             }
             _ => return,
         };
@@ -330,9 +396,8 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
     let sender = queue.clone();
     app.on_auto_refresh_toggled(move |enabled| {
         if let Some(app) = ui.upgrade() {
-            match controls::save_auto_refresh(enabled) {
+            match sender.update_settings(|s| s.auto_refresh = enabled) {
                 Ok(()) => {
-                    sender.set_auto_refresh_enabled(enabled);
                     app.set_auto_refresh_enabled(enabled);
                     app.set_status_error(false);
                     app.set_status(
@@ -348,8 +413,7 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
                     }
                 }
                 Err(error) => {
-                    app.set_status_error(true);
-                    app.set_status(format!("Could not save auto refresh setting: {error}").into());
+                    report_display_setting_save_failure(&app, "automatic refresh", &error);
                 }
             }
         }
@@ -793,6 +857,34 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
     });
     let ui = app.as_weak();
     let sender = queue.clone();
+    app.on_display_mode_selected(move |builtin, index| {
+        use slint::Model;
+        if let Some(app) = ui.upgrade() {
+            let ids = if builtin {
+                app.get_builtin_mode_ids()
+            } else {
+                app.get_display_mode_ids()
+            };
+            let Some(mode) = usize::try_from(index)
+                .ok()
+                .and_then(|index| ids.row_data(index))
+            else {
+                return;
+            };
+            let value = DisplayRefreshSelection::Mode(mode.to_string());
+            let action = if builtin {
+                Action::BuiltinRefresh(value)
+            } else {
+                let Some(target) = require_selected_target(&app, &sender) else {
+                    return;
+                };
+                Action::DisplayRefresh { target, value }
+            };
+            submit(&app, &sender, action);
+        }
+    });
+    let ui = app.as_weak();
+    let sender = queue.clone();
     app.on_display_orientation_changed(move |value| {
         if let Some(app) = ui.upgrade() {
             let Some(target) = require_selected_target(&app, &sender) else {
@@ -807,27 +899,53 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
             match autostart::set_enabled(enabled).and_then(|()| autostart::enabled()) {
                 Ok(actual) if actual == enabled => {
                     app.set_autostart_enabled(actual);
-                    app.set_status_error(false);
-                    app.set_status("Login setting saved".into());
+                    app.set_desktop_settings_status("Login setting saved.".into());
                 }
                 Ok(actual) => {
                     app.set_autostart_enabled(actual);
-                    app.set_status_error(true);
-                    app.set_status("Could not confirm the login setting".into());
+                    app.set_desktop_settings_status("Could not confirm the login setting.".into());
                 }
                 Err(error) => {
-                    app.set_status_error(true);
-                    app.set_status(format!("Could not save login setting: {error}").into());
+                    app.set_desktop_settings_status(
+                        format!("Could not save login setting: {error}").into(),
+                    );
                 }
             }
         }
     });
     let ui = app.as_weak();
     let sender = queue.clone();
+    app.on_theme_preference_changed(move |index| {
+        if let (Some(app), Some(preference)) = (ui.upgrade(), ThemePreference::from_index(index)) {
+            update_theme_preference(&app, &sender, preference, controls::save_settings);
+        }
+    });
+    let ui = app.as_weak();
+    let sender = queue.clone();
+    app.on_recover_settings_requested(move || {
+        let Some(app) = ui.upgrade() else { return };
+        if !app.get_settings_can_recover() {
+            return;
+        }
+        match sender.recover_settings() {
+            Ok(backup) => {
+                app.set_settings_load_error("".into());
+                app.set_settings_can_recover(false);
+                let name = backup.file_name().unwrap_or_default().to_string_lossy();
+                app.set_desktop_settings_status(
+                    format!("Preferences restored. Original saved as {name}.").into(),
+                );
+            }
+            Err(error) => app.set_desktop_settings_status(
+                format!("Could not recover preferences: {error}").into(),
+            ),
+        }
+    });
+    let ui = app.as_weak();
+    let sender = queue.clone();
     app.on_linked_brightness_toggled(move |enabled| {
         if let Some(app) = ui.upgrade() {
-            sender.update_settings(|s| s.linked_brightness = enabled);
-            match controls::save_settings(&sender.settings_snapshot()) {
+            match sender.update_settings(|s| s.linked_brightness = enabled) {
                 Ok(()) => {
                     app.set_linked_brightness(enabled);
                     app.set_status_error(false);
@@ -841,8 +959,7 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
                     );
                 }
                 Err(error) => {
-                    app.set_status_error(true);
-                    app.set_status(format!("Could not save linked brightness setting: {error}").into());
+                    report_display_setting_save_failure(&app, "linked brightness", &error);
                 }
             }
         }
@@ -860,14 +977,10 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
         if let Some(app) = ui.upgrade() {
             let clamped = floor.clamp(0, 80);
             if let Some(key) = sender.selected_monitor_settings_key() {
-                sender.update_settings(|s| {
-                    if clamped == 0 {
-                        s.ddc_min_floor.remove(&key);
-                    } else {
-                        s.ddc_min_floor.insert(key, clamped);
-                    }
-                });
-                match controls::save_settings(&sender.settings_snapshot()) {
+                match sender.update_settings(|s| {
+                    // Store zero explicitly so a legacy floor cannot reappear via fallback.
+                    s.ddc_min_floor.insert(key, clamped);
+                }) {
                     Ok(()) => {
                         sender.refresh_selected_floor_ui(&app);
                         app.set_status_error(false);
@@ -881,12 +994,12 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
                         );
                     }
                     Err(error) => {
-                        app.set_status_error(true);
-                        app.set_status(format!("Could not save brightness floor: {error}").into());
+                        report_display_setting_save_failure(&app, "brightness floor", &error);
                     }
                 }
             } else {
-                app.set_ddc_min_floor(clamped);
+                app.set_status_error(true);
+                app.set_status("Select a connected monitor to save a brightness floor.".into());
             }
         }
     });
@@ -921,6 +1034,42 @@ fn configure_renderer() {
     } else {
         std::env::set_var("SLINT_BACKEND", "winit-software");
     }
+}
+
+fn configure_startup_activation() -> Result<(), slint::PlatformError> {
+    use winit::platform::startup_notify::{
+        reset_activation_token_env, WindowAttributesExtStartupNotify,
+    };
+    let token = ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"]
+        .into_iter()
+        .find_map(|name| std::env::var(name).ok().filter(|token| !token.is_empty()));
+    reset_activation_token_env();
+    if let Some(token) = token {
+        let selection = std::env::var("SLINT_BACKEND").unwrap_or_default();
+        let (backend, renderer) = selection
+            .split_once('-')
+            .map_or((selection.as_str(), None), |(backend, renderer)| {
+                (backend, Some(renderer))
+            });
+        if backend != "winit" {
+            return Ok(());
+        }
+        let token = std::cell::RefCell::new(Some(winit::window::ActivationToken::from_raw(token)));
+        let mut selector = slint::BackendSelector::new()
+            .backend_name("winit".into())
+            .with_winit_window_attributes_hook(move |attributes| {
+                if let Some(token) = token.borrow_mut().take() {
+                    attributes.with_activation_token(token)
+                } else {
+                    attributes
+                }
+            });
+        if let Some(renderer) = renderer {
+            selector = selector.renderer_name(renderer.into());
+        }
+        selector.select()?;
+    }
+    Ok(())
 }
 
 fn usage_text() -> &'static str {
@@ -1045,7 +1194,7 @@ fn run_brightness_shortcut(delta: i32) -> Result<(), Box<dyn std::error::Error>>
         Err(err) => return Err(err.into()),
     }
     let client = tuf_core::dbus::display::DisplayClient::new()?;
-    let settings = controls::load_settings();
+    let settings = controls::load_settings()?;
     let target = client.resolve_display_target(None)?;
     let floor = controls::floor_for_target(&settings, &target);
     let (resolved, next_ui, _) = client
@@ -1182,14 +1331,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let start_minimized = matches!(cmd, CliCommand::Minimized);
     configure_renderer();
+    configure_startup_activation()?;
 
-    let app = AppWindow::new()?;
     let _ = slint::set_xdg_app_id("tuf-helper");
-    let settings = controls::load_settings();
+    let app = AppWindow::new()?;
+    let settings = match controls::load_settings() {
+        Ok(settings) => settings,
+        Err(error) => {
+            show_settings_read_error(&app, &error);
+            app.set_status_error(true);
+            app.set_status("Saved preferences are unreadable. Defaults are active.".into());
+            eprintln!("Could not read saved preferences: {error}");
+            controls::AppSettings::default()
+        }
+    };
     app.set_auto_refresh_enabled(settings.auto_refresh);
     app.set_linked_brightness(settings.linked_brightness);
-    let initial_dark = signals::read_portal_dark_mode();
-    app.set_dark_mode(initial_dark);
+    apply_theme_preference(&app, settings.theme);
     let queue = HardwareQueue::with_settings(settings);
     let session = Builder::session()?
         .method_timeout(CONTROL_DBUS_TIMEOUT)
@@ -1224,27 +1382,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     match autostart::enabled() {
         Ok(enabled) => app.set_autostart_enabled(enabled),
         Err(error) => {
-            app.set_status_error(true);
-            app.set_status(format!("Could not read the login setting: {error}").into());
+            app.set_desktop_settings_status(
+                format!("Could not read the login setting: {error}").into(),
+            );
         }
     }
 
-    let tray_available = Arc::new(AtomicBool::new(true));
+    let tray_available = Arc::new(AtomicBool::new(false));
     let tray = TufTray {
         ui: app.as_weak(),
-        available: tray_available.clone(),
+        watcher_online: Arc::new(AtomicBool::new(true)),
+        registered: tray_available.clone(),
         charge_available: queue.charge_available_flag(),
         profile_available: queue.profile_available_flag(),
         icon: load_tray_icon(),
     };
-    let tray_handle = match tray.spawn() {
-        Ok(handle) => Some(handle),
-        Err(error) => {
-            tray_available.store(false, Ordering::Relaxed);
-            eprintln!("TUF-Helper tray unavailable: {error}");
-            None
-        }
-    };
+    let tray_stop = tray::spawn(tray)?;
     let availability = tray_available.clone();
     app.window().on_close_requested(move || {
         if !availability.load(Ordering::Relaxed) {
@@ -1262,7 +1415,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .name("tuf-hardware".into())
         .spawn(move || hardware::run(worker_queue, ui))?;
     wire_controls(&app, &queue);
-    let signal_handle = signals::spawn(queue.clone(), app.as_weak(), initial_dark);
+    let signal_handle = signals::spawn(queue.clone(), app.as_weak());
 
     let (sample_sender, sample_requests) = sync_channel(1);
     let ui = app.as_weak();
@@ -1277,7 +1430,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         slint::TimerMode::Repeated,
         Duration::from_millis(1500),
         move || {
-            if let Some(app) = ui.upgrade().filter(|app| app.window().is_visible()) {
+            if let Some(app) = ui.upgrade().filter(sampling_visible) {
                 request_sample(&app, &samples);
             }
         },
@@ -1287,7 +1440,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let queue_for_refresh = queue.clone();
     app.on_refresh_requested(move || {
         if let Some(app) = ui.upgrade() {
-            request_sample(&app, &sample_sender);
+            if sampling_visible(&app) {
+                request_sample(&app, &sample_sender);
+            }
             submit(&app, &queue_for_refresh, Action::Refresh);
         }
     });
@@ -1299,29 +1454,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         slint::TimerMode::Repeated,
         Duration::from_secs(5),
         move || {
-            if ui
-                .upgrade()
-                .is_some_and(|app| {
-                    app.window().is_visible() && !app.get_busy() && !app.get_refreshing()
-                })
-            {
+            if ui.upgrade().is_some_and(|app| {
+                (sampling_visible(&app) || queue_for_timer.is_auto_refresh_enabled())
+                    && !app.get_busy()
+                    && !app.get_refreshing()
+            }) {
                 queue_for_timer.request_poll();
             }
         },
     );
 
-    if !start_minimized || !tray_available.load(Ordering::Relaxed) {
+    if !start_minimized {
         app.show()?;
-        app.invoke_refresh_requested();
+    } else {
+        let ui = app.as_weak();
+        slint::Timer::single_shot(Duration::from_secs(2), move || {
+            if !tray_available.load(Ordering::Acquire) {
+                if let Some(app) = ui.upgrade() {
+                    tray::show_fallback(&app);
+                }
+            }
+        });
     }
+    app.invoke_refresh_requested();
 
     let result = slint::run_event_loop_until_quit();
     signal_handle.stop();
     queue.shutdown();
     let _ = app.hide();
-    if let Some(handle) = tray_handle {
-        handle.shutdown().wait();
-    }
+    drop(tray_stop);
     drop(telemetry);
     drop(refresh);
     drop(app);
@@ -1337,6 +1498,88 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::*;
     use hardware::RefreshKind;
+
+    #[test]
+    fn keyboard_navigation_reaches_settings_and_skips_unavailable_tabs() {
+        use slint::platform::{Key, WindowEvent};
+
+        i_slint_backend_testing::init_no_event_loop();
+        for dark in [true, false] {
+            let app = AppWindow::new().unwrap();
+            let current_tab = std::rc::Rc::new(std::cell::Cell::new(0));
+            let observed_tab = current_tab.clone();
+            app.on_page_changed(move |page| observed_tab.set(page));
+            app.set_dark_mode(dark);
+            app.set_battery_present(false);
+            app.window().set_size(slint::PhysicalSize::new(500, 680));
+            app.show().unwrap();
+            let press = |key: Key| {
+                let text: slint::SharedString = key.into();
+                app.window()
+                    .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+                app.window()
+                    .dispatch_event(WindowEvent::KeyReleased { text });
+            };
+            for _ in 0..10 {
+                press(Key::Tab);
+                press(Key::RightArrow);
+                if current_tab.get() == 1 {
+                    break;
+                }
+            }
+            assert_eq!(current_tab.get(), 1);
+            press(Key::RightArrow);
+            assert_eq!(current_tab.get(), 2);
+            press(Key::RightArrow);
+            assert_eq!(current_tab.get(), 3);
+            press(Key::RightArrow);
+            assert_eq!(current_tab.get(), 6);
+            press(Key::Space);
+            press(Key::Return);
+            assert_eq!(current_tab.get(), 6);
+            press(Key::LeftArrow);
+            assert_eq!(current_tab.get(), 3);
+            press(Key::Home);
+            assert_eq!(current_tab.get(), 0);
+            press(Key::End);
+            assert_eq!(current_tab.get(), 6);
+        }
+    }
+
+    #[test]
+    fn preferences_publish_appearance_and_auto_refresh_only_after_saving() {
+        i_slint_backend_testing::init_no_event_loop();
+        let app = AppWindow::new().unwrap();
+        let queue = HardwareQueue::new();
+        apply_theme_preference(&app, ThemePreference::System);
+        assert!(app.get_dark_mode());
+
+        update_theme_preference(&app, &queue, ThemePreference::Light, |_| {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        });
+        assert!(app
+            .get_desktop_settings_status()
+            .starts_with("Could not save appearance"));
+        assert!(app.get_dark_mode());
+        assert_eq!(app.get_theme_preference(), ThemePreference::System as i32);
+        assert_eq!(queue.settings_snapshot().theme, ThemePreference::System);
+        assert!(queue
+            .update_settings_with(
+                |s| s.auto_refresh = true,
+                |_| { Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)) }
+            )
+            .is_err());
+        assert!(!queue.is_auto_refresh_enabled());
+
+        update_theme_preference(&app, &queue, ThemePreference::Light, |candidate| {
+            assert_eq!(candidate.theme, ThemePreference::Light);
+            assert!(app.get_dark_mode());
+            Ok(())
+        });
+        assert!(!app.get_dark_mode());
+        assert_eq!(app.get_theme_preference(), ThemePreference::Light as i32);
+        assert_eq!(queue.settings_snapshot().theme, ThemePreference::Light);
+    }
 
     #[test]
     fn clicking_a_charge_limit_during_refresh_queues_one_change() {
@@ -1382,9 +1625,8 @@ mod tests {
 
     #[test]
     fn instance_absent_matches_only_service_unknown_or_name_has_no_owner() {
-        let missing_service = zbus::Error::FDO(Box::new(zbus::fdo::Error::ServiceUnknown(
-            "missing".into(),
-        )));
+        let missing_service =
+            zbus::Error::FDO(Box::new(zbus::fdo::Error::ServiceUnknown("missing".into())));
         let no_owner = zbus::Error::FDO(Box::new(zbus::fdo::Error::NameHasNoOwner(
             "no owner".into(),
         )));
@@ -1409,12 +1651,10 @@ mod tests {
         assert!(!app.get_busy());
 
         app.set_profile_id(1);
-        let bad_temps = slint::ModelRc::new(slint::VecModel::from(vec![
-            50, 48, 56, 64, 72, 80, 88, 96,
-        ]));
-        let good_pwms = slint::ModelRc::new(slint::VecModel::from(vec![
-            0, 15, 28, 42, 58, 74, 90, 100,
-        ]));
+        let bad_temps =
+            slint::ModelRc::new(slint::VecModel::from(vec![50, 48, 56, 64, 72, 80, 88, 96]));
+        let good_pwms =
+            slint::ModelRc::new(slint::VecModel::from(vec![0, 15, 28, 42, 58, 74, 90, 100]));
         app.invoke_custom_fan_curves_applied(
             bad_temps,
             good_pwms.clone(),
@@ -1427,6 +1667,16 @@ mod tests {
         app.set_status_error(false);
         app.set_selected_external_connector("DP-2".into());
         app.invoke_display_input_changed(0x1b);
+        assert!(!app.get_busy());
+        assert!(app.get_status_error());
+        queue.seed_external_displays_for_test(vec![
+            tuf_core::dbus::display::ExternalDisplaySnapshot {
+                id: "DP-2".into(),
+                attachment_revision: 1,
+                ..Default::default()
+            },
+        ]);
+        app.invoke_display_input_changed(0x1b);
         assert!(app.get_busy());
         let (actions, _) = queue.drain_test_state();
         assert_eq!(actions.len(), 1);
@@ -1435,7 +1685,7 @@ mod tests {
             Action::DisplayInput {
                 target: Some(target),
                 vcp: 0x1b
-            } if target.connector == "DP-2"
+            } if target.connector == "DP-2" && target.revision == 1
         ));
 
         app.set_busy(false);
@@ -1454,7 +1704,7 @@ mod tests {
             &actions[0],
             Action::DisplayRefresh {
                 target,
-                value: 120
+                value: DisplayRefreshSelection::Rate(120)
             } if target.connector == "DP-2"
         ));
         assert!(matches!(
@@ -1482,8 +1732,7 @@ mod tests {
         let queue = HardwareQueue::new();
         wire_controls(&app, &queue);
 
-        app.window()
-            .set_size(slint::LogicalSize::new(500.0, 620.0));
+        app.window().set_size(slint::LogicalSize::new(500.0, 620.0));
         app.set_aura_available(false);
         app.set_battery_present(false);
         app.set_power_profiles_available(true);
@@ -1504,7 +1753,10 @@ mod tests {
 
         assert!(!app.get_aura_available());
         assert!(!app.get_battery_present());
-        assert_eq!(app.get_status_summary_label().as_str(), "KScreen · DDC unavailable");
+        assert_eq!(
+            app.get_status_summary_label().as_str(),
+            "KScreen · DDC unavailable"
+        );
 
         app.invoke_apply_linked_brightness(65);
         assert!(app.get_busy());
@@ -1594,7 +1846,10 @@ mod tests {
         assert!(app.get_fan_editor_reset_armed());
         app.invoke_fan_editor_reset_firmware_clicked();
         assert!(!app.get_fan_editor_reset_armed());
-        assert!(matches!(queue.drain_test_state().0[0], Action::ResetFanCurves(0)));
+        assert!(matches!(
+            queue.drain_test_state().0[0],
+            Action::ResetFanCurves(0)
+        ));
 
         // Unsupported/read-only fan layout leaves custom editor disabled, and both window sizes/themes stay valid.
         queue.seed_fan_editor_for_test(&app, Some(0), Some(false), None, false, false, false);
@@ -1620,7 +1875,10 @@ mod tests {
         app.set_charge_available(false);
         app.set_one_shot_charge_available(true);
         app.invoke_one_shot_charge_requested();
-        assert!(matches!(queue.drain_test_state().0[0], Action::OneShotCharge));
+        assert!(matches!(
+            queue.drain_test_state().0[0],
+            Action::OneShotCharge
+        ));
         app.set_busy(false);
 
         // Aura effect picker tracks confirmed mode ID; multi-device ambiguity disables writes cleanly.
@@ -1637,7 +1895,8 @@ mod tests {
         app.set_aura_available(false);
         app.set_aura_ambiguous(true);
         app.set_aura_unavailable_reason(
-            "2 Aura devices found; writes disabled until the built-in device can be identified.".into(),
+            "2 Aura devices found; writes disabled until the built-in device can be identified."
+                .into(),
         );
         assert!(!app.get_aura_available());
         assert!(app.get_aura_ambiguous());

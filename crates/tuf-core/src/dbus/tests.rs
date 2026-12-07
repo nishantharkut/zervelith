@@ -88,7 +88,12 @@ impl Platform {
         }
     }
 
-    fn write_automation_bool(field: &mut bool, value: bool, ignore: bool, fail: bool) -> zbus::fdo::Result<()> {
+    fn write_automation_bool(
+        field: &mut bool,
+        value: bool,
+        ignore: bool,
+        fail: bool,
+    ) -> zbus::fdo::Result<()> {
         if fail {
             return Err(zbus::fdo::Error::Failed("automation write rejected".into()));
         }
@@ -98,7 +103,12 @@ impl Platform {
         Ok(())
     }
 
-    fn write_automation_u32(field: &mut u32, value: u32, ignore: bool, fail: bool) -> zbus::fdo::Result<()> {
+    fn write_automation_u32(
+        field: &mut u32,
+        value: u32,
+        ignore: bool,
+        fail: bool,
+    ) -> zbus::fdo::Result<()> {
         if fail {
             return Err(zbus::fdo::Error::Failed("automation write rejected".into()));
         }
@@ -553,7 +563,9 @@ impl FanService {
         self.call_log
             .push(format!("SetFanCurve({profile},{},{})", curve.0, curve.3));
         if self.reject_curve_when_enabled && self.curves.iter().any(|curve| curve.3) {
-            return Err(zbus::fdo::Error::Failed("staged while custom mode active".into()));
+            return Err(zbus::fdo::Error::Failed(
+                "staged while custom mode active".into(),
+            ));
         }
         if self.fail_recovery_curve_write && curve.1 == self.default_curves[0].1 {
             return Err(zbus::fdo::Error::Failed("recovery curve rejected".into()));
@@ -587,7 +599,8 @@ impl FanService {
     }
 
     fn set_curves_to_defaults(&mut self, profile: u32) -> zbus::fdo::Result<()> {
-        self.call_log.push(format!("SetCurvesToDefaults({profile})"));
+        self.call_log
+            .push(format!("SetCurvesToDefaults({profile})"));
         if self.fail_reset {
             return Err(zbus::fdo::Error::Failed("fan reset rejected".into()));
         }
@@ -704,8 +717,8 @@ fn active_curves_are_disabled_before_staging() {
         .map(|name| {
             (
                 name.into(),
-                (10, 25, 40, 60, 85, 120, 170, 220),
-                (45, 50, 55, 65, 72, 80, 86, 92),
+                (10, 25, 40, 60, 85, 224, 245, 255),
+                (45, 50, 55, 65, 72, 80, 86, 88),
                 false,
             )
         })
@@ -735,7 +748,9 @@ fn active_curves_are_disabled_before_staging() {
             [2, 2]
         })
     };
-    client.set_custom_fan_curves_with(0, &requested, mode).unwrap();
+    client
+        .set_custom_fan_curves_with(0, &requested, mode)
+        .unwrap();
     let saved = client.get_fan_curves(0).unwrap();
     assert!(saved.iter().all(|curve| curve.enabled));
     assert_eq!(saved[0].pwm[3], requested[0].pwm[3]);
@@ -754,8 +769,8 @@ fn profile_change_before_fan_staging_causes_zero_writes() {
         .map(|name| {
             (
                 name.into(),
-                (10, 25, 40, 60, 85, 120, 170, 220),
-                (45, 50, 55, 65, 72, 80, 86, 92),
+                (10, 25, 40, 60, 85, 224, 245, 255),
+                (45, 50, 55, 65, 72, 80, 86, 88),
                 false,
             )
         })
@@ -802,8 +817,8 @@ fn profile_change_during_recovery_is_reported_unknown() {
         .map(|name| {
             (
                 name.into(),
-                (10, 25, 40, 60, 85, 120, 170, 220),
-                (45, 50, 55, 65, 72, 80, 86, 92),
+                (10, 25, 40, 60, 85, 224, 245, 255),
+                (45, 50, 55, 65, 72, 80, 86, 88),
                 false,
             )
         })
@@ -837,7 +852,9 @@ fn profile_change_during_recovery_is_reported_unknown() {
         }
         Ok([2, 2])
     };
-    let error = client.set_custom_fan_curves_with(0, &requested, mode).unwrap_err();
+    let error = client
+        .set_custom_fan_curves_with(0, &requested, mode)
+        .unwrap_err();
     assert!(error.to_string().contains("unknown"));
     let fan_iface = server
         .object_server()
@@ -1077,9 +1094,15 @@ fn extended_armoury_tdp_and_boost_enforce_bounds_ppt_fans_and_missing_objects() 
         .unwrap()
         .serve_at(PLATFORM_PATH, platform)
         .unwrap()
-        .serve_at("/xyz/ljones/asus_armoury/ppt_pl2_sppt", Armoury::new(75, 35, 115, 80))
+        .serve_at(
+            "/xyz/ljones/asus_armoury/ppt_pl2_sppt",
+            Armoury::new(75, 35, 115, 80),
+        )
         .unwrap()
-        .serve_at("/xyz/ljones/asus_armoury/ppt_pl3_fppt", Armoury::new(80, 35, 90, 80))
+        .serve_at(
+            "/xyz/ljones/asus_armoury/ppt_pl3_fppt",
+            Armoury::new(80, 35, 90, 80),
+        )
         .unwrap()
         .serve_at(
             "/xyz/ljones/asus_armoury/nv_dynamic_boost",
@@ -1235,7 +1258,9 @@ fn extended_armoury_tdp_and_boost_enforce_bounds_ppt_fans_and_missing_objects() 
     let msg = missing_err.to_string();
     assert!(msg.contains("ppt_pl1_spl") && msg.contains("unavailable on this device"));
     let missing_get = client.get_spl_limit().unwrap_err();
-    assert!(missing_get.to_string().contains("unavailable on this device"));
+    assert!(missing_get
+        .to_string()
+        .contains("unavailable on this device"));
     let missing_set = client.set_bounded_armoury("missing_attr", 10).unwrap_err();
     assert!(missing_set.to_string().contains("missing_attr"));
 }
@@ -1318,14 +1343,14 @@ fn custom_fan_curves_apply_atomically_roll_back_on_failure_and_reset_to_defaults
     let custom = vec![
         FanCurveProfile {
             fan_name: "GPU".into(), // Intentionally reordered vs saved ["CPU", "GPU"]
-            pwm: [15, 35, 55, 85, 125, 170, 215, 255],
-            temp: [42, 48, 55, 62, 70, 78, 85, 92],
+            pwm: [15, 35, 55, 85, 125, 224, 240, 255],
+            temp: [42, 48, 55, 62, 70, 78, 85, 88],
             enabled: false,
         },
         FanCurveProfile {
             fan_name: "CPU".into(),
-            pwm: [20, 40, 65, 95, 135, 180, 225, 255],
-            temp: [40, 48, 56, 64, 72, 80, 88, 95],
+            pwm: [20, 40, 65, 95, 135, 224, 240, 255],
+            temp: [40, 48, 56, 64, 72, 80, 85, 88],
             enabled: false,
         },
     ];
@@ -1441,14 +1466,14 @@ fn fan_baseline_edits_preserve_pwm_22_skip_noop_and_check_identities() {
     let initial_raw: Vec<FanCurveRaw> = vec![
         (
             "GPU".into(),
-            (10, 22, 42, 65, 95, 135, 185, 240),
-            (44, 51, 58, 65, 72, 80, 87, 94),
+            (10, 22, 42, 65, 95, 224, 240, 255),
+            (44, 51, 58, 65, 72, 80, 87, 88),
             false,
         ),
         (
             "CPU".into(),
-            (8, 22, 40, 62, 90, 130, 180, 235),
-            (42, 49, 56, 63, 71, 79, 86, 93),
+            (8, 22, 40, 62, 90, 224, 240, 255),
+            (42, 49, 56, 63, 71, 79, 86, 88),
             false,
         ),
     ];
@@ -1512,6 +1537,16 @@ fn fan_baseline_edits_preserve_pwm_22_skip_noop_and_check_identities() {
         .object_server()
         .interface::<_, FanService>(PLATFORM_PATH)
         .unwrap();
+    assert_eq!(fan_iface.get().write_calls, 0);
+
+    let weak_curve = FanCurveEdit {
+        fan_name: "CPU".into(),
+        points: [(None, Some(0)); 8],
+    };
+    let error = client
+        .apply_fan_curve_edits_with(0, &baseline, &[weak_curve], true, mode)
+        .unwrap_err();
+    assert!(error.to_string().contains("cooling duty"), "{error}");
     assert_eq!(fan_iface.get().write_calls, 0);
 
     // Apply edit on CPU[3] while keeping untouched raw PWM 22 verbatim on both GPU and CPU.
@@ -1645,14 +1680,14 @@ fn fan_reset_and_recovery_report_observed_cooling_state_without_writing_wrong_pr
     let custom = vec![
         FanCurveProfile {
             fan_name: "CPU".into(),
-            pwm: [15, 30, 45, 70, 100, 140, 185, 255],
-            temp: [42, 48, 55, 62, 70, 78, 86, 94],
+            pwm: [15, 30, 45, 70, 100, 224, 240, 255],
+            temp: [42, 48, 55, 62, 70, 78, 86, 88],
             enabled: false,
         },
         FanCurveProfile {
             fan_name: "GPU".into(),
-            pwm: [15, 30, 45, 70, 100, 140, 185, 255],
-            temp: [42, 48, 55, 62, 70, 78, 86, 94],
+            pwm: [15, 30, 45, 70, 100, 224, 240, 255],
+            temp: [42, 48, 55, 62, 70, 78, 86, 88],
             enabled: false,
         },
     ];
@@ -1891,7 +1926,10 @@ fn one_shot_support_responsive_curve_match_and_multi_aura_guard() {
     };
 
     assert!(client.supports_one_shot_charge());
-    assert!(matches!(client.aura_status().unwrap(), AuraStatus::Available(_)));
+    assert!(matches!(
+        client.aura_status().unwrap(),
+        AuraStatus::Available(_)
+    ));
 
     let base = FanCurveProfile {
         fan_name: "CPU".into(),

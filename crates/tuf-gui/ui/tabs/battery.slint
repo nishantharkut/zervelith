@@ -1,4 +1,4 @@
-import { LineEdit, Palette } from "std-widgets.slint";
+import { LineEdit } from "std-widgets.slint";
 import {
     ActionRow, ControlBlock, PreferencesCard, PreferencesGroupTitle, Reading, RowDivider,
     SegmentButton, ToggleSwitch, Yaru
@@ -23,8 +23,6 @@ export component BatteryTab inherits VerticalLayout {
     in property <[string]> profile_option_labels;
     in property <bool> disable_nvidia_on_battery;
     in property <bool> linked_epp;
-    in property <bool> autostart_enabled;
-    in-out property <bool> dark_mode;
     in property <bool> busy;
 
     callback charge_limit_changed(int);
@@ -34,7 +32,6 @@ export component BatteryTab inherits VerticalLayout {
     callback battery_automation_changed(bool, int);
     callback disable_nvidia_on_battery_changed(bool);
     callback linked_epp_changed(bool);
-    callback autostart_toggled(bool);
 
     pure function profile_name_for(ids: [int], labels: [string], target: int) -> string {
         if 0 < ids.length && 0 < labels.length && ids[0] == target { return labels[0]; }
@@ -271,35 +268,4 @@ export component BatteryTab inherits VerticalLayout {
         }
     }
 
-    VerticalLayout {
-        spacing: 4px;
-        PreferencesGroupTitle {
-            text: "Desktop Integration";
-            description: "Startup, tray, and window appearance";
-        }
-        PreferencesCard {
-            ActionRow {
-                title: "Start TUF-Helper at Login";
-                subtitle: "Launch minimized in the system tray on login";
-                ToggleSwitch {
-                    label: "Start TUF-Helper at login";
-                    checked: root.autostart_enabled;
-                    toggled => { root.autostart_toggled(!root.autostart_enabled); }
-                }
-            }
-            RowDivider {}
-            ActionRow {
-                title: "Dark Theme";
-                subtitle: "Use dark color scheme";
-                ToggleSwitch {
-                    label: "Use dark theme";
-                    checked: root.dark_mode;
-                    toggled => {
-                        root.dark_mode = !root.dark_mode;
-                        Palette.color-scheme = root.dark_mode ? ColorScheme.dark : ColorScheme.light;
-                    }
-                }
-            }
-        }
-    }
 }

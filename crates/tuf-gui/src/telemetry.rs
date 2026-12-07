@@ -13,7 +13,7 @@ const MAX_GAP: Duration = Duration::from_secs(4);
 const MAX_SAMPLES: usize = 121;
 
 pub fn is_ac_online() -> Option<bool> {
-    BatteryScanner::new().ac_online()
+    tuf_core::battery::system_ac_online()
 }
 
 #[derive(Default)]
@@ -164,8 +164,20 @@ impl Frame {
         update_battery(app, self.battery, self.ac_online);
 
         let (state, connectors, nv_temp, nv_reason) = self.nvidia.map_or(
-            (None, None, None, Some("No discrete NVIDIA GPU detected".into())),
-            |gpu| (gpu.state, gpu.outputs, gpu.temp_c, gpu.temp_unavailable_reason),
+            (
+                None,
+                None,
+                None,
+                Some("No discrete NVIDIA GPU detected".into()),
+            ),
+            |gpu| {
+                (
+                    gpu.state,
+                    gpu.outputs,
+                    gpu.temp_c,
+                    gpu.temp_unavailable_reason,
+                )
+            },
         );
         app.set_nvidia_runtime(
             match state.as_deref() {
@@ -176,7 +188,9 @@ impl Frame {
             }
             .into(),
         );
-        app.set_nvidia_temp(nv_temp.map_or_else(|| "Unavailable".into(), |t| format!("{t:.0}°C").into()));
+        app.set_nvidia_temp(
+            nv_temp.map_or_else(|| "Unavailable".into(), |t| format!("{t:.0}°C").into()),
+        );
         app.set_nvidia_temp_reason(nv_reason.unwrap_or_default().into());
         app.set_nvidia_outputs(match connectors {
             Some(outputs) if outputs.is_empty() => "None enabled".into(),
