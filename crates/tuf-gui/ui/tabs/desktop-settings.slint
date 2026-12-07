@@ -1,0 +1,70 @@
+import {
+    ActionRow, ControlBlock, PreferencesCard, PreferencesGroupTitle, RowDivider,
+    SegmentButton, ToggleSwitch, Yaru
+} from "../components.slint";
+
+export component DesktopSettingsTab inherits VerticalLayout {
+    in property <int> theme_preference;
+    in property <bool> autostart_enabled;
+    in property <string> settings_load_error;
+    in property <bool> settings_can_recover;
+    in property <string> status;
+    in property <string> desktop_notice;
+
+    callback theme_changed(int);
+    callback autostart_toggled(bool);
+    callback recover_requested();
+
+    spacing: 6px;
+    alignment: start;
+
+    PreferencesGroupTitle { text: "Desktop Settings"; }
+    PreferencesCard {
+        ControlBlock {
+            title: "Appearance";
+            subtitle: "System follows your desktop’s color preference.";
+            HorizontalLayout {
+                spacing: 6px;
+                for name[index] in ["System", "Light", "Dark"] : SegmentButton {
+                    text: name;
+                    active: root.theme_preference == index;
+                    accessible_text: self.active ? name + ", selected" : name;
+                    compact: true;
+                    horizontal-stretch: 1;
+                    available: root.settings_load_error == "";
+                    clicked => { root.theme_changed(index); }
+                }
+            }
+        }
+        RowDivider {}
+        ActionRow {
+            title: "Start at Login";
+            subtitle: "Open in the tray when your desktop supports it.";
+            ToggleSwitch {
+                label: "Start Zervelith at login";
+                checked: root.autostart_enabled;
+                toggled => { root.autostart_toggled(!root.autostart_enabled); }
+            }
+        }
+        if root.settings_load_error != "" : RowDivider {}
+        if root.settings_load_error != "" : ActionRow {
+            title: "Saved preferences could not be read";
+            subtitle: root.settings_load_error;
+            if root.settings_can_recover : SegmentButton {
+                compact: true;
+                text: "Back Up and Restore";
+                clicked => { root.recover_requested(); }
+            }
+        }
+    }
+    if root.status != "" : Text {
+        text: root.status;
+        color: Yaru.text;
+        wrap: word-wrap;
+    }
+    if root.desktop_notice != "" : Text {
+        text: root.desktop_notice;
+        color: Yaru.text-dim;
+        wrap: word-wrap;
+    }
+}

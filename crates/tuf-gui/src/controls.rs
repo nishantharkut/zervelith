@@ -1,8 +1,11 @@
+use std::collections::HashMap;
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CliCommand {
@@ -11,7 +14,51 @@ pub enum CliCommand {
     Toggle,
     CycleProfile,
     StepMonitorBrightness(i32),
+    StepLaptopBrightness(i32),
+    SetMonitorInput(u16),
+    ListDisplays,
+    Diagnose,
     Help,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct AppSettings {
+    pub auto_refresh: bool,
+    pub linked_brightness: bool,
+    pub ddc_min_floor: HashMap<String, i32>,
+    pub theme: ThemePreference,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+#[repr(i32)]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemePreference {
+    pub fn from_index(index: i32) -> Option<Self> {
+        match index {
+            0 => Some(Self::System),
+            1 => Some(Self::Light),
+            2 => Some(Self::Dark),
+            _ => None,
+        }
+    }
+
+    pub fn is_dark(self, system_dark: bool) -> bool {
+        match self {
+            Self::System => system_dark,
+            Self::Light => false,
+            Self::Dark => true,
+        }
+    }
 }
 
 pub fn parse_cli_args<I, S>(args: I) -> Result<CliCommand, String>
@@ -29,15 +76,33 @@ where
         "--minimized" => CliCommand::Minimized,
         "--toggle" => CliCommand::Toggle,
         "--cycle-profile" => CliCommand::CycleProfile,
+        "--list-displays" => CliCommand::ListDisplays,
+        "--diagnose" => CliCommand::Diagnose,
         "--step-monitor-brightness" => {
-            let val = iter
-                .next()
-                .ok_or_else(|| "Missing percentage delta for --step-monitor-brightness".to_string())?;
-            parse_step_delta(&val.as_ref().to_string_lossy())?
+            let val = iter.next().ok_or_else(|| {
+                "Missing percentage delta for --step-monitor-brightness".to_string()
+            })?;
+            CliCommand::StepMonitorBrightness(parse_step_delta(&val.as_ref().to_string_lossy())?)
+        }
+        "--step-laptop-brightness" => {
+            let val = iter.next().ok_or_else(|| {
+                "Missing percentage delta for --step-laptop-brightness".to_string()
+            })?;
+            CliCommand::StepLaptopBrightness(parse_step_delta(&val.as_ref().to_string_lossy())?)
+        }
+        "--set-monitor-input" => {
+            let val = iter.next().ok_or_else(|| {
+                "Missing MCCS input code (e.g. 0x11) for --set-monitor-input".to_string()
+            })?;
+            CliCommand::SetMonitorInput(parse_hex_or_dec_u16(&val.as_ref().to_string_lossy())?)
         }
         other => {
             if let Some(raw) = other.strip_prefix("--step-monitor-brightness=") {
-                parse_step_delta(raw)?
+                CliCommand::StepMonitorBrightness(parse_step_delta(raw)?)
+            } else if let Some(raw) = other.strip_prefix("--step-laptop-brightness=") {
+                CliCommand::StepLaptopBrightness(parse_step_delta(raw)?)
+            } else if let Some(raw) = other.strip_prefix("--set-monitor-input=") {
+                CliCommand::SetMonitorInput(parse_hex_or_dec_u16(raw)?)
             } else {
                 return Err(format!("Unknown argument: {other}"));
             }
@@ -49,15 +114,31 @@ where
     Ok(command)
 }
 
-fn parse_step_delta(raw: &str) -> Result<CliCommand, String> {
+fn parse_step_delta(raw: &str) -> Result<i32, String> {
     let parsed = raw
         .trim()
         .parse::<i32>()
         .map_err(|_| format!("Invalid brightness step `{raw}` (expected -100..=100)"))?;
     if !(-100..=100).contains(&parsed) {
-        return Err(format!("Brightness step {parsed} must be between -100 and 100"));
+        return Err(format!(
+            "Brightness step {parsed} must be between -100 and 100"
+        ));
     }
-    Ok(CliCommand::StepMonitorBrightness(parsed))
+    Ok(parsed)
+}
+
+fn parse_hex_or_dec_u16(raw: &str) -> Result<u16, String> {
+    let trimmed = raw.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u16::from_str_radix(hex, 16).map_err(|_| format!("Invalid hex code `{raw}`"))
+    } else {
+        trimmed
+            .parse::<u16>()
+            .map_err(|_| format!("Invalid input code `{raw}`"))
+    }
 }
 
 pub fn parse_charge_limit(text: &str) -> Option<u8> {
@@ -99,7 +180,7 @@ pub fn aura_name(id: u32) -> String {
     .into()
 }
 
-pub fn auto_refresh_path() -> io::Result<PathBuf> {
+pub fn config_dir() -> io::Result<PathBuf> {
     let config = env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
@@ -109,34 +190,234 @@ pub fn auto_refresh_path() -> io::Result<PathBuf> {
                 .filter(|path| path.is_absolute())
                 .map(|path| path.join(".config"))
         })
-        .ok_or_else(|| io::Error::other("Could not locate your desktop configuration directory"))?;
-    Ok(config.join("tuf-helper/auto_refresh"))
+        .ok_or_else(|| io::Error::other("Could not locate desktop configuration directory"))?;
+    Ok(config.join("tuf-helper"))
 }
 
-pub fn load_auto_refresh() -> bool {
-    auto_refresh_path()
-        .map(|path| load_auto_refresh_from(&path))
-        .unwrap_or(false)
+pub fn load_settings() -> io::Result<AppSettings> {
+    load_settings_from(&config_dir()?.join("config.json"))
 }
 
-fn load_auto_refresh_from(path: &Path) -> bool {
-    fs::read_to_string(path).is_ok_and(|raw| raw.trim() == "1")
+fn load_settings_from(path: &Path) -> io::Result<AppSettings> {
+    let read_legacy = || {
+        fs::read_to_string(path.with_file_name("auto_refresh"))
+            .is_ok_and(|value| value.trim() == "1")
+    };
+    match fs::read(path) {
+        Ok(raw) => {
+            let mut settings = parse_settings(&raw)?;
+            // Older JSON may omit this field even when the original marker was set.
+            let explicit_auto_refresh = serde_json::from_slice::<serde_json::Value>(&raw)
+                .is_ok_and(|value| value.get("auto_refresh").is_some());
+            if !explicit_auto_refresh {
+                settings.auto_refresh = read_legacy();
+            }
+            Ok(settings)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(AppSettings {
+            auto_refresh: read_legacy(),
+            ..Default::default()
+        }),
+        Err(error) => Err(error),
+    }
 }
 
-pub fn save_auto_refresh(enabled: bool) -> io::Result<()> {
-    let path = auto_refresh_path()?;
-    save_auto_refresh_to(&path, enabled)
+fn parse_settings(raw: &[u8]) -> io::Result<AppSettings> {
+    serde_json::from_slice(raw).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
-fn save_auto_refresh_to(path: &Path, enabled: bool) -> io::Result<()> {
+pub fn save_settings(settings: &AppSettings) -> io::Result<()> {
+    save_settings_to(&config_dir()?.join("config.json"), settings)
+}
+
+fn save_settings_to(path: &Path, settings: &AppSettings) -> io::Result<()> {
+    load_settings_from(path)?;
+    write_settings_to(path, settings)
+}
+
+fn write_settings_to(path: &Path, settings: &AppSettings) -> io::Result<()> {
     let parent = path
         .parent()
-        .ok_or_else(|| io::Error::other("Invalid auto_refresh path"))?;
+        .ok_or_else(|| io::Error::other("Invalid settings path"))?;
     fs::create_dir_all(parent)?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    writeln!(tmp, "{}", if enabled { "1" } else { "0" })?;
+    serde_json::to_writer_pretty(&mut tmp, settings).map_err(io::Error::other)?;
+    writeln!(tmp)?;
+    tmp.as_file().sync_all()?;
     tmp.persist(path)?;
     Ok(())
+}
+
+pub fn recover_settings(settings: &AppSettings) -> io::Result<PathBuf> {
+    recover_settings_at(&config_dir()?, settings)
+}
+
+fn recover_settings_at(config: &Path, settings: &AppSettings) -> io::Result<PathBuf> {
+    let path = config.join("config.json");
+    let original = fs::read(&path)?;
+    if parse_settings(&original).is_ok() {
+        return Err(io::Error::other(
+            "Saved preferences are readable. Reopen Zervelith to load them.",
+        ));
+    }
+    let mut backup = tempfile::Builder::new()
+        .prefix("config.json.backup-")
+        .tempfile_in(config)?;
+    backup.write_all(&original)?;
+    backup.as_file().sync_all()?;
+    let (_, backup_path) = backup.keep()?;
+    fs::File::open(config)?.sync_all()?;
+    if fs::read(&path)? != original {
+        return Err(io::Error::other(
+            "Saved preferences changed. Reopen Zervelith to load them.",
+        ));
+    }
+    write_settings_to(&path, settings)?;
+    Ok(backup_path)
+}
+
+/// Remaps normalized UI `0..=100%` onto an optional hardware minimum DDC floor (`0..=80%`).
+pub fn ui_brightness_to_ddc(ui_pct: i32, min_floor: i32) -> i32 {
+    let floor = min_floor.clamp(0, 80);
+    let ui = ui_pct.clamp(0, 100);
+    if floor == 0 {
+        return ui;
+    }
+    let span = 100 - floor;
+    floor + ((f64::from(ui) * f64::from(span)) / 100.0).round() as i32
+}
+
+/// Inverse of [`ui_brightness_to_ddc`] for displaying calibrated DDC values back as `0..=100%`.
+pub fn ddc_to_ui_brightness(hw_pct: i32, min_floor: i32) -> i32 {
+    let floor = min_floor.clamp(0, 80);
+    if floor == 0 {
+        return hw_pct.clamp(0, 100);
+    }
+    let hw = hw_pct.clamp(0, 100);
+    if hw <= floor {
+        return 0;
+    }
+    let span = 100 - floor;
+    ((f64::from(hw - floor) * 100.0) / f64::from(span))
+        .round()
+        .clamp(0.0, 100.0) as i32
+}
+
+/// Stable settings map key identifying an external monitor across port changes when EDID is known.
+pub fn monitor_settings_key(vendor: &str, model: &str, serial: &str, connector: &str) -> String {
+    if vendor.is_empty() && model.is_empty() && serial.is_empty() {
+        connector.to_string()
+    } else {
+        format!("{vendor}:{model}:{serial}")
+    }
+}
+
+/// Stable settings key honoring binary EDID serials when text serial is absent.
+pub fn monitor_target_settings_key(target: &tuf_core::dbus::display::DisplayTarget) -> String {
+    match &target.edid {
+        Some(edid) if !edid.serial.is_empty() => {
+            format!("{}:{}:{}", edid.vendor, edid.model, edid.serial)
+        }
+        Some(edid) if edid.serial_binary != 0 => {
+            format!(
+                "{}:{}:p{:04x}:s{:08x}",
+                edid.vendor, edid.model, edid.product_code, edid.serial_binary
+            )
+        }
+        Some(edid)
+            if !edid.vendor.is_empty() || !edid.model.is_empty() || edid.product_code != 0 =>
+        {
+            format!("{}:{}:p{:04x}", edid.vendor, edid.model, edid.product_code)
+        }
+        _ => target.connector.clone(),
+    }
+}
+
+fn legacy_edid_key(target: &tuf_core::dbus::display::DisplayTarget) -> Option<String> {
+    let edid = target.edid.as_ref()?;
+    Some(monitor_settings_key(
+        &edid.vendor,
+        &edid.model,
+        &edid.serial,
+        &target.connector,
+    ))
+}
+
+fn legacy_connector_matches(connector: &str, key: &str) -> bool {
+    tuf_core::ddcci_linux::connector_matches_drm(connector, key)
+        || tuf_core::ddcci_linux::connector_matches_drm(key, connector)
+}
+
+/// Looks up the calibrated minimum, including old EDID and connector preferences.
+pub fn floor_for_target(
+    settings: &AppSettings,
+    target: &tuf_core::dbus::display::DisplayTarget,
+) -> i32 {
+    let primary_key = monitor_target_settings_key(target);
+    if let Some(&v) = settings.ddc_min_floor.get(&primary_key) {
+        return v.clamp(0, 80);
+    }
+    if let Some(&v) = legacy_edid_key(target).and_then(|key| settings.ddc_min_floor.get(&key)) {
+        return v.clamp(0, 80);
+    }
+    if let Some(&v) = settings.ddc_min_floor.get(&target.connector) {
+        return v.clamp(0, 80);
+    }
+    let mut aliased = settings
+        .ddc_min_floor
+        .iter()
+        .filter(|(key, _)| legacy_connector_matches(&target.connector, key));
+    match (aliased.next(), aliased.next()) {
+        (Some((_, &floor)), None) => floor.clamp(0, 80),
+        _ => 0,
+    }
+}
+
+/// Migrates legacy connector-keyed or binary-omitted floor entries ONLY when a unique connected monitor matches unambiguously.
+pub fn migrate_legacy_ddc_floors(
+    settings: &mut AppSettings,
+    externals: &[tuf_core::dbus::display::ExternalDisplaySnapshot],
+) -> bool {
+    let mut changed = false;
+    let mut existing_keys: Vec<String> = settings.ddc_min_floor.keys().cloned().collect();
+    // Prefer the more specific legacy EDID setting when both map to the same monitor.
+    existing_keys.sort_by(|a, b| b.contains(':').cmp(&a.contains(':')).then(a.cmp(b)));
+
+    for key in existing_keys {
+        let mut matching = externals.iter().map(|ext| ext.target()).filter(|target| {
+            if key.contains(':') {
+                legacy_edid_key(target).as_ref() == Some(&key)
+            } else {
+                legacy_connector_matches(&target.connector, &key)
+            }
+        });
+        let (Some(target), None) = (matching.next(), matching.next()) else {
+            continue;
+        };
+        let Some(ref edid) = target.edid else {
+            continue;
+        };
+        if !edid.has_distinguishing_serial() && externals.len() > 1 {
+            continue;
+        }
+        let new_key = monitor_target_settings_key(&target);
+        if new_key == key {
+            continue;
+        }
+        let unique_identity = externals
+            .iter()
+            .filter(|other| monitor_target_settings_key(&other.target()) == new_key)
+            .count()
+            == 1;
+        if !unique_identity {
+            continue;
+        }
+        if let Some(val) = settings.ddc_min_floor.remove(&key) {
+            settings.ddc_min_floor.entry(new_key).or_insert(val);
+            changed = true;
+        }
+    }
+    changed
 }
 
 pub fn pwm_to_percent(pwm: u8) -> i32 {
@@ -180,10 +461,7 @@ pub fn parse_fan_curve_points(
 }
 
 pub fn portal_color_scheme_to_dark(scheme: u32) -> bool {
-    match scheme {
-        2 => false,
-        _ => true,
-    }
+    scheme != 2
 }
 
 #[cfg(test)]
@@ -207,12 +485,24 @@ mod tests {
             CliCommand::CycleProfile
         );
         assert_eq!(
+            parse_cli_args(["tuf-gui", "--list-displays"]).unwrap(),
+            CliCommand::ListDisplays
+        );
+        assert_eq!(
+            parse_cli_args(["tuf-gui", "--diagnose"]).unwrap(),
+            CliCommand::Diagnose
+        );
+        assert_eq!(
             parse_cli_args(["tuf-gui", "--step-monitor-brightness", "+10"]).unwrap(),
             CliCommand::StepMonitorBrightness(10)
         );
         assert_eq!(
-            parse_cli_args(["tuf-gui", "--step-monitor-brightness=-15"]).unwrap(),
-            CliCommand::StepMonitorBrightness(-15)
+            parse_cli_args(["tuf-gui", "--step-laptop-brightness=-15"]).unwrap(),
+            CliCommand::StepLaptopBrightness(-15)
+        );
+        assert_eq!(
+            parse_cli_args(["tuf-gui", "--set-monitor-input", "0x11"]).unwrap(),
+            CliCommand::SetMonitorInput(0x11)
         );
         assert!(parse_cli_args(["tuf-gui", "--step-monitor-brightness", "150"]).is_err());
         assert!(parse_cli_args(["tuf-gui", "--unknown"]).is_err());
@@ -244,16 +534,68 @@ mod tests {
     }
 
     #[test]
-    fn auto_refresh_persists_atomically_and_defaults_false() {
+    fn settings_and_auto_refresh_persist_atomically() {
         let dir = tempdir().unwrap();
-        let path = dir.path().join("tuf-helper/auto_refresh");
-        assert!(!load_auto_refresh_from(&path));
+        let legacy = dir.path().join("auto_refresh");
+        let json_path = dir.path().join("config.json");
+        assert!(!load_settings_from(&json_path).unwrap().auto_refresh);
+        fs::write(&legacy, "1\n").unwrap();
+        assert!(load_settings_from(&json_path).unwrap().auto_refresh);
+        fs::write(
+            &json_path,
+            r#"{"linked_brightness":true,"unknown":{"value":42}}"#,
+        )
+        .unwrap();
+        let migrated = load_settings_from(&json_path).unwrap();
+        assert_eq!(migrated.theme, ThemePreference::System);
+        assert!(migrated.auto_refresh);
+        assert!(migrated.linked_brightness);
+        let cfg = AppSettings {
+            auto_refresh: false,
+            ddc_min_floor: HashMap::from([("HDMI-1".into(), 20)]),
+            theme: ThemePreference::Light,
+            ..migrated
+        };
+        save_settings_to(&json_path, &cfg).unwrap();
+        assert_eq!(load_settings_from(&json_path).unwrap(), cfg);
+        assert_eq!(fs::read_to_string(&legacy).unwrap(), "1\n");
+        assert_eq!(ui_brightness_to_ddc(0, 20), 20);
+        assert_eq!(ui_brightness_to_ddc(50, 20), 60);
+        assert_eq!(ui_brightness_to_ddc(100, 20), 100);
+        assert_eq!(ddc_to_ui_brightness(20, 20), 0);
+        assert_eq!(ddc_to_ui_brightness(60, 20), 50);
+        assert_eq!(ddc_to_ui_brightness(100, 20), 100);
+        assert_eq!(ddc_to_ui_brightness(10, 20), 0);
+        assert_eq!(
+            monitor_settings_key("LG", "27GL850", "123", "HDMI-A-1"),
+            "LG:27GL850:123"
+        );
+        assert_eq!(monitor_settings_key("", "", "", "DP-1"), "DP-1");
+    }
 
-        save_auto_refresh_to(&path, true).unwrap();
-        assert!(load_auto_refresh_from(&path));
+    #[test]
+    fn settings_save_preserves_a_malformed_file() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let malformed = b"{\"auto_refresh\": true,";
+        fs::write(&path, malformed).unwrap();
 
-        save_auto_refresh_to(&path, false).unwrap();
-        assert!(!load_auto_refresh_from(&path));
+        assert!(save_settings_to(&path, &AppSettings::default()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), malformed);
+    }
+
+    #[test]
+    fn explicit_recovery_backs_up_original_bytes_before_replacing_settings() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let original = b"{\"theme\":\xff}";
+        fs::write(&path, original).unwrap();
+        let defaults = AppSettings::default();
+        let backup = recover_settings_at(dir.path(), &defaults).unwrap();
+        assert_eq!(backup.parent(), Some(dir.path()));
+        assert_eq!(fs::read(backup).unwrap(), original);
+        assert_eq!(load_settings_from(&path).unwrap(), defaults);
+        assert!(recover_settings_at(dir.path(), &defaults).is_err());
     }
 
     #[test]
@@ -286,5 +628,80 @@ mod tests {
         assert!(portal_color_scheme_to_dark(1));
         assert!(!portal_color_scheme_to_dark(2));
         assert!(portal_color_scheme_to_dark(99));
+    }
+
+    #[test]
+    fn legacy_ddc_floor_migrates_only_when_one_identity_maps_unambiguously() {
+        use tuf_core::dbus::display::ExternalDisplaySnapshot;
+
+        // 1. Unique monitor on HDMI-1 migrates to EDID key cleanly.
+        let mut settings = AppSettings {
+            ddc_min_floor: HashMap::from([("HDMI-1".into(), 20)]),
+            ..Default::default()
+        };
+        let unique_ext = vec![ExternalDisplaySnapshot {
+            id: "HDMI-1".into(),
+            edid_vendor: "DEL".into(),
+            edid_model: "U2723QE".into(),
+            edid_product_code: 0x41d9,
+            edid_serial_binary: 0x0001_1111,
+            ..Default::default()
+        }];
+        assert_eq!(floor_for_target(&settings, &unique_ext[0].target()), 20);
+        assert!(migrate_legacy_ddc_floors(&mut settings, &unique_ext));
+        assert!(!settings.ddc_min_floor.contains_key("HDMI-1"));
+        assert_eq!(floor_for_target(&settings, &unique_ext[0].target()), 20);
+
+        // 2. Indistinguishable monitors (both lack serials, identical product code) MUST retain legacy key!
+        let mut ambig_settings = AppSettings {
+            ddc_min_floor: HashMap::from([("HDMI-1".into(), 30)]),
+            ..Default::default()
+        };
+        let clone_a = ExternalDisplaySnapshot {
+            id: "HDMI-1".into(),
+            edid_vendor: "DEL".into(),
+            edid_model: "U2723QE".into(),
+            edid_product_code: 0x41d9,
+            ..Default::default()
+        };
+        let clone_b = ExternalDisplaySnapshot {
+            id: "DP-1".into(),
+            ..clone_a.clone()
+        };
+        assert!(!migrate_legacy_ddc_floors(
+            &mut ambig_settings,
+            &[clone_a, clone_b]
+        ));
+        assert_eq!(ambig_settings.ddc_min_floor.get("HDMI-1"), Some(&30));
+
+        let mut model_settings = AppSettings {
+            ddc_min_floor: HashMap::from([("DEL:U2723QE:".into(), 45)]),
+            ..Default::default()
+        };
+        let second_identical_monitor = ExternalDisplaySnapshot {
+            id: "DP-1".into(),
+            edid_serial_binary: 0x0002_2222,
+            ..unique_ext[0].clone()
+        };
+        assert!(!migrate_legacy_ddc_floors(
+            &mut model_settings,
+            &[unique_ext[0].clone(), second_identical_monitor],
+        ));
+        assert!(migrate_legacy_ddc_floors(&mut model_settings, &unique_ext));
+        assert_eq!(
+            floor_for_target(&model_settings, &unique_ext[0].target()),
+            45
+        );
+
+        // 3. Disconnected legacy key is retained untouched.
+        let mut disconnected_settings = AppSettings {
+            ddc_min_floor: HashMap::from([("DP-2".into(), 10)]),
+            ..Default::default()
+        };
+        assert!(!migrate_legacy_ddc_floors(
+            &mut disconnected_settings,
+            &unique_ext
+        ));
+        assert_eq!(disconnected_settings.ddc_min_floor.get("DP-2"), Some(&10));
     }
 }

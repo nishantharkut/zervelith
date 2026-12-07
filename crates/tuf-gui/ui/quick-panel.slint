@@ -3,15 +3,33 @@
 import { ComboBox } from "std-widgets.slint";
 import {
     ActionRow, ControlBlock, PreferencesCard, PreferencesGroupTitle, RowDivider,
-    SegmentButton, StatTile, ToggleSwitch, ValueBadge, Yaru, YaruSlider
+    SegmentButton, StatTile, ToggleSwitch, TuningAction, ValueBadge, Yaru, YaruSlider
 } from "components.slint";
 
 export component QuickPanel inherits VerticalLayout {
     in property <string> profile;
     in property <int> profile-id;
-    in property <int> profile-choices;
+    in property <[int]> profile-option-ids;
+    in property <[string]> profile-option-labels;
     in property <bool> fan-available;
+    in property <bool> fan-curves-available: true;
     in property <bool> custom-fans;
+    in property <string> fan-mode-label: "Unknown";
+    in property <bool> ppt-enabled: false;
+    in property <int> gpu-mode: -1;
+    in property <bool> gpu-queued: false;
+    in property <int> gpu-queued-mode: -1;
+    in property <int> gpu-supported-modes: 7;
+    in property <string> gpu-pending-label;
+    in property <string> nvidia-outputs: "Unavailable";
+    in property <bool> power-profiles-available;
+    in property <bool> aura-available;
+    in property <bool> aura-ambiguous: false;
+    in property <string> aura-unavailable-reason;
+    in property <int> aura-mode-id: -1;
+    in property <bool> battery-present: true;
+    in property <bool> refresh-switch-supported: true;
+    in property <string> ddc-permission-hint;
     in property <bool> builtin-available;
     in property <string> builtin-name: "Laptop Display";
     in property <int> builtin-brightness: -1;
@@ -27,15 +45,20 @@ export component QuickPanel inherits VerticalLayout {
     in property <int> refresh-low: -1;
     in property <int> refresh-mid: -1;
     in property <int> refresh-high: -1;
-    in property <int> display-volume: 100;
+    in property <int> display-volume: -1;
     in property <bool> display-muted: false;
-    in property <int> display-color-preset: 0;
+    in property <bool> display-ddc-audio: false;
+    in property <bool> system-audio-available: false;
+    in property <int> system-volume: -1;
+    in property <bool> system-muted: false;
+    in property <int> display-color-preset: -1;
     in property <string> graphics;
     in property <string> cpu_temp;
     in property <string> cpu_fan;
     in property <string> gpu_temp;
     in property <string> gpu_fan;
     in property <string> nvidia_runtime;
+    in property <string> nvidia_temp: "Unavailable";
     in property <bool> overdrive_available;
     in property <bool> overdrive;
     in property <int> brightness;
@@ -48,24 +71,26 @@ export component QuickPanel inherits VerticalLayout {
     in property <string> battery_limit;
     in property <string> battery_percent;
     in property <string> battery_rate;
-    in property <bool> autostart_enabled;
     in property <bool> busy;
 
     callback detail(int);
     callback select-profile(int);
     callback fan-preset(bool);
     callback apply-builtin-brightness(int);
+    callback draft-edited(TuningAction);
     callback apply-builtin-refresh(int);
     callback apply-brightness(int);
     callback apply-refresh(int);
     callback set-display-volume(int);
     callback toggle-display-mute(bool);
+    callback toggle-system-mute(bool);
     callback set-display-color-preset(int);
     callback apply_limit(int);
     callback set_overdrive(bool);
     callback set_brightness(int);
     callback set_effect(int);
-    callback set_autostart(bool);
+    callback select-gpu(int);
+    callback cancel-gpu();
 
     private property <float> draft: 80;
     private property <float> screen-draft: max(0, root.display-brightness);
@@ -75,6 +100,28 @@ export component QuickPanel inherits VerticalLayout {
     private property <bool> editing;
     private property <int> proposed: round(root.draft);
     private property <int> effect_index: -1;
+    private property <bool> effect_dirty: false;
+
+    pure function find_aura_idx(ids: [int], mode: int) -> int {
+        if mode < 0 { return -1; }
+        if 0 < ids.length && ids[0] == mode { return 0; }
+        if 1 < ids.length && ids[1] == mode { return 1; }
+        if 2 < ids.length && ids[2] == mode { return 2; }
+        if 3 < ids.length && ids[3] == mode { return 3; }
+        if 4 < ids.length && ids[4] == mode { return 4; }
+        if 5 < ids.length && ids[5] == mode { return 5; }
+        if 6 < ids.length && ids[6] == mode { return 6; }
+        if 7 < ids.length && ids[7] == mode { return 7; }
+        if 8 < ids.length && ids[8] == mode { return 8; }
+        if 9 < ids.length && ids[9] == mode { return 9; }
+        if 10 < ids.length && ids[10] == mode { return 10; }
+        if 11 < ids.length && ids[11] == mode { return 11; }
+        if 12 < ids.length && ids[12] == mode { return 12; }
+        if 13 < ids.length && ids[13] == mode { return 13; }
+        if 14 < ids.length && ids[14] == mode { return 14; }
+        if 15 < ids.length && ids[15] == mode { return 15; }
+        return -1;
+    }
 
     function supported(mask: int, bit: int) -> bool {
         return mod(floor(mask / bit), 2) == 1;
@@ -82,6 +129,12 @@ export component QuickPanel inherits VerticalLayout {
 
     init => {
         if root.charge_available { root.draft = clamp(root.charge_limit, 20, 100); }
+        root.effect_index = root.find_aura_idx(root.aura_ids, root.aura-mode-id);
+        root.effect_dirty = false;
+    }
+    changed aura-mode-id => {
+        root.effect_index = root.find_aura_idx(root.aura_ids, root.aura-mode-id);
+        root.effect_dirty = false;
     }
     changed builtin-brightness => {
         if root.builtin-brightness >= 0 && (!root.builtin-editing || round(root.builtin-draft) == root.builtin-brightness) {
@@ -103,7 +156,11 @@ export component QuickPanel inherits VerticalLayout {
             }
         }
     }
-    changed aura-names => { root.effect_index = -1; }
+    changed aura_names => {
+        if !root.effect_dirty {
+            root.effect_index = root.find_aura_idx(root.aura_ids, root.aura-mode-id);
+        }
+    }
 
     spacing: 18px;
     alignment: start;
@@ -123,7 +180,7 @@ export component QuickPanel inherits VerticalLayout {
             secondary: root.gpu_fan;
             indicator: Yaru.accent;
         }
-        StatTile {
+        if root.battery-present : StatTile {
             title: "Battery";
             primary: root.battery_percent;
             secondary: root.battery_rate;
@@ -132,46 +189,46 @@ export component QuickPanel inherits VerticalLayout {
     }
 
     // GROUP 1: POWER & COOLING
-    VerticalLayout {
+    if root.power-profiles-available || root.fan-available : VerticalLayout {
         spacing: 4px;
         PreferencesGroupTitle {
             text: "Performance & Cooling";
-            description: "Platform power preset and fan response behavior";
+            description: root.fan-available
+                ? "Platform power preset and fan response behavior"
+                : "Active system performance profile";
         }
         PreferencesCard {
-            ControlBlock {
+            if root.power-profiles-available : ControlBlock {
                 title: "Operating Mode";
                 detail: root.profile;
-                for mode[i] in [
-                    { label: "Quiet", id: 2, bit: 4 },
-                    { label: "Balanced", id: 0, bit: 1 },
-                    { label: "Performance", id: 1, bit: 2 }
-                ] : SegmentButton {
+                for label[i] in root.profile-option-labels : SegmentButton {
                     horizontal-stretch: 1;
-                    text: mode.label;
-                    active: root.profile-id == mode.id || (i == 0 && root.profile-id == 3);
-                    available: !root.busy && (root.supported(root.profile-choices, mode.bit) || (i == 0 && root.supported(root.profile-choices, 8)));
-                    clicked => { root.select-profile(i == 0 && !root.supported(root.profile-choices, 4) ? 3 : mode.id); }
+                    text: label;
+                    active: root.profile-id == root.profile-option-ids[i];
+                    available: !root.busy;
+                    clicked => { root.select-profile(root.profile-option-ids[i]); }
                 }
             }
-            RowDivider {}
-            ControlBlock {
+            if root.power-profiles-available && root.fan-available : RowDivider {}
+            if root.fan-available : ControlBlock {
                 title: "Fan Curve";
-                subtitle: root.custom-fans ? "Earlier responsive ramp active" : "Automatic BIOS cooling curve";
+                subtitle: root.ppt-enabled
+                    ? (root.fan-mode-label + " (preset locked by CPU tuning)")
+                    : ("Confirmed mode: " + root.fan-mode-label);
                 SegmentButton {
                     horizontal-stretch: 1;
                     compact: true;
                     text: "Automatic";
-                    active: !root.custom-fans;
-                    available: root.fan-available && !root.busy && root.custom-fans;
+                    active: root.fan-mode-label == "BIOS Automatic";
+                    available: root.fan-available && !root.busy && root.fan-mode-label != "BIOS Automatic" && !root.ppt-enabled;
                     clicked => { root.fan-preset(false); }
                 }
                 SegmentButton {
                     horizontal-stretch: 1;
                     compact: true;
                     text: "Responsive";
-                    active: root.custom-fans;
-                    available: root.fan-available && !root.busy && !root.custom-fans;
+                    active: root.fan-mode-label == "Responsive Preset";
+                    available: root.fan-curves-available && !root.busy && root.fan-mode-label != "Responsive Preset" && !root.ppt-enabled;
                     clicked => { root.fan-preset(true); }
                 }
                 SegmentButton {
@@ -185,7 +242,7 @@ export component QuickPanel inherits VerticalLayout {
     }
 
     // GROUP 2: GRAPHICS SWITCHER
-    VerticalLayout {
+    if root.graphics != "Unavailable" || root.nvidia_runtime != "Unavailable" || root.gpu-mode >= 0 : VerticalLayout {
         spacing: 4px;
         PreferencesGroupTitle {
             text: "Graphics & GPU";
@@ -194,7 +251,9 @@ export component QuickPanel inherits VerticalLayout {
         PreferencesCard {
             ActionRow {
                 title: "Active GPU Mode";
-                subtitle: "NVIDIA runtime: " + root.nvidia_runtime;
+                subtitle: root.gpu-pending-label != ""
+                    ? root.gpu-pending-label
+                    : ("NVIDIA runtime: " + root.nvidia_runtime + (root.nvidia_temp != "Unavailable" ? (" · " + root.nvidia_temp) : ""));
                 ValueBadge {
                     text: root.graphics;
                     highlight: root.graphics == "Ultimate";
@@ -203,6 +262,33 @@ export component QuickPanel inherits VerticalLayout {
                     compact: true;
                     text: "Configure →";
                     clicked => { root.detail(1); }
+                }
+            }
+            if root.gpu-mode >= 0 : RowDivider {}
+            if root.gpu-mode >= 0 : ControlBlock {
+                title: "Queue GPU Switch (Restart Required)";
+                if root.gpu-queued : SegmentButton {
+                    horizontal-stretch: 1;
+                    compact: true;
+                    primary: true;
+                    text: "Cancel Queued Change";
+                    available: !root.busy;
+                    clicked => { root.cancel-gpu(); }
+                }
+                if !root.gpu-queued : HorizontalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 6px;
+                    for mode[i] in ["Eco", "Hybrid", "Ultimate"] : SegmentButton {
+                        horizontal-stretch: 1;
+                        compact: true;
+                        text: mode;
+                        active: root.gpu-mode == i;
+                        available: !root.busy && i != root.gpu-mode
+                            && root.supported(root.gpu-supported-modes, i == 0 ? 1 : (i == 1 ? 2 : 4))
+                            && (i == 1 || root.gpu-mode == 1)
+                            && (i != 0 || root.nvidia-outputs == "None enabled");
+                        clicked => { root.select-gpu(i); }
+                    }
                 }
             }
         }
@@ -258,7 +344,12 @@ export component QuickPanel inherits VerticalLayout {
                     enabled: !root.busy;
                     value <=> root.builtin-draft;
                     accessible-label-text: "Laptop screen brightness";
-                    changed(v) => { root.builtin-editing = round(v) != root.builtin-brightness; }
+                    changed(v) => {
+                        root.builtin-editing = round(v) != root.builtin-brightness;
+                        if root.builtin-editing {
+                            root.draft-edited(TuningAction.builtin-brightness);
+                        }
+                    }
                     released(v) => {
                         if round(v) != root.builtin-brightness {
                             root.apply-builtin-brightness(round(v));
@@ -289,7 +380,9 @@ export component QuickPanel inherits VerticalLayout {
                             wrap: word-wrap;
                         }
                         if !root.display-ddc-available : Text {
-                            text: "Enable DDC/CI in monitor OSD or check /dev/i2c permissions";
+                            text: root.ddc-permission-hint != ""
+                                ? root.ddc-permission-hint
+                                : "Enable DDC/CI in monitor OSD or check /dev/i2c permissions";
                             color: Yaru.text-dim;
                             font-size: 11px;
                             wrap: word-wrap;
@@ -314,7 +407,12 @@ export component QuickPanel inherits VerticalLayout {
                     enabled: !root.busy;
                     value <=> root.screen-draft;
                     accessible-label-text: root.display-name + " brightness";
-                    changed(v) => { root.screen-editing = round(v) != root.display-brightness; }
+                    changed(v) => {
+                        root.screen-editing = round(v) != root.display-brightness;
+                        if root.screen-editing {
+                            root.draft-edited(TuningAction.display-brightness);
+                        }
+                    }
                     released(v) => {
                         if round(v) != root.display-brightness {
                             root.apply-brightness(round(v));
@@ -322,8 +420,8 @@ export component QuickPanel inherits VerticalLayout {
                     }
                 }
             }
-            if root.refresh-low > 0 || root.builtin-refresh-low > 0 : RowDivider {}
-            if root.refresh-low > 0 : ControlBlock {
+            if root.refresh-switch-supported && (root.refresh-low > 0 || root.builtin-refresh-low > 0) : RowDivider {}
+            if root.refresh-switch-supported && root.refresh-low > 0 : ControlBlock {
                 title: root.display-name + " Refresh Rate";
                 subtitle: root.display-mirrored ? "Unavailable while displays are mirrored" : "";
                 detail: root.refresh-current >= 0 ? root.refresh-current + " Hz" : "Inactive";
@@ -350,7 +448,7 @@ export component QuickPanel inherits VerticalLayout {
                     }
                 }
             }
-            if root.refresh-low <= 0 && root.builtin-refresh-low > 0 : ControlBlock {
+            if root.refresh-switch-supported && root.refresh-low <= 0 && root.builtin-refresh-low > 0 : ControlBlock {
                 title: root.builtin-name + " Refresh Rate";
                 detail: root.builtin-refresh-current >= 0 ? root.builtin-refresh-current + " Hz" : "Inactive";
                 for hz in [root.builtin-refresh-low, root.builtin-refresh-high] : SegmentButton {
@@ -374,10 +472,18 @@ export component QuickPanel inherits VerticalLayout {
                 }
                 SegmentButton {
                     horizontal-stretch: 1;
-                    text: root.display-muted ? "Muted" : "Mute Audio";
-                    active: root.display-muted;
-                    available: !root.busy;
-                    clicked => { root.toggle-display-mute(!root.display-muted); }
+                    text: root.display-ddc-audio
+                        ? (root.display-muted ? "Monitor Unmute" : "Mute Monitor")
+                        : (root.system-muted ? "System Unmute" : "Mute System");
+                    active: root.display-ddc-audio ? root.display-muted : root.system-muted;
+                    available: !root.busy && (root.display-ddc-audio || root.system-audio-available);
+                    clicked => {
+                        if root.display-ddc-audio {
+                            root.toggle-display-mute(!root.display-muted);
+                        } else {
+                            root.toggle-system-mute(!root.system-muted);
+                        }
+                    }
                 }
                 SegmentButton {
                     horizontal-stretch: 1;
@@ -400,11 +506,13 @@ export component QuickPanel inherits VerticalLayout {
     }
 
     // GROUP 4: KEYBOARD LIGHTING
-    VerticalLayout {
+    if root.aura-available || root.aura-ambiguous : VerticalLayout {
         spacing: 4px;
         PreferencesGroupTitle {
             text: "Keyboard Backlight";
-            description: "Illumination brightness and Aura lighting effect";
+            description: root.aura-ambiguous
+                ? root.aura-unavailable-reason
+                : "Illumination brightness and Aura lighting effect";
         }
         PreferencesCard {
             ControlBlock {
@@ -413,7 +521,7 @@ export component QuickPanel inherits VerticalLayout {
                     horizontal-stretch: 1;
                     text: level;
                     active: root.brightness == i;
-                    available: mod(floor(root.brightness_choices / [1, 2, 4, 8][i]), 2) == 1 && !root.busy;
+                    available: !root.aura-ambiguous && mod(floor(root.brightness_choices / [1, 2, 4, 8][i]), 2) == 1 && !root.busy;
                     clicked => { root.set_brightness(i); }
                 }
             }
@@ -424,15 +532,19 @@ export component QuickPanel inherits VerticalLayout {
                 effects := ComboBox {
                     horizontal-stretch: 1;
                     model: root.aura_names;
-                    enabled: root.aura_names.length > 0;
+                    current-index: root.effect_index;
+                    enabled: !root.aura-ambiguous && root.aura_names.length > 0;
                     accessible-label: "Choose keyboard effect";
-                    selected => { root.effect_index = self.current-index; }
+                    selected => {
+                        root.effect_index = self.current-index;
+                        root.effect_dirty = self.current-index != root.find_aura_idx(root.aura_ids, root.aura-mode-id);
+                    }
                 }
                 SegmentButton {
                     compact: true;
                     primary: true;
                     text: "Apply";
-                    available: root.effect_index >= 0 && root.effect_index < root.aura_ids.length && !root.busy;
+                    available: !root.aura-ambiguous && root.effect_index >= 0 && root.effect_index < root.aura_ids.length && !root.busy;
                     clicked => { root.set_effect(root.aura_ids[root.effect_index]); }
                 }
                 SegmentButton {
@@ -444,15 +556,13 @@ export component QuickPanel inherits VerticalLayout {
         }
     }
 
-    // GROUP 5: BATTERY & STARTUP
-    VerticalLayout {
+    if root.battery-present : VerticalLayout {
         spacing: 4px;
         PreferencesGroupTitle {
-            text: "Battery Care & Startup";
-            description: "Charge threshold limits and background launch";
+            text: "Battery Care";
         }
         PreferencesCard {
-            VerticalLayout {
+            if root.battery-present && root.charge-available : VerticalLayout {
                 padding-left: 16px;
                 padding-right: 16px;
                 padding-top: 12px;
@@ -525,24 +635,14 @@ export component QuickPanel inherits VerticalLayout {
                     }
                 }
             }
-            RowDivider {}
-            ActionRow {
+            if root.battery-present && root.charge-available : RowDivider {}
+            if root.battery-present : ActionRow {
                 title: "Battery Condition";
                 subtitle: "Health and charge cycle report";
                 SegmentButton {
                     compact: true;
                     text: "Battery Details →";
                     clicked => { root.detail(5); }
-                }
-            }
-            RowDivider {}
-            ActionRow {
-                title: "Start at Login";
-                subtitle: "Run minimized in the Ubuntu top panel tray";
-                ToggleSwitch {
-                    checked: root.autostart_enabled;
-                    label: "Run TUF-Helper at login";
-                    toggled => { root.set_autostart(!root.autostart_enabled); }
                 }
             }
         }

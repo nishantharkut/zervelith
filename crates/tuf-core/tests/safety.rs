@@ -82,3 +82,47 @@ fn cpu_threshold_comes_from_the_same_sensor() {
     fs::write(hwmon.join("temp1_crit"), "100000").unwrap();
     assert_eq!(scanner.read_sensors().cpu_critical_temp, Some(100.0));
 }
+
+#[test]
+fn external_power_supports_usbc_pd_and_preserves_unknown_on_disagreement() {
+    use tuf_core::battery::combine_power_sources;
+
+    let root = tempfile::tempdir().unwrap();
+    let acad = root.path().join("ACAD");
+    let usbc = root.path().join("ucsi-source-psy-USBC000:001");
+    let non_pd = root.path().join("usb-gadget");
+    fs::create_dir(&acad).unwrap();
+    fs::create_dir(&usbc).unwrap();
+    fs::create_dir(&non_pd).unwrap();
+
+    fs::write(acad.join("type"), "Mains\n").unwrap();
+    fs::write(acad.join("online"), "0\n").unwrap();
+    fs::write(usbc.join("type"), "USB\n").unwrap();
+    fs::write(usbc.join("usb_type"), "C [PD] PPS\n").unwrap();
+    fs::write(usbc.join("online"), "1\n").unwrap();
+    fs::write(non_pd.join("type"), "USB\n").unwrap();
+    fs::write(non_pd.join("usb_type"), "[SDP] PD\n").unwrap();
+    fs::write(non_pd.join("online"), "1\n").unwrap();
+
+    let scanner = BatteryScanner::at(root.path());
+    // USB-C PD online triggers AC=true even when barrel Mains is 0.
+    assert_eq!(scanner.ac_online(), Some(true));
+
+    fs::write(usbc.join("usb_type"), "PD [PD_PPS]\n").unwrap();
+    fs::write(usbc.join("online"), "2\n").unwrap();
+    assert_eq!(scanner.ac_online(), Some(true));
+
+    // When USB-C PD is unplugged, non-PD USB device must NOT count as AC.
+    fs::write(usbc.join("online"), "0\n").unwrap();
+    assert_eq!(scanner.ac_online(), Some(false));
+
+    fs::remove_file(usbc.join("online")).unwrap();
+    assert_eq!(scanner.ac_online(), None);
+
+    // Reconcile UPower vs sysfs cleanly: prefer UPower if sysfs missing, Unknown if disagree!
+    assert_eq!(combine_power_sources(Some(false), None), Some(true));
+    assert_eq!(combine_power_sources(Some(true), None), Some(false));
+    assert_eq!(combine_power_sources(Some(false), Some(true)), Some(true));
+    assert_eq!(combine_power_sources(Some(true), Some(true)), None);
+    assert_eq!(combine_power_sources(Some(false), Some(false)), None);
+}

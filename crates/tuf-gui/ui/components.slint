@@ -1,3 +1,8 @@
+export enum TuningAction {
+    profile, fan, gpu, cancel-gpu, cpu-tuning, cpu-limit, gpu-temperature,
+    builtin-brightness, builtin-refresh, display-brightness, display-refresh
+}
+
 // Ubuntu 24 (Yaru / Libadwaita + COSMIC) Component Library
 // Uses 100% opaque solid tokens and padded layouts for instant software-renderer speed and zero clipping.
 
@@ -578,14 +583,20 @@ export component Reading inherits Rectangle {
 export component ViewTabButton inherits Rectangle {
     in property <string> text;
     in property <bool> active: false;
+    in property <bool> keyboard_focus: false;
     callback clicked();
 
     height: 34px;
     min-width: row.min-width;
     border-radius: 8px;
     background: active ? Yaru.tab-active-bg : (touch.has-hover ? Yaru.tab-hover-bg : transparent);
-    border-width: active ? 1px : 0px;
-    border-color: active ? Yaru.tab-active-border : transparent;
+    border-width: keyboard_focus || active ? 1px : 0px;
+    border-color: keyboard_focus ? Yaru.focus-ring : (active ? Yaru.tab-active-border : transparent);
+    accessible-role: tab;
+    accessible-label: root.text;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.active;
+    accessible-action-default => { root.clicked(); }
 
     touch := TouchArea {
         clicked => { root.clicked(); }
@@ -704,7 +715,7 @@ export component HistoryChart inherits Rectangle {
     }
 }
 
-component StepMiniButton inherits Rectangle {
+export component StepMiniButton inherits Rectangle {
     in property <string> symbol;
     in property <string> label;
     in property <bool> available: true;
@@ -751,332 +762,5 @@ component StepMiniButton inherits Rectangle {
         font-weight: 700;
         horizontal-alignment: center;
         vertical-alignment: center;
-    }
-}
-
-component FanPointCell inherits Rectangle {
-    in property <int> point_index;
-    in property <int> temp;
-    in property <int> pwm;
-    in property <color> accent_color: Yaru.accent;
-    in property <bool> can_temp_dec: true;
-    in property <bool> can_temp_inc: true;
-    in property <bool> can_pwm_dec: true;
-    in property <bool> can_pwm_inc: true;
-    in property <bool> enabled: true;
-    callback temp_step(int);
-    callback pwm_step(int);
-
-    border-radius: 8px;
-    border-width: 1px;
-    border-color: Yaru.divider;
-    background: Yaru.bg;
-    horizontal-stretch: 1;
-
-    VerticalLayout {
-        padding: 6px;
-        spacing: 5px;
-
-        HorizontalLayout {
-            spacing: 5px;
-            alignment: space-between;
-            Text {
-                text: "P" + (root.point_index + 1);
-                color: Yaru.text-dim;
-                font-size: 10.5px;
-                font-weight: 700;
-                vertical-alignment: center;
-            }
-            VerticalLayout {
-                alignment: center;
-                horizontal-stretch: 1;
-                Rectangle {
-                    height: 4px;
-                    border-radius: 2px;
-                    background: Yaru.slider-track;
-                    Rectangle {
-                        x: 0px;
-                        y: 0px;
-                        width: parent.width * clamp(root.pwm, 0, 100) / 100;
-                        height: parent.height;
-                        border-radius: 2px;
-                        background: root.accent_color;
-                    }
-                }
-            }
-        }
-
-        HorizontalLayout {
-            spacing: 2px;
-            alignment: space-between;
-            StepMiniButton {
-                symbol: "-";
-                label: "Decrease point " + (root.point_index + 1) + " temperature";
-                available: root.enabled && root.can_temp_dec;
-                clicked => { root.temp_step(-2); }
-            }
-            Text {
-                horizontal-stretch: 1;
-                text: root.temp + "°";
-                color: Yaru.text;
-                font-size: 11px;
-                font-weight: 700;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-            StepMiniButton {
-                symbol: "+";
-                label: "Increase point " + (root.point_index + 1) + " temperature";
-                available: root.enabled && root.can_temp_inc;
-                clicked => { root.temp_step(2); }
-            }
-        }
-
-        HorizontalLayout {
-            spacing: 2px;
-            alignment: space-between;
-            StepMiniButton {
-                symbol: "-";
-                label: "Decrease point " + (root.point_index + 1) + " fan duty";
-                available: root.enabled && root.can_pwm_dec;
-                clicked => { root.pwm_step(-5); }
-            }
-            Text {
-                horizontal-stretch: 1;
-                text: root.pwm + "%";
-                color: Yaru.text-dim;
-                font-size: 11px;
-                font-weight: 600;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-            StepMiniButton {
-                symbol: "+";
-                label: "Increase point " + (root.point_index + 1) + " fan duty";
-                available: root.enabled && root.can_pwm_inc;
-                clicked => { root.pwm_step(5); }
-            }
-        }
-    }
-}
-
-export component FanCurveGrid inherits VerticalLayout {
-    in property <string> fan_title;
-    in property <string> subtitle;
-    in property <color> accent_color: Yaru.accent;
-    in property <[int]> temps;
-    in property <[int]> pwms;
-    in property <bool> enabled: true;
-
-    private property <int> t0: 40;
-    private property <int> t1: 48;
-    private property <int> t2: 56;
-    private property <int> t3: 64;
-    private property <int> t4: 72;
-    private property <int> t5: 80;
-    private property <int> t6: 88;
-    private property <int> t7: 96;
-
-    private property <int> p0: 0;
-    private property <int> p1: 15;
-    private property <int> p2: 28;
-    private property <int> p3: 42;
-    private property <int> p4: 58;
-    private property <int> p5: 74;
-    private property <int> p6: 90;
-    private property <int> p7: 100;
-
-    in-out property <bool> dirty: false;
-    private property <bool> awaiting_apply: false;
-    out property <[int]> edited_temps: [root.t0, root.t1, root.t2, root.t3, root.t4, root.t5, root.t6, root.t7];
-    out property <[int]> edited_pwms: [root.p0, root.p1, root.p2, root.p3, root.p4, root.p5, root.p6, root.p7];
-
-    pure function get_t(i: int) -> int {
-        if i == 0 { return root.t0; }
-        if i == 1 { return root.t1; }
-        if i == 2 { return root.t2; }
-        if i == 3 { return root.t3; }
-        if i == 4 { return root.t4; }
-        if i == 5 { return root.t5; }
-        if i == 6 { return root.t6; }
-        return root.t7;
-    }
-
-    function set_t(i: int, v: int) {
-        if i == 0 { root.t0 = v; }
-        else if i == 1 { root.t1 = v; }
-        else if i == 2 { root.t2 = v; }
-        else if i == 3 { root.t3 = v; }
-        else if i == 4 { root.t4 = v; }
-        else if i == 5 { root.t5 = v; }
-        else if i == 6 { root.t6 = v; }
-        else { root.t7 = v; }
-    }
-
-    pure function get_p(i: int) -> int {
-        if i == 0 { return root.p0; }
-        if i == 1 { return root.p1; }
-        if i == 2 { return root.p2; }
-        if i == 3 { return root.p3; }
-        if i == 4 { return root.p4; }
-        if i == 5 { return root.p5; }
-        if i == 6 { return root.p6; }
-        return root.p7;
-    }
-
-    function set_p(i: int, v: int) {
-        if i == 0 { root.p0 = v; }
-        else if i == 1 { root.p1 = v; }
-        else if i == 2 { root.p2 = v; }
-        else if i == 3 { root.p3 = v; }
-        else if i == 4 { root.p4 = v; }
-        else if i == 5 { root.p5 = v; }
-        else if i == 6 { root.p6 = v; }
-        else { root.p7 = v; }
-    }
-
-    function step_t(i: int, delta: int) {
-        let raw_lo = i == 0 ? 30 : root.get_t(i - 1);
-        let raw_hi = i == 7 ? 105 : root.get_t(i + 1);
-        let lo = min(raw_lo, raw_hi);
-        let hi = max(raw_lo, raw_hi);
-        root.set_t(i, clamp(root.get_t(i) + delta, lo, hi));
-        root.awaiting_apply = false;
-        root.dirty = true;
-    }
-
-    function step_p(i: int, delta: int) {
-        let raw_lo = i == 0 ? 0 : root.get_p(i - 1);
-        let raw_hi = i == 7 ? 100 : root.get_p(i + 1);
-        let lo = min(raw_lo, raw_hi);
-        let hi = max(raw_lo, raw_hi);
-        root.set_p(i, clamp(root.get_p(i) + delta, lo, hi));
-        root.awaiting_apply = false;
-        root.dirty = true;
-    }
-
-    function sync_from_props() {
-        if root.temps.length >= 8 {
-            root.t0 = root.temps[0];
-            root.t1 = root.temps[1];
-            root.t2 = root.temps[2];
-            root.t3 = root.temps[3];
-            root.t4 = root.temps[4];
-            root.t5 = root.temps[5];
-            root.t6 = root.temps[6];
-            root.t7 = root.temps[7];
-        }
-        if root.pwms.length >= 8 {
-            root.p0 = root.pwms[0];
-            root.p1 = root.pwms[1];
-            root.p2 = root.pwms[2];
-            root.p3 = root.pwms[3];
-            root.p4 = root.pwms[4];
-            root.p5 = root.pwms[5];
-            root.p6 = root.pwms[6];
-            root.p7 = root.pwms[7];
-        }
-    }
-
-    public function mark_pending() {
-        root.awaiting_apply = true;
-    }
-
-    public function reset_dirty() {
-        root.awaiting_apply = false;
-        root.dirty = false;
-        root.sync_from_props();
-    }
-
-    init => { root.sync_from_props(); }
-    changed temps => {
-        if !root.dirty || root.awaiting_apply {
-            root.awaiting_apply = false;
-            root.dirty = false;
-            root.sync_from_props();
-        }
-    }
-    changed pwms => {
-        if !root.dirty || root.awaiting_apply {
-            root.awaiting_apply = false;
-            root.dirty = false;
-            root.sync_from_props();
-        }
-    }
-    changed enabled => {
-        if root.enabled && root.awaiting_apply {
-            root.awaiting_apply = false;
-        }
-    }
-
-    padding-left: 16px;
-    padding-right: 16px;
-    padding-top: 12px;
-    padding-bottom: 12px;
-    spacing: 8px;
-
-    HorizontalLayout {
-        spacing: 8px;
-        alignment: space-between;
-        HorizontalLayout {
-            spacing: 6px;
-            VerticalLayout {
-                alignment: center;
-                Rectangle {
-                    width: 8px;
-                    height: 8px;
-                    border-radius: 4px;
-                    background: root.accent_color;
-                }
-            }
-            Text {
-                text: root.fan_title;
-                color: Yaru.text;
-                font-size: 13px;
-                font-weight: 600;
-                vertical-alignment: center;
-            }
-        }
-        Text {
-            text: root.dirty ? "Modified · °C / %" : (root.subtitle != "" ? root.subtitle : "Temp (°C) / Duty (%)");
-            color: root.dirty ? Yaru.accent : Yaru.text-dim;
-            font-size: 11px;
-            font-weight: root.dirty ? 600 : 400;
-            vertical-alignment: center;
-        }
-    }
-
-    HorizontalLayout {
-        spacing: 6px;
-        for idx in [0, 1, 2, 3] : FanPointCell {
-            point_index: idx;
-            temp: root.get_t(idx);
-            pwm: root.get_p(idx);
-            accent_color: root.accent_color;
-            enabled: root.enabled;
-            can_temp_dec: root.get_t(idx) > (idx == 0 ? 30 : root.get_t(idx - 1));
-            can_temp_inc: root.get_t(idx) < (idx == 7 ? 105 : root.get_t(idx + 1));
-            can_pwm_dec: root.get_p(idx) > (idx == 0 ? 0 : root.get_p(idx - 1));
-            can_pwm_inc: root.get_p(idx) < (idx == 7 ? 100 : root.get_p(idx + 1));
-            temp_step(d) => { root.step_t(idx, d); }
-            pwm_step(d) => { root.step_p(idx, d); }
-        }
-    }
-
-    HorizontalLayout {
-        spacing: 6px;
-        for idx in [4, 5, 6, 7] : FanPointCell {
-            point_index: idx;
-            temp: root.get_t(idx);
-            pwm: root.get_p(idx);
-            accent_color: root.accent_color;
-            enabled: root.enabled;
-            can_temp_dec: root.get_t(idx) > (idx == 0 ? 30 : root.get_t(idx - 1));
-            can_temp_inc: root.get_t(idx) < (idx == 7 ? 105 : root.get_t(idx + 1));
-            can_pwm_dec: root.get_p(idx) > (idx == 0 ? 0 : root.get_p(idx - 1));
-            can_pwm_inc: root.get_p(idx) < (idx == 7 ? 100 : root.get_p(idx + 1));
-            temp_step(d) => { root.step_t(idx, d); }
-            pwm_step(d) => { root.step_p(idx, d); }
-        }
     }
 }
