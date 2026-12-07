@@ -4,13 +4,13 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.0] - 2026-12-07
 
 ### Added
 - **Standalone `ddcci-linux` Library Crate (`crates/ddcci-linux`, `MIT OR Apache-2.0`):** Extracted reusable VESA DDC/CI transport, 128-byte EDID parser, MCCS `0xF3` capability parser, quirks database, `flock(LOCK_EX)` bus serialization, shared `MccsMonitor` deduplication, `ddcutil` CLI fallback, and typed `DdcAccessStatus` diagnostics.
 - **Cross-Compositor & Standard Linux Backends (`tuf-core::display` & `tuf-core::platform`):** Added KDE Plasma (`kscreen-doctor`), wlroots (`hyprctl`, `swaymsg`, `wlr-randr`), X11 (`xrandr`), read-only DRM/sysfs topology discovery, `systemd-logind` session brightness (`SetBrightness`), `org.freedesktop.UPower.PowerProfiles` / `net.hadess.PowerProfiles` profile fallback, and broader `hwmon` support (`zenpower`, `coretemp`, `thinkpad`, `dell_smm`, `nct*`/`it87*`).
-- **Linked Brightness, Floor Calibration, CLI & Diagnostics (`tuf-gui`):** Added linked laptop + external brightness toggle/slider, per-monitor minimum DDC floor (`0–80%`) calibration persisted in `config.json`, `--list-displays`, `--diagnose` (with automatic `$HOME`/user/host/serial redaction), `--step-laptop-brightness`, `--set-monitor-input`, adaptive tray submenus, and non-blocking slider coalescing in `HardwareQueue`.
-- **Modular Adaptive Slint Views (`crates/tuf-gui/ui/tabs/*.slint`):** Split main tabs cleanly and dynamically hide Aura lighting, Charge Threshold / Battery Condition, and GNOME-only wording when running on non-ASUS hardware, desktops without batteries, or non-Mutter compositors, alongside inline DDC permission banners.
+- **Linked Brightness, Floor Calibration, CLI, Demo Mode & Diagnostics (`tuf-gui`):** Added linked laptop + external brightness toggle/slider, per-monitor minimum DDC floor (`0–80%`) calibration persisted in `config.json`, `--list-displays`, `--diagnose` (with automatic `$HOME`/user/host/serial redaction), `--demo` isolated in-memory UI preview with simulated dual monitors, `--step-laptop-brightness`, `--set-monitor-input`, adaptive tray submenus, and non-blocking slider coalescing in `HardwareQueue`.
+- **Modular Adaptive Slint Views (`crates/tuf-gui/ui/tabs/*.slint`):** Split main tabs cleanly and dynamically hide Aura lighting, Charge Threshold / Battery Condition, and GNOME-only wording when running on non-ASUS hardware, desktops without batteries, or non-Mutter compositors, alongside inline DDC permission banners and a disconnected external monitor card.
 - **Multi-Distro Packaging & Udev Assets:** Shipped `packaging/60-ddcci-linux-i2c.rules`, `packaging/modules-ddcci.conf`, and `packaging/aur/PKGBUILD`; updated `.deb` packaging to install udev/modules-load rules and relax `ddcutil` to `Recommends`.
 
 ### Changed
