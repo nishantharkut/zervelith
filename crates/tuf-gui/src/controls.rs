@@ -18,6 +18,7 @@ pub enum CliCommand {
     SetMonitorInput(u16),
     ListDisplays,
     Diagnose,
+    Demo,
     Help,
 }
 
@@ -78,6 +79,7 @@ where
         "--cycle-profile" => CliCommand::CycleProfile,
         "--list-displays" => CliCommand::ListDisplays,
         "--diagnose" => CliCommand::Diagnose,
+        "--demo" => CliCommand::Demo,
         "--step-monitor-brightness" => {
             let val = iter.next().ok_or_else(|| {
                 "Missing percentage delta for --step-monitor-brightness".to_string()
@@ -491,6 +493,10 @@ mod tests {
         assert_eq!(
             parse_cli_args(["tuf-gui", "--diagnose"]).unwrap(),
             CliCommand::Diagnose
+        );
+        assert_eq!(
+            parse_cli_args(["tuf-gui", "--demo"]).unwrap(),
+            CliCommand::Demo
         );
         assert_eq!(
             parse_cli_args(["tuf-gui", "--step-monitor-brightness", "+10"]).unwrap(),
