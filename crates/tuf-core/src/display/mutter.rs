@@ -7,8 +7,8 @@ use zbus::zvariant::OwnedValue;
 use zbus::{Error, Result};
 
 use super::topology::{
-    format_display_name, is_builtin_connector_name, Orientation, TopologyBackend, TopologyMode,
-    TopologyMonitor, TopologySnapshot,
+    format_display_name, is_builtin_connector_name, DisplayApplyStatus, Orientation,
+    TopologyBackend, TopologyMode, TopologyMonitor, TopologySnapshot,
 };
 
 const MUTTER: &str = "org.gnome.Mutter.DisplayConfig";
@@ -38,17 +38,38 @@ impl<'a> MutterBackend<'a> {
             .is_ok()
     }
 
-    pub fn read_builtin_brightness(&self) -> Option<i32> {
+    pub fn read_backlight_panel(&self) -> Option<BuiltinPanelReading> {
         let proxy = self.proxy().ok()?;
         let panel = read_panel(&proxy).ok()?;
         let span = (panel.max - panel.min).max(1) as f64;
         let pct = (((panel.value - panel.min) as f64 / span) * 100.0).round() as i32;
-        Some(pct.clamp(0, 100))
+        Some(BuiltinPanelReading {
+            serial: panel.serial,
+            connector: panel.connector,
+            min: panel.min,
+            max: panel.max,
+            raw: panel.value,
+            percent: pct.clamp(0, 100),
+        })
     }
 
-    pub fn set_builtin_brightness(&self, percent: i32) -> Result<()> {
+    pub fn read_builtin_brightness(&self) -> Option<i32> {
+        self.read_backlight_panel().map(|p| p.percent)
+    }
+
+    pub fn set_builtin_brightness_for_connector(
+        &self,
+        expected_connector: &str,
+        percent: i32,
+    ) -> Result<()> {
         let proxy = self.proxy()?;
         let panel = read_panel(&proxy)?;
+        if !panel.connector.eq_ignore_ascii_case(expected_connector) {
+            return Err(Error::Failure(format!(
+                "Built-in panel changed from '{}' to '{}' before write",
+                expected_connector, panel.connector
+            )));
+        }
         let value = panel.min
             + (((panel.max - panel.min) as f64) * f64::from(percent) / 100.0).round() as i32;
         if value != panel.value {
@@ -56,7 +77,9 @@ impl<'a> MutterBackend<'a> {
         }
         let confirmed = read_panel(&proxy)?;
         if confirmed.connector != panel.connector || confirmed.value != value {
-            return Err(Error::Failure("Laptop brightness readback did not match".into()));
+            return Err(Error::Failure(
+                "Laptop brightness readback did not match".into(),
+            ));
         }
         Ok(())
     }
@@ -87,10 +110,12 @@ impl TopologyBackend for MutterBackend<'_> {
         connector: Option<&str>,
         builtin: bool,
         selected_hz: i32,
-    ) -> Result<()> {
+    ) -> Result<DisplayApplyStatus> {
         let proxy = self.proxy()?;
         if !proxy.get_property::<bool>("ApplyMonitorsConfigAllowed")? {
-            return Err(Error::Failure("GNOME does not allow refresh rate changes".into()));
+            return Err(Error::Failure(
+                "GNOME does not allow refresh rate changes".into(),
+            ));
         }
         let state: CurrentState = proxy.call("GetCurrentState", &())?;
         let dual = dual_plan(&state);
@@ -113,19 +138,81 @@ impl TopologyBackend for MutterBackend<'_> {
         };
         let mode = select_refresh_mode(target, selected_hz)?;
         if target.current.is_some_and(|c| c.0 == mode.0) {
-            return Ok(());
+            return Ok(DisplayApplyStatus::Applied);
         }
-        apply_mutter_change(&proxy, &state, &target.connector, Some(mode.0.as_str()), None)
+        apply_mutter_change(
+            &proxy,
+            &state,
+            &target.connector,
+            Some(mode.0.as_str()),
+            None,
+        )
     }
 
-    fn set_orientation(&self, connector: Option<&str>, orientation: Orientation) -> Result<()> {
+    fn set_mode_by_id(
+        &self,
+        connector: Option<&str>,
+        builtin: bool,
+        mode_id: &str,
+    ) -> Result<DisplayApplyStatus> {
         let proxy = self.proxy()?;
         if !proxy.get_property::<bool>("ApplyMonitorsConfigAllowed")? {
-            return Err(Error::Failure("GNOME does not allow display rotation right now".into()));
+            return Err(Error::Failure(
+                "GNOME does not allow display mode changes".into(),
+            ));
+        }
+        let state: CurrentState = proxy.call("GetCurrentState", &())?;
+        let dual = dual_plan(&state);
+        let target = match (connector, builtin) {
+            (Some(conn), false) => find_external_target(&dual, conn)?,
+            (None, true) => dual
+                .builtin
+                .as_ref()
+                .ok_or_else(|| Error::Failure("Built-in laptop display is not active".into()))?,
+            _ => dual
+                .external
+                .as_ref()
+                .or(dual.builtin.as_ref())
+                .ok_or_else(|| Error::Failure("No active display found".into()))?,
+        };
+        if !target.choices.iter().any(|m| m.0 == mode_id) {
+            return Err(Error::Failure(
+                "Requested mode ID is unavailable in GNOME".into(),
+            ));
+        }
+        if target.mirror_group.len() > 1 {
+            return Err(Error::Failure(
+                "Display mode selection is unavailable for a mirrored output".into(),
+            ));
+        }
+        if target.current.is_some_and(|c| c.0 == mode_id) {
+            return Ok(DisplayApplyStatus::Applied);
+        }
+        apply_mutter_change(&proxy, &state, &target.connector, Some(mode_id), None)
+    }
+
+    fn set_orientation(
+        &self,
+        connector: Option<&str>,
+        orientation: Orientation,
+    ) -> Result<DisplayApplyStatus> {
+        let proxy = self.proxy()?;
+        if !proxy.get_property::<bool>("ApplyMonitorsConfigAllowed")? {
+            return Err(Error::Failure(
+                "GNOME does not allow display rotation right now".into(),
+            ));
         }
         let state: CurrentState = proxy.call("GetCurrentState", &())?;
         let dual = dual_plan(&state);
         let target = find_rotation_target(&dual, connector)?;
+        if target.mirror_group.len() > 1 {
+            return Err(Error::Failure(
+                "Separate mirrored displays before rotating this output".into(),
+            ));
+        }
+        if target.orientation == Some(orientation) {
+            return Ok(DisplayApplyStatus::Applied);
+        }
         apply_mutter_change(
             &proxy,
             &state,
@@ -134,6 +221,15 @@ impl TopologyBackend for MutterBackend<'_> {
             Some(orientation as u32),
         )
     }
+}
+
+pub struct BuiltinPanelReading {
+    pub serial: u32,
+    pub connector: String,
+    pub min: i32,
+    pub max: i32,
+    pub raw: i32,
+    pub percent: i32,
 }
 
 struct Panel {
@@ -168,7 +264,9 @@ fn read_panel(proxy: &Proxy<'_>) -> Result<Panel> {
         .next()
         .ok_or_else(|| Error::Failure("GNOME reports no active laptop backlight".into()))?;
     if internal.next().is_some() {
-        return Err(Error::Failure("More than one active laptop backlight".into()));
+        return Err(Error::Failure(
+            "More than one active laptop backlight".into(),
+        ));
     }
     Ok(panel)
 }
@@ -179,6 +277,8 @@ pub(crate) struct DisplayTarget<'a> {
     pub display_name: String,
     pub hint: MonitorHint,
     pub is_builtin: bool,
+    pub orientation: Option<Orientation>,
+    pub mirror_group: Vec<String>,
     pub current: Option<&'a Mode>,
     pub low: Option<&'a Mode>,
     pub mid: Option<&'a Mode>,
@@ -201,6 +301,8 @@ pub(crate) fn topology_from_mutter_state(state: &CurrentState) -> TopologySnapsh
         display_name: t.display_name.clone(),
         is_builtin: t.is_builtin,
         hint: t.hint.clone(),
+        orientation: t.orientation,
+        mirror_group: t.mirror_group.clone(),
         current_hz: t.current.map(hz),
         low_hz: t.low.map(hz),
         mid_hz: t.mid.map(hz),
@@ -242,8 +344,8 @@ pub(crate) fn dual_plan(state: &CurrentState) -> DualPlan<'_> {
             };
             let is_builtin = is_set(panel, "is-builtin");
             let current = modes.iter().find(|mode| is_set(&mode.6, "is-current"));
-            let (low, mid, high, choices) = if let Some(curr) = current
-                .filter(|c| !c.0.ends_with("+vrr") && !is_set(&c.6, "is-interlaced"))
+            let (low, mid, high, choices) = if let Some(curr) =
+                current.filter(|c| !c.0.ends_with("+vrr") && !is_set(&c.6, "is-interlaced"))
             {
                 let mut filtered: Vec<&Mode> = modes
                     .iter()
@@ -258,18 +360,22 @@ pub(crate) fn dual_plan(state: &CurrentState) -> DualPlan<'_> {
                     })
                     .collect();
                 filtered.sort_by(|a, b| a.3.total_cmp(&b.3));
-                filtered.dedup_by_key(|m| hz(m));
-                if filtered.len() >= 2 && hz(filtered[0]) != hz(filtered[filtered.len() - 1]) {
+                let mut seen_ids = std::collections::HashSet::new();
+                filtered.retain(|m| seen_ids.insert(m.0.clone()));
+                let mut distinct_hz: Vec<i32> = filtered.iter().map(|m| hz(m)).collect();
+                distinct_hz.dedup();
+                if distinct_hz.len() >= 2 && distinct_hz[0] != distinct_hz[distinct_hz.len() - 1] {
                     let l = filtered.first().copied();
                     let h = filtered.last().copied();
-                    let m = if filtered.len() >= 3 {
-                        Some(filtered[filtered.len() / 2])
+                    let mid_hz = distinct_hz.get(distinct_hz.len() / 2).copied();
+                    let m = if distinct_hz.len() >= 3 {
+                        mid_hz.and_then(|target| filtered.iter().copied().find(|m| hz(m) == target))
                     } else {
                         None
                     };
                     (l, m, h, filtered)
                 } else {
-                    (None, None, None, Vec::new())
+                    (None, None, None, filtered)
                 }
             } else {
                 (None, None, None, Vec::new())
@@ -278,6 +384,11 @@ pub(crate) fn dual_plan(state: &CurrentState) -> DualPlan<'_> {
             let raw_name = panel
                 .get("display-name")
                 .and_then(|v| <&str>::try_from(v).ok());
+            let mirror_group: Vec<String> = if pos.5.len() > 1 {
+                pos.5.iter().map(|id| id.0.clone()).collect()
+            } else {
+                Vec::new()
+            };
             let target = DisplayTarget {
                 connector: monitor_id.0.clone(),
                 display_name: format_display_name(
@@ -295,6 +406,8 @@ pub(crate) fn dual_plan(state: &CurrentState) -> DualPlan<'_> {
                     serial_binary: 0,
                 },
                 is_builtin,
+                orientation: Orientation::from_id(pos.3 as i32),
+                mirror_group,
                 current,
                 low,
                 mid,
@@ -304,9 +417,7 @@ pub(crate) fn dual_plan(state: &CurrentState) -> DualPlan<'_> {
 
             if is_builtin && builtin.is_none() {
                 builtin = Some(target);
-            } else if !is_builtin
-                && !externals.iter().any(|e| e.connector == target.connector)
-            {
+            } else if !is_builtin && !externals.iter().any(|e| e.connector == target.connector) {
                 externals.push(target);
             }
         }
@@ -423,7 +534,7 @@ fn apply_mutter_change(
     target_connector: &str,
     new_mode: Option<&str>,
     new_transform: Option<u32>,
-) -> Result<()> {
+) -> Result<DisplayApplyStatus> {
     let (serial, monitors, logical, global) = state;
     let mut globals = Properties::new();
     if is_set(global, "supports-changing-layout-mode") {
@@ -484,7 +595,10 @@ fn apply_mutter_change(
     }
 
     proxy.call::<_, _, ()>("ApplyMonitorsConfig", &(*serial, 0u32, &req, &globals))?;
-    proxy.call::<_, _, ()>("ApplyMonitorsConfig", &(*serial, 2u32, &req, &globals))
+    proxy.call::<_, _, ()>("ApplyMonitorsConfig", &(*serial, 2u32, &req, &globals))?;
+    Ok(DisplayApplyStatus::PendingConfirmation {
+        detail: "Confirm display configuration change in GNOME's dialog.".into(),
+    })
 }
 
 fn hz(mode: &Mode) -> i32 {

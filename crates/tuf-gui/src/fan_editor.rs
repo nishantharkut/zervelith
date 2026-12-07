@@ -166,10 +166,7 @@ fn curves_shape_equal(
     a: &(FanCurveProfile, FanCurveProfile),
     b: &(FanCurveProfile, FanCurveProfile),
 ) -> bool {
-    a.0.temp == b.0.temp
-        && a.0.pwm == b.0.pwm
-        && a.1.temp == b.1.temp
-        && a.1.pwm == b.1.pwm
+    a.0.temp == b.0.temp && a.0.pwm == b.0.pwm && a.1.temp == b.1.temp && a.1.pwm == b.1.pwm
 }
 
 fn temp_to_norm_x(temp: i32) -> f32 {
@@ -256,6 +253,7 @@ fn update_str_model_if_changed(
 }
 
 impl FanEditorModel {
+    #[allow(clippy::too_many_arguments)]
     pub fn sync_hardware(
         &mut self,
         profile: Option<u32>,
@@ -307,11 +305,7 @@ impl FanEditorModel {
         }
     }
 
-    pub fn on_apply_succeeded(
-        &mut self,
-        profile: u32,
-        readback: Option<&[FanCurveProfile]>,
-    ) {
+    pub fn on_apply_succeeded(&mut self, profile: u32, readback: Option<&[FanCurveProfile]>) {
         self.dirty = false;
         self.conflict = false;
         self.profile_mismatch = false;
@@ -328,11 +322,7 @@ impl FanEditorModel {
         }
     }
 
-    pub fn on_reset_succeeded(
-        &mut self,
-        profile: u32,
-        readback: Option<&[FanCurveProfile]>,
-    ) {
+    pub fn on_reset_succeeded(&mut self, profile: u32, readback: Option<&[FanCurveProfile]>) {
         self.dirty = false;
         self.conflict = false;
         self.profile_mismatch = false;
@@ -418,7 +408,8 @@ impl FanEditorModel {
         if !self.editing_allowed() {
             return;
         }
-        let temp = (FAN_TEMP_MIN as f32 + norm_x.clamp(0.0, 1.0) * ((FAN_TEMP_MAX - FAN_TEMP_MIN) as f32))
+        let temp = (FAN_TEMP_MIN as f32
+            + norm_x.clamp(0.0, 1.0) * ((FAN_TEMP_MAX - FAN_TEMP_MIN) as f32))
             .round() as i32;
         let pct = (100.0 * (1.0 - norm_y.clamp(0.0, 1.0))).round() as i32;
         self.set_point_clamped(self.selected_point, Some(temp), Some(pct));
@@ -448,14 +439,30 @@ impl FanEditorModel {
             FanChannel::Gpu => &mut self.gpu,
         };
         if let Some(t) = temp {
-            let lo = if idx == 0 { FAN_TEMP_MIN } else { arr[idx - 1].temp };
-            let hi = if idx == 7 { FAN_TEMP_MAX } else { arr[idx + 1].temp };
+            let lo = if idx == 0 {
+                FAN_TEMP_MIN
+            } else {
+                arr[idx - 1].temp
+            };
+            let hi = if idx == 7 {
+                FAN_TEMP_MAX
+            } else {
+                arr[idx + 1].temp
+            };
             let clamped = t.clamp(lo.min(hi), lo.max(hi));
             arr[idx].temp = clamped;
         }
         if let Some(p) = percent {
-            let lo = if idx == 0 { FAN_PCT_MIN } else { arr[idx - 1].percent };
-            let hi = if idx == 7 { FAN_PCT_MAX } else { arr[idx + 1].percent };
+            let lo = if idx == 0 {
+                FAN_PCT_MIN
+            } else {
+                arr[idx - 1].percent
+            };
+            let hi = if idx == 7 {
+                FAN_PCT_MAX
+            } else {
+                arr[idx + 1].percent
+            };
             let clamped = p.clamp(lo.min(hi), lo.max(hi));
             if clamped != arr[idx].percent {
                 arr[idx].percent = clamped;
@@ -488,7 +495,10 @@ impl FanEditorModel {
             self.reset_armed_until = None;
             return false;
         }
-        if self.reset_armed_until.is_some_and(|deadline| now <= deadline) {
+        if self
+            .reset_armed_until
+            .is_some_and(|deadline| now <= deadline)
+        {
             self.reset_armed_until = None;
             return true;
         }
@@ -547,7 +557,10 @@ impl FanEditorModel {
             .map_or_else(|| "Previous profile".into(), |p| p.as_str().into())
     }
 
-    pub fn build_edits(&self, active_profile: u32) -> Result<(Vec<FanCurveProfile>, Vec<FanCurveEdit>), String> {
+    pub fn build_edits(
+        &self,
+        active_profile: u32,
+    ) -> Result<(Vec<FanCurveProfile>, Vec<FanCurveEdit>), String> {
         if self.ppt_enabled {
             return Err("Restore Default CPU Power Tuning before editing custom fan curves".into());
         }
@@ -700,10 +713,26 @@ impl FanEditorModel {
 
         let idx = self.selected_point;
         let pt = &pts[idx];
-        let lo_t = if idx == 0 { FAN_TEMP_MIN } else { pts[idx - 1].temp };
-        let hi_t = if idx == 7 { FAN_TEMP_MAX } else { pts[idx + 1].temp };
-        let lo_p = if idx == 0 { FAN_PCT_MIN } else { pts[idx - 1].percent };
-        let hi_p = if idx == 7 { FAN_PCT_MAX } else { pts[idx + 1].percent };
+        let lo_t = if idx == 0 {
+            FAN_TEMP_MIN
+        } else {
+            pts[idx - 1].temp
+        };
+        let hi_t = if idx == 7 {
+            FAN_TEMP_MAX
+        } else {
+            pts[idx + 1].temp
+        };
+        let lo_p = if idx == 0 {
+            FAN_PCT_MIN
+        } else {
+            pts[idx - 1].percent
+        };
+        let hi_p = if idx == 7 {
+            FAN_PCT_MAX
+        } else {
+            pts[idx + 1].percent
+        };
         app.set_fan_editor_point_temp(pt.temp);
         app.set_fan_editor_point_pwm(pt.percent);
         app.set_fan_editor_temp_can_dec(pt.temp > lo_t);

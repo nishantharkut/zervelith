@@ -174,7 +174,7 @@ export component CoolingTab inherits VerticalLayout {
             text: "Custom 8-Point Fan Curves";
             description: root.ppt_enabled
                 ? "Restore Default CPU Power Tuning below before editing custom fan curves"
-                : "Interactive temperature (20–110°C) vs fan duty (0–100%) editor for the active profile";
+                : "Custom curves must reach 88% fan duty by 80°C and full duty by 88°C.";
         }
         PreferencesCard {
             FanCurveEditor {

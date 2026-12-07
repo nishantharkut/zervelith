@@ -8,6 +8,9 @@ export component DisplayTab inherits VerticalLayout {
     in property <bool> builtin_available;
     in property <string> builtin_name;
     in property <int> builtin_brightness;
+    in property <string> builtin_brightness_note;
+    in property <[string]> builtin_mode_labels;
+    in property <int> builtin_mode_index;
     in property <int> builtin_refresh_current;
     in property <int> builtin_refresh_low;
     in property <int> builtin_refresh_high;
@@ -51,6 +54,10 @@ export component DisplayTab inherits VerticalLayout {
     in property <int> external_display_count;
     in property <int> selected_external_index;
     in property <string> selected_external_connector;
+    in property <[string]> display_mode_labels;
+    in property <int> display_mode_index;
+    in property <int> display_orientation_current;
+    in property <int> display_mirror_count;
     in property <[string]> external_display_names;
     in property <[int]> display_preset_codes;
     in property <[string]> display_preset_labels;
@@ -95,6 +102,7 @@ export component DisplayTab inherits VerticalLayout {
     callback system_volume_changed(int);
     callback system_mute_toggled(bool);
     callback display_orientation_changed(int);
+    callback display_mode_selected(bool, int);
 
     private property <int> ext_combo_idx: max(0, root.selected_external_index);
     private property <int> input_combo_idx: max(0, root.find_code_index(root.display_input_codes, root.display_input_current));
@@ -240,6 +248,11 @@ export component DisplayTab inherits VerticalLayout {
                     Text { text: "Laptop Panel Brightness"; color: Yaru.text; font-size: 13px; font-weight: 500; }
                     ValueBadge { text: root.builtin_brightness >= 0 ? round(root.builtin_bri_draft) + "%" : "Unavailable"; }
                 }
+                if root.builtin_brightness_note != "" : Text {
+                    text: root.builtin_brightness_note;
+                    color: Yaru.text-dim;
+                    wrap: word-wrap;
+                }
                 if root.builtin_brightness >= 0 : YaruSlider {
                     minimum: 5;
                     maximum: 100;
@@ -298,16 +311,30 @@ export component DisplayTab inherits VerticalLayout {
                     released(v) => { root.apply_linked_brightness(round(v)); }
                 }
             }
-            if root.builtin_available && root.refresh_switch_supported && root.builtin_refresh_low > 0 : RowDivider {}
-            if root.builtin_available && root.refresh_switch_supported && root.builtin_refresh_low > 0 : ControlBlock {
+            if root.builtin_available && root.refresh_switch_supported && (root.builtin_refresh_low > 0 || root.builtin_mode_labels.length > 1) : RowDivider {}
+            if root.builtin_available && root.refresh_switch_supported && (root.builtin_refresh_low > 0 || root.builtin_mode_labels.length > 1) : ControlBlock {
                 title: "Laptop Refresh Rate";
                 detail: root.display_mirrored ? "Mirrored" : (root.builtin_refresh_current >= 0 ? root.builtin_refresh_current + " Hz" : "Unavailable");
-                for hz in [root.builtin_refresh_low, root.builtin_refresh_high] : SegmentButton {
-                    horizontal-stretch: 1;
-                    text: hz + " Hz";
-                    active: hz == root.builtin_refresh_current;
-                    available: !root.busy && !root.display_mirrored && hz != root.builtin_refresh_current;
-                    clicked => { root.apply_builtin_refresh(hz); }
+                if root.builtin_mode_labels.length > 1 : ComboBox {
+                    accessible-label: "Laptop display mode";
+                    model: root.builtin_mode_labels;
+                    current-index: root.builtin_mode_index;
+                    enabled: !root.busy && !root.display_mirrored;
+                    selected => {
+                        if self.current-index >= 0 && self.current-index != root.builtin_mode_index {
+                            root.display_mode_selected(true, self.current-index);
+                        }
+                    }
+                }
+                if root.builtin_refresh_low > 0 : HorizontalLayout {
+                    spacing: 8px;
+                    for hz in [root.builtin_refresh_low, root.builtin_refresh_high] : SegmentButton {
+                        horizontal-stretch: 1;
+                        text: hz + " Hz";
+                        active: hz == root.builtin_refresh_current;
+                        available: !root.busy && !root.display_mirrored && hz != root.builtin_refresh_current;
+                        clicked => { root.apply_builtin_refresh(hz); }
+                    }
                 }
             }
             if root.builtin_available && root.refresh_switch_supported && root.builtin_refresh_low > 0 : RowDivider {}
@@ -364,7 +391,7 @@ export component DisplayTab inherits VerticalLayout {
                         padding: 10px;
                         spacing: 3px;
                         Text {
-                            text: "DDC/CI Access Needs Setup";
+                            text: "Monitor connection";
                             color: Yaru.error-text;
                             font-size: 12px;
                             font-weight: 700;
@@ -401,13 +428,24 @@ export component DisplayTab inherits VerticalLayout {
             if root.external_display_count > 1 : RowDivider {}
             Reading {
                 label: "Connected Output";
-                subtitle: root.display_ddc_available ? "VESA DDC/CI hardware channel online" : "DDC/CI unavailable — check setup banner or monitor OSD";
+                subtitle: root.selected_external_connector;
                 value: root.display_name;
             }
-            if root.refresh_switch_supported && root.refresh_low > 0 : RowDivider {}
-            if root.refresh_switch_supported && root.refresh_low > 0 : ControlBlock {
+            if root.refresh_switch_supported && (root.refresh_low > 0 || root.display_mode_labels.length > 1) : RowDivider {}
+            if root.refresh_switch_supported && (root.refresh_low > 0 || root.display_mode_labels.length > 1) : ControlBlock {
                 title: "Monitor Refresh Rate";
                 detail: root.display_mirrored ? "Mirrored" : (root.refresh_current >= 0 ? root.refresh_current + " Hz" : "Unavailable");
+                if root.display_mode_labels.length > 1 : ComboBox {
+                    accessible-label: "External monitor mode";
+                    model: root.display_mode_labels;
+                    current-index: root.display_mode_index;
+                    enabled: !root.busy && !root.display_mirrored;
+                    selected => {
+                        if self.current-index >= 0 && self.current-index != root.display_mode_index {
+                            root.display_mode_selected(false, self.current-index);
+                        }
+                    }
+                }
                 if root.refresh_mid > 0 : HorizontalLayout {
                     horizontal-stretch: 1;
                     spacing: 8px;
@@ -419,7 +457,7 @@ export component DisplayTab inherits VerticalLayout {
                         clicked => { root.apply_refresh(hz); }
                     }
                 }
-                if root.refresh_mid <= 0 : HorizontalLayout {
+                if root.refresh_low > 0 && root.refresh_mid <= 0 : HorizontalLayout {
                     horizontal-stretch: 1;
                     spacing: 8px;
                     for hz in [root.refresh_low, root.refresh_high] : SegmentButton {
@@ -983,9 +1021,10 @@ export component DisplayTab inherits VerticalLayout {
                     clicked => { root.arm_or_confirm_sleep(); }
                 }
             }
-            if root.rotation_supported : RowDivider {}
-            if root.rotation_supported : ControlBlock {
+            if root.rotation_supported && root.display_is_external : RowDivider {}
+            if root.rotation_supported && root.display_is_external : ControlBlock {
                 title: "Screen Orientation";
+                subtitle: root.display_mirror_count > 1 ? "Separate mirrored displays before rotating this monitor." : "";
                 for orient in [
                     { label: "Landscape", id: 0 },
                     { label: "90° Left", id: 1 },
@@ -995,7 +1034,8 @@ export component DisplayTab inherits VerticalLayout {
                     horizontal-stretch: 1;
                     compact: true;
                     text: orient.label;
-                    available: !root.busy;
+                    active: orient.id == root.display_orientation_current;
+                    available: !root.busy && root.display_mirror_count <= 1 && orient.id != root.display_orientation_current;
                     clicked => { root.display_orientation_changed(orient.id); }
                 }
             }

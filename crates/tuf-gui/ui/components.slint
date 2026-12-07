@@ -583,14 +583,20 @@ export component Reading inherits Rectangle {
 export component ViewTabButton inherits Rectangle {
     in property <string> text;
     in property <bool> active: false;
+    in property <bool> keyboard_focus: false;
     callback clicked();
 
     height: 34px;
     min-width: row.min-width;
     border-radius: 8px;
     background: active ? Yaru.tab-active-bg : (touch.has-hover ? Yaru.tab-hover-bg : transparent);
-    border-width: active ? 1px : 0px;
-    border-color: active ? Yaru.tab-active-border : transparent;
+    border-width: keyboard_focus || active ? 1px : 0px;
+    border-color: keyboard_focus ? Yaru.focus-ring : (active ? Yaru.tab-active-border : transparent);
+    accessible-role: tab;
+    accessible-label: root.text;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.active;
+    accessible-action-default => { root.clicked(); }
 
     touch := TouchArea {
         clicked => { root.clicked(); }

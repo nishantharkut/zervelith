@@ -11,8 +11,8 @@ use tuf_core::{
         PlatformAutomationState, TuningContext,
     },
     dbus::display::{
-        DisplayClient, DisplayTarget, ExternalDisplaySnapshot, MonitorCapabilities, RgbChannel,
-        VcpWriteStatus,
+        DisplayClient, DisplaySnapshot, DisplayTarget, ExternalDisplaySnapshot,
+        MonitorCapabilities, RgbChannel, TopologyApplyStatus, TopologyMode, VcpWriteStatus,
     },
     ddcci_linux::{
         VCP_CONTRAST, VCP_GAIN_B, VCP_GAIN_G, VCP_GAIN_R, VCP_INPUT_SOURCE, VCP_POWER_MODE,
@@ -24,6 +24,16 @@ use tuf_core::{
 use crate::{controls, fan_editor::FanEditorModel, AppWindow};
 
 const MAX_QUEUED_ACTIONS: usize = 16;
+type FanBaseline = Option<(u32, Vec<FanCurveProfile>)>;
+type LinkedBrightnessResult = (
+    Option<i32>,
+    Vec<(DisplayTarget, i32)>,
+    Vec<String>,
+    Vec<String>,
+);
+// Mutter's persistence prompt times out after 20 seconds. Allow a margin for
+// compositor scheduling before treating the live mode as the final result.
+const TOPOLOGY_CONFIRM_TIMEOUT: Duration = Duration::from_secs(25);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefreshKind {
@@ -46,12 +56,9 @@ pub enum ActionOutcome {
     Profile(Profile),
     Brightness(i32),
     BuiltinBrightness(i32),
-    PartiallyApplied {
-        detail: String,
-    },
-    AcceptedUnverified {
-        detail: String,
-    },
+    PartiallyApplied { detail: String },
+    AcceptedUnverified { detail: String },
+    Topology(TopologyApplyStatus),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +67,7 @@ pub enum OutcomeState {
     PartiallyApplied,
     RejectedBeforeWrite,
     OutcomeUnknown,
+    PendingConfirmation,
 }
 
 impl OutcomeState {
@@ -69,6 +77,7 @@ impl OutcomeState {
             Self::PartiallyApplied => "partial",
             Self::RejectedBeforeWrite => "rejected",
             Self::OutcomeUnknown => "unknown",
+            Self::PendingConfirmation => "pending",
         }
     }
 }
@@ -189,6 +198,7 @@ struct DisplaySelectionState {
     ddc_polled: bool,
     mirrored: bool,
     system_audio: Option<(i32, bool)>,
+    stale: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -230,7 +240,7 @@ pub struct HardwareQueue {
     settings: Arc<Mutex<controls::AppSettings>>,
     charge_available: Arc<AtomicBool>,
     profile_available: Arc<AtomicBool>,
-    fan_baseline: Arc<Mutex<Option<(u32, Vec<FanCurveProfile>)>>>,
+    fan_baseline: Arc<Mutex<FanBaseline>>,
     fan_editor: Arc<Mutex<FanEditorModel>>,
     pending_confirmation: Arc<Mutex<Option<PendingConfirmation>>>,
     failed_brightness_draft: Arc<Mutex<Option<(DisplayTarget, i32)>>>,
@@ -251,38 +261,44 @@ impl HardwareQueue {
         }
     }
 
-    pub fn set_auto_refresh_enabled(&self, enabled: bool) {
-        self.auto_refresh.store(enabled, Ordering::Relaxed);
-        if let Ok(mut s) = self.settings.lock() {
-            s.auto_refresh = enabled;
-        }
-        if enabled {
-            self.auto_refresh_epoch.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    pub fn update_settings(&self, f: impl FnOnce(&mut controls::AppSettings)) {
-        let _ = self.update_settings_returning_changed(|s| {
-            f(s);
-            false
-        });
-    }
-
-    pub fn update_settings_returning_changed(
+    pub fn update_settings(
         &self,
-        f: impl FnOnce(&mut controls::AppSettings) -> bool,
-    ) -> bool {
-        let (changed, auto) = {
-            let mut s = self.settings.lock().unwrap_or_else(|e| e.into_inner());
-            let changed = f(&mut s);
-            (changed, s.auto_refresh)
-        };
-        self.auto_refresh.store(auto, Ordering::Relaxed);
-        changed
+        edit: impl FnOnce(&mut controls::AppSettings),
+    ) -> std::io::Result<()> {
+        self.update_settings_with(edit, controls::save_settings)
+    }
+
+    pub(crate) fn update_settings_with(
+        &self,
+        edit: impl FnOnce(&mut controls::AppSettings),
+        save: impl FnOnce(&controls::AppSettings) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let mut settings = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+        let mut candidate = settings.clone();
+        edit(&mut candidate);
+        if candidate == *settings {
+            return Ok(());
+        }
+        save(&candidate)?;
+        if settings.auto_refresh != candidate.auto_refresh {
+            self.auto_refresh_epoch.fetch_add(1, Ordering::Relaxed);
+            self.auto_refresh
+                .store(candidate.auto_refresh, Ordering::Release);
+        }
+        *settings = candidate;
+        Ok(())
+    }
+
+    pub fn recover_settings(&self) -> std::io::Result<std::path::PathBuf> {
+        let settings = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+        controls::recover_settings(&settings)
     }
 
     pub fn settings_snapshot(&self) -> controls::AppSettings {
-        self.settings.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn floor_for_target(&self, target: &DisplayTarget) -> i32 {
@@ -298,16 +314,19 @@ impl HardwareQueue {
     pub fn selected_target(&self, app: &AppWindow) -> Option<DisplayTarget> {
         let conn = app.get_selected_external_connector();
         let cache = self.display_cache.lock().unwrap_or_else(|e| e.into_inner());
-        if !conn.is_empty() {
-            if let Some(ext) = cache.externals.iter().find(|e| e.id == conn.as_str()) {
-                return Some(ext.target());
-            }
-            return Some(DisplayTarget {
-                connector: conn.to_string(),
-                ..Default::default()
-            });
+        if cache.stale {
+            return None;
         }
-        cache.selected_external().map(ExternalDisplaySnapshot::target)
+        if !conn.is_empty() {
+            return cache
+                .externals
+                .iter()
+                .find(|e| e.id == conn.as_str())
+                .map(ExternalDisplaySnapshot::target);
+        }
+        cache
+            .selected_external()
+            .map(ExternalDisplaySnapshot::target)
     }
 
     pub fn refresh_selected_floor_ui(&self, app: &AppWindow) {
@@ -600,6 +619,7 @@ impl HardwareQueue {
     }
 
     #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn seed_fan_editor_for_test(
         &self,
         app: &AppWindow,
@@ -630,6 +650,11 @@ impl HardwareQueue {
     #[cfg(test)]
     pub(crate) fn set_fan_baseline_for_test(&self, profile: u32, curves: Vec<FanCurveProfile>) {
         self.set_fan_baseline(Some((profile, curves)));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_external_displays_for_test(&self, externals: Vec<ExternalDisplaySnapshot>) {
+        self.display_cache.lock().unwrap().externals = externals;
     }
 
     pub fn sync_fan_editor_to_ui(&self, app: &AppWindow) {
@@ -697,7 +722,9 @@ impl HardwareQueue {
 
     pub fn fan_editor_build_apply_action(&self, app: &AppWindow) -> Result<Action, String> {
         let Ok(profile) = u32::try_from(app.get_profile_id()) else {
-            return Err("Wait for an active operating mode before applying custom fan curves".into());
+            return Err(
+                "Wait for an active operating mode before applying custom fan curves".into(),
+            );
         };
         let editor = self.fan_editor.lock().unwrap_or_else(|e| e.into_inner());
         let (baseline, edits) = editor.build_edits(profile)?;
@@ -712,7 +739,10 @@ impl HardwareQueue {
         })
     }
 
-    pub fn fan_editor_trigger_reset_action(&self, app: &AppWindow) -> Result<Option<Action>, String> {
+    pub fn fan_editor_trigger_reset_action(
+        &self,
+        app: &AppWindow,
+    ) -> Result<Option<Action>, String> {
         let Ok(profile) = u32::try_from(app.get_profile_id()) else {
             return Err("Wait for an active operating mode before resetting fan curves".into());
         };
@@ -732,13 +762,6 @@ impl HardwareQueue {
         }
     }
 
-    pub fn topology_backend(&self) -> &'static str {
-        self.display_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .topology_backend
-    }
-
     pub fn charge_available_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.charge_available)
     }
@@ -753,7 +776,7 @@ impl HardwareQueue {
     }
 
     pub fn is_auto_refresh_enabled(&self) -> bool {
-        self.auto_refresh.load(Ordering::Relaxed)
+        self.auto_refresh.load(Ordering::Acquire)
     }
 
     fn auto_refresh_epoch(&self) -> u64 {
@@ -898,7 +921,8 @@ impl HardwareQueue {
         loop {
             match state.requests.get(&req_id) {
                 Some(RequestState::Finished(_)) => {
-                    let Some(RequestState::Finished(result)) = state.requests.remove(&req_id) else {
+                    let Some(RequestState::Finished(result)) = state.requests.remove(&req_id)
+                    else {
                         unreachable!();
                     };
                     return result;
@@ -1012,6 +1036,14 @@ impl HardwareQueue {
     }
 
     pub fn request_full_refresh(&self) -> bool {
+        self.request_refresh(RefreshKind::Full)
+    }
+
+    pub fn request_reconcile(&self) {
+        self.request_refresh(RefreshKind::Fast);
+    }
+
+    fn request_refresh(&self, kind: RefreshKind) -> bool {
         let (lock, cvar) = &*self.inner;
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
         if state.shutdown {
@@ -1020,7 +1052,7 @@ impl HardwareQueue {
         state.pending_refresh = Some(
             state
                 .pending_refresh
-                .map_or(RefreshKind::Full, |existing| existing.merge(RefreshKind::Full)),
+                .map_or(kind, |existing| existing.merge(kind)),
         );
         cvar.notify_one();
         true
@@ -1068,9 +1100,10 @@ impl HardwareQueue {
         let drained: Vec<_> = state.actions.drain(..).collect();
         for item in drained {
             if let Some(id) = item.request_id {
-                state
-                    .requests
-                    .insert(id, RequestState::Finished(Err("Hardware worker stopped".into())));
+                state.requests.insert(
+                    id,
+                    RequestState::Finished(Err("Hardware worker stopped".into())),
+                );
             }
         }
         cvar.notify_all();
@@ -1086,9 +1119,10 @@ impl HardwareQueue {
         let drained: Vec<_> = state.actions.drain(..).collect();
         for item in drained {
             if let Some(id) = item.request_id {
-                state
-                    .requests
-                    .insert(id, RequestState::Finished(Err("Hardware worker stopped".into())));
+                state.requests.insert(
+                    id,
+                    RequestState::Finished(Err("Hardware worker stopped".into())),
+                );
             }
         }
         let started_ids: Vec<u64> = state
@@ -1097,9 +1131,10 @@ impl HardwareQueue {
             .filter_map(|(&id, req)| matches!(req, RequestState::Started).then_some(id))
             .collect();
         for id in started_ids {
-            state
-                .requests
-                .insert(id, RequestState::Finished(Err("Hardware worker stopped".into())));
+            state.requests.insert(
+                id,
+                RequestState::Finished(Err("Hardware worker stopped".into())),
+            );
         }
         cvar.notify_all();
     }
@@ -1216,6 +1251,12 @@ enum CoalesceKey {
 }
 
 #[derive(Clone)]
+pub enum DisplayRefreshSelection {
+    Rate(i32),
+    Mode(String),
+}
+
+#[derive(Clone)]
 pub enum Action {
     Refresh,
     CycleProfile,
@@ -1258,14 +1299,14 @@ pub enum Action {
     GpuTemperature(i32),
     NvBoost(i32),
     BuiltinBrightness(i32),
-    BuiltinRefresh(i32),
+    BuiltinRefresh(DisplayRefreshSelection),
     DisplayBrightness {
         target: DisplayTarget,
         value: i32,
     },
     DisplayRefresh {
         target: DisplayTarget,
-        value: i32,
+        value: DisplayRefreshSelection,
     },
     DisplayContrast {
         target: DisplayTarget,
@@ -1334,12 +1375,10 @@ impl Action {
             Self::DisplayContrast { target, .. } => {
                 Some(CoalesceKey::DisplayContrast(target.clone()))
             }
-            Self::DisplayRgbChannel { target, channel, .. } => {
-                Some(CoalesceKey::DisplayRgb(target.clone(), *channel))
-            }
-            Self::MonitorVolume { target, .. } => {
-                Some(CoalesceKey::DisplayVolume(target.clone()))
-            }
+            Self::DisplayRgbChannel {
+                target, channel, ..
+            } => Some(CoalesceKey::DisplayRgb(target.clone(), *channel)),
+            Self::MonitorVolume { target, .. } => Some(CoalesceKey::DisplayVolume(target.clone())),
             Self::SystemVolume(_) => Some(CoalesceKey::SystemVolume),
             _ => None,
         }
@@ -1376,18 +1415,18 @@ impl Action {
             }
             Self::GpuMode(mode) => client.queue_gpu_mode(*mode),
             Self::CancelGpu => client.cancel_gpu_change(),
-            Self::CpuTuning { enabled, context } => {
-                client.set_ppt_enabled_in_context(*enabled, *context).map(|_| ())
-            }
-            Self::CpuLimit { watts, context } => {
-                client.set_spl_limit_in_context(*watts, *context).map(|_| ())
-            }
-            Self::SpptLimit { watts, context } => {
-                client.set_sppt_limit_in_context(*watts, *context).map(|_| ())
-            }
-            Self::FpptLimit { watts, context } => {
-                client.set_fppt_limit_in_context(*watts, *context).map(|_| ())
-            }
+            Self::CpuTuning { enabled, context } => client
+                .set_ppt_enabled_in_context(*enabled, *context)
+                .map(|_| ()),
+            Self::CpuLimit { watts, context } => client
+                .set_spl_limit_in_context(*watts, *context)
+                .map(|_| ()),
+            Self::SpptLimit { watts, context } => client
+                .set_sppt_limit_in_context(*watts, *context)
+                .map(|_| ()),
+            Self::FpptLimit { watts, context } => client
+                .set_fppt_limit_in_context(*watts, *context)
+                .map(|_| ()),
             Self::GpuTemperature(degrees) => client.set_nv_temp_target(*degrees),
             Self::NvBoost(watts) => client.set_nv_dynamic_boost(*watts),
             Self::BuiltinBrightness(_)
@@ -1488,7 +1527,8 @@ impl Action {
             Self::DisplayContrast { target, .. } => {
                 Some(PropKey::DisplayContrast(Some(target.connector.clone())))
             }
-            Self::DisplayColorPreset { target, .. } | Self::DisplayColorPresetRaw { target, .. } => {
+            Self::DisplayColorPreset { target, .. }
+            | Self::DisplayColorPresetRaw { target, .. } => {
                 Some(PropKey::DisplayColorPreset(Some(target.connector.clone())))
             }
             Self::DisplayRgbChannel {
@@ -1558,6 +1598,10 @@ struct Snapshot {
     builtin_available: bool,
     builtin_name: Option<String>,
     builtin_brightness: Option<i32>,
+    builtin_brightness_actual: Option<i32>,
+    builtin_brightness_note: Option<String>,
+    builtin_current_mode_id: Option<String>,
+    builtin_available_modes: Vec<TopologyMode>,
     builtin_refresh: Option<(i32, i32, i32)>,
     custom_fans: Option<bool>,
     fan_curves: Option<Vec<FanCurveProfile>>,
@@ -1599,6 +1643,10 @@ impl Snapshot {
             builtin_available: false,
             builtin_name: None,
             builtin_brightness: None,
+            builtin_brightness_actual: None,
+            builtin_brightness_note: None,
+            builtin_current_mode_id: None,
+            builtin_available_modes: Vec::new(),
             builtin_refresh: None,
             custom_fans: client.active_custom_fans().ok(),
             fan_curves,
@@ -1607,7 +1655,10 @@ impl Snapshot {
             sppt: client.get_sppt_limit().ok().filter(|value| *value >= 0),
             fppt: client.get_fppt_limit().ok().filter(|value| *value >= 0),
             nv_target: client.get_nv_temp_target().ok().filter(|value| *value >= 0),
-            nv_boost: client.get_nv_dynamic_boost().ok().filter(|value| *value >= 0),
+            nv_boost: client
+                .get_nv_dynamic_boost()
+                .ok()
+                .filter(|value| *value >= 0),
             limit: client.get_charge_limit().ok(),
             one_shot_charge_supported: client.supports_one_shot_charge(),
             overdrive: client.get_panel_overdrive().ok(),
@@ -1724,6 +1775,24 @@ impl Snapshot {
                 .into(),
         );
         app.set_builtin_brightness(self.builtin_brightness.unwrap_or(-1));
+        let brightness_note = self.builtin_brightness_note.clone().or_else(|| {
+            let requested = self.builtin_brightness?;
+            let actual = self.builtin_brightness_actual?;
+            (requested != actual)
+                .then(|| format!("Backlight readback: {actual}% of hardware scale"))
+        });
+        app.set_builtin_brightness_note(brightness_note.unwrap_or_default().into());
+        let (ids, labels, index) = mode_options(
+            &self.builtin_available_modes,
+            self.builtin_current_mode_id.as_deref(),
+        );
+        update_str_model_if_changed(app.get_builtin_mode_ids(), &ids, |model| {
+            app.set_builtin_mode_ids(model)
+        });
+        update_str_model_if_changed(app.get_builtin_mode_labels(), &labels, |model| {
+            app.set_builtin_mode_labels(model)
+        });
+        app.set_builtin_mode_index(index);
         let (b_cur, b_low, b_high) = self.builtin_refresh.unwrap_or((-1, -1, -1));
         app.set_builtin_refresh_current(b_cur);
         app.set_builtin_refresh_low(b_low);
@@ -1827,23 +1896,31 @@ fn friendly_backend_name(raw: &str) -> &str {
 }
 
 fn format_ddc_permission_hint(cache: &DisplaySelectionState) -> String {
-    if !cache.ddc_polled {
+    if cache.stale {
+        return "Display discovery failed. Values are from the last successful refresh.".into();
+    }
+    let Some(ext) = cache.selected_external() else {
+        return String::new();
+    };
+    if ext.ddc_available {
         return String::new();
     }
-    for ext in &cache.externals {
-        if !ext.ddc_available {
-            if let Some(status) = &ext.ddc_status {
-                if let Some(hint) = status.remediation_hint() {
-                    return format!("{}: {hint}", ext.name);
-                }
-            }
-        }
+    match ext.ddc_status.as_ref() {
+        Some(status) => status
+            .remediation_hint()
+            .unwrap_or(
+                "The monitor did not respond to DDC/CI. Check its on-screen settings and refresh.",
+            )
+            .into(),
+        None => "Checking DDC/CI for this monitor…".into(),
     }
-    String::new()
 }
 
 fn format_status_summary(cache: &DisplaySelectionState) -> String {
     let backend = friendly_backend_name(cache.topology_backend);
+    if cache.stale {
+        return format!("{backend} · Display state stale");
+    }
     if cache.externals.is_empty() {
         return format!("{backend} · Built-in panel");
     }
@@ -1866,8 +1943,8 @@ fn apply_display_cache_to_ui(
     failed_brightness_draft: Option<i32>,
 ) {
     app.set_topology_backend_label(friendly_backend_name(cache.topology_backend).into());
-    app.set_refresh_switch_supported(cache.supports_refresh_switch);
-    app.set_rotation_supported(cache.supports_rotation);
+    app.set_refresh_switch_supported(cache.supports_refresh_switch && !cache.stale);
+    app.set_rotation_supported(cache.supports_rotation && !cache.stale);
     app.set_ddc_permission_hint(format_ddc_permission_hint(cache).into());
     app.set_status_summary_label(format_status_summary(cache).into());
     app.set_display_mirrored(cache.mirrored);
@@ -1893,6 +1970,11 @@ fn apply_display_cache_to_ui(
         app.set_refresh_low(-1);
         app.set_refresh_mid(-1);
         app.set_refresh_high(-1);
+        app.set_display_orientation_current(-1);
+        app.set_display_mirror_count(0);
+        app.set_display_mode_index(-1);
+        app.set_display_mode_ids(ModelRc::default());
+        app.set_display_mode_labels(ModelRc::default());
         if cache.ddc_polled {
             app.set_display_ddc_available(false);
             app.set_display_ddc_audio(false);
@@ -1932,6 +2014,17 @@ fn apply_display_cache_to_ui(
     app.set_refresh_low(low);
     app.set_refresh_mid(ext.refresh_mid.unwrap_or(-1));
     app.set_refresh_high(high);
+    app.set_display_orientation_current(ext.orientation.map_or(-1, |value| value as i32));
+    app.set_display_mirror_count(ext.mirror_group.len() as i32);
+    let (mode_ids, mode_labels, mode_index) =
+        mode_options(&ext.available_modes, ext.current_mode_id.as_deref());
+    update_str_model_if_changed(app.get_display_mode_ids(), &mode_ids, |model| {
+        app.set_display_mode_ids(model)
+    });
+    update_str_model_if_changed(app.get_display_mode_labels(), &mode_labels, |model| {
+        app.set_display_mode_labels(model)
+    });
+    app.set_display_mode_index(mode_index);
     apply_capabilities_to_ui(app, ext.capabilities.as_ref());
 
     let supports_feature = |opcode: u8, has_readback: bool| -> bool {
@@ -1952,8 +2045,8 @@ fn apply_display_cache_to_ui(
     app.set_display_rgb_b_supported(rgb_b_ok);
     app.set_display_rgb_supported(rgb_r_ok || rgb_g_ok || rgb_b_ok);
 
-    if cache.ddc_polled {
-        app.set_display_ddc_available(ext.ddc_available);
+    {
+        app.set_display_ddc_available(ext.ddc_available && !cache.stale);
         app.set_display_ddc_audio_known(ext.ddc_audio_supported.is_some());
         app.set_display_ddc_audio(ext.ddc_audio_supported == Some(true));
         app.set_display_brightness(
@@ -2015,10 +2108,11 @@ fn caps_fingerprint(caps: Option<&MonitorCapabilities>) -> String {
 
 fn apply_capabilities_to_ui(app: &AppWindow, caps: Option<&MonitorCapabilities>) {
     let input_supported = caps.is_some_and(|c| {
-        !c.partial_or_missing_caps && c.supports_vcp(VCP_INPUT_SOURCE) && !c.input_sources.is_empty()
+        !c.partial_or_missing_caps
+            && c.supports_vcp(VCP_INPUT_SOURCE)
+            && !c.input_sources.is_empty()
     });
-    let standby_supported =
-        caps.is_some_and(|c| c.supports_discrete_value(VCP_POWER_MODE, 4));
+    let standby_supported = caps.is_some_and(|c| c.supports_discrete_value(VCP_POWER_MODE, 4));
     app.set_display_input_supported(input_supported);
     app.set_display_standby_supported(standby_supported);
 
@@ -2091,6 +2185,27 @@ fn update_str_model_if_changed(
         let items: Vec<SharedString> = values.iter().map(|v| v.as_str().into()).collect();
         apply(ModelRc::new(VecModel::from(items)));
     }
+}
+
+fn mode_options(
+    available: &[TopologyMode],
+    current: Option<&str>,
+) -> (Vec<String>, Vec<String>, i32) {
+    let ids = available.iter().map(|mode| mode.id.clone()).collect();
+    let labels = available
+        .iter()
+        .map(|mode| {
+            format!(
+                "{} × {} · {:.3} Hz",
+                mode.width, mode.height, mode.refresh_hz
+            )
+        })
+        .collect();
+    let selected = available
+        .iter()
+        .position(|mode| Some(mode.id.as_str()) == current)
+        .map_or(-1, |index| index as i32);
+    (ids, labels, selected)
 }
 
 fn format_spec_range(spec: Option<(i32, i32, i32)>, unit: &str) -> SharedString {
@@ -2264,7 +2379,8 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
     let mut client = None;
     let mut ppd: Option<PowerProfilesClient> = None;
     let mut display: Option<DisplayClient> = None;
-    let mut last_auto_refresh: Option<(u64, bool)> = None;
+    let mut auto_refresh = AutoRefresh::default();
+    let mut pending_topology: Option<PendingTopologyChange> = None;
     loop {
         let result = match queue.next_work() {
             WorkItem::Shutdown => break,
@@ -2276,7 +2392,7 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
             }) => {
                 let label = action.label().unwrap_or("Hardware change");
                 let mut outcome = ActionOutcome::Done;
-                let mut linked_result: Option<(Option<i32>, Vec<(DisplayTarget, i32)>, Vec<String>)> = None;
+                let mut linked_result = None;
                 let mut automation_readback: Option<PlatformAutomationState> = None;
                 let mut fan_readback: Option<Vec<FanCurveProfile>> = None;
                 let mut gpu_refresh: Option<GpuModeState> = None;
@@ -2284,7 +2400,19 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                 let mut step_ext_update: Option<(DisplayTarget, i32)> = None;
                 let mut rgb_switched_user = false;
                 let mut rgb_preset_applied: Option<Vec<(&'static str, i32)>> = None;
+                let stale_target = matches!(action.target(), ActionTarget::ExternalMonitor(_))
+                    && queue
+                        .display_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .stale;
                 let result = match &action {
+                    _ if stale_target => Err(zbus::Error::Failure("Display target is unavailable until discovery succeeds".into())),
+                    Action::BuiltinRefresh(_) | Action::DisplayRefresh { .. } | Action::DisplayOrientation { .. }
+                        if pending_topology.is_some() || auto_refresh.awaiting_confirmation.is_some_and(|deadline| Instant::now() < deadline) =>
+                    {
+                        Err(zbus::Error::Failure("Confirm or revert the pending display change before requesting another".into()))
+                    }
                     Action::CycleProfile => match connect(&mut client) {
                         Ok(c) => match c.cycle_profile() {
                             Ok(profile) => {
@@ -2476,7 +2604,11 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                     Action::BuiltinBrightness(value) => display_client(&mut display)
                         .and_then(|display| display.set_builtin_brightness(*value)),
                     Action::BuiltinRefresh(value) => display_client(&mut display)
-                        .and_then(|display| display.set_refresh_rate_target(true, *value)),
+                        .and_then(|display| match value {
+                            DisplayRefreshSelection::Rate(hz) => display.set_refresh_rate_target(true, *hz),
+                            DisplayRefreshSelection::Mode(id) => display.set_builtin_mode_by_id(id),
+                        })
+                        .map(|status| outcome = ActionOutcome::Topology(status)),
                     Action::DisplayBrightness { target, value } => {
                         let floor = queue.floor_for_target(target);
                         let hw_val = controls::ui_brightness_to_ddc(*value, floor);
@@ -2485,9 +2617,11 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                         })
                     }
                     Action::DisplayRefresh { target, value } => display_client(&mut display)
-                        .and_then(|display| {
-                            display.set_external_refresh_rate_for(Some(&target.connector), *value)
-                        }),
+                        .and_then(|display| match value {
+                            DisplayRefreshSelection::Rate(hz) => display.set_external_refresh_rate_targeted(target, *hz),
+                            DisplayRefreshSelection::Mode(id) => display.set_external_mode_targeted(target, id),
+                        })
+                        .map(|status| outcome = ActionOutcome::Topology(status)),
                     Action::DisplayContrast { target, value } => {
                         display_client(&mut display)
                             .and_then(|display| display.set_contrast_targeted(target, *value))
@@ -2593,8 +2727,8 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                         }),
                     Action::DisplayOrientation { target, value } => {
                         display_client(&mut display).and_then(|display| {
-                            display.set_orientation_for(Some(&target.connector), *value)
-                        })
+                            display.set_orientation_targeted(target, *value)
+                        }).map(|status| outcome = ActionOutcome::Topology(status))
                     }
                     _ => connect(&mut client).and_then(|client| action.apply(client)),
                 };
@@ -2620,13 +2754,15 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                         );
                     }
                 }
-                let report = build_action_report(
-                    sequence,
-                    &action,
-                    &outcome,
-                    result.as_ref().err(),
-                    matches!(queue.topology_backend(), "GNOME Mutter" | "mutter"),
-                );
+                let report =
+                    build_action_report(sequence, &action, &outcome, result.as_ref().err());
+                if report.state == OutcomeState::PendingConfirmation {
+                    pending_topology = Some(PendingTopologyChange {
+                        action: action.clone(),
+                        report: report.clone(),
+                        deadline: Instant::now() + TOPOLOGY_CONFIRM_TIMEOUT,
+                    });
+                }
                 let reply_payload = match &result {
                     Ok(()) => Ok(outcome.clone()),
                     Err(error) => Err(format!("{label} could not be confirmed. {error}")),
@@ -2634,6 +2770,12 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                 queue.finish_action(request_id, reply_payload);
                 let queue_for_ui = queue.clone();
                 ui.upgrade_in_event_loop(move |app| {
+                    if report.state == OutcomeState::PendingConfirmation {
+                        let queue = queue_for_ui.clone();
+                        slint::Timer::single_shot(TOPOLOGY_CONFIRM_TIMEOUT, move || {
+                            queue.request_reconcile()
+                        });
+                    }
                     let succeeded = result.is_ok();
                     apply_action_result_to_ui(
                         &app,
@@ -2752,8 +2894,7 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
             WorkItem::Refresh(kind) => {
                 let refresh_seq = queue.current_sequence();
                 let force_ddc = matches!(kind, RefreshKind::Full);
-                let disp_result =
-                    display_client(&mut display).and_then(|d| d.snapshot(force_ddc));
+                let disp_result = display_client(&mut display).and_then(|d| d.snapshot(force_ddc));
                 let mut snapshot = Snapshot::read_with_fallback(&mut client, &mut ppd);
                 if let (Some(profile), Some(curves)) =
                     (snapshot.profile, snapshot.fan_curves.as_ref())
@@ -2763,54 +2904,67 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                     queue.set_fan_baseline(None);
                 }
                 let mut auto_refresh_notice = None;
+                let topology_result = if pending_topology
+                    .as_ref()
+                    .is_some_and(|change| Instant::now() >= change.deadline)
+                {
+                    pending_topology
+                        .take()
+                        .map(|change| change.readback(disp_result.as_ref().ok()))
+                } else {
+                    None
+                };
                 if let Ok(mut disp) = disp_result {
-                    let migrated = queue.update_settings_returning_changed(|s| {
-                        controls::migrate_legacy_ddc_floors(s, &disp.external_displays)
-                    });
-                    if migrated {
-                        let settings_to_save = queue.settings_snapshot();
-                        if let Err(err) = controls::save_settings(&settings_to_save) {
-                            eprintln!("Warning: could not save migrated display settings: {err}");
-                        }
+                    if let Err(error) = queue.update_settings(|s| {
+                        controls::migrate_legacy_ddc_floors(s, &disp.external_displays);
+                    }) {
+                        let _ = ui.upgrade_in_event_loop(move |app| {
+                            app.set_desktop_settings_status(
+                                format!("Could not save monitor calibration: {error}").into(),
+                            );
+                        });
                     }
                     snapshot.builtin_available = disp.builtin_available;
                     snapshot.builtin_name = disp.builtin_name.take();
                     snapshot.builtin_brightness = disp.builtin_brightness;
+                    snapshot.builtin_brightness_actual = disp.builtin_brightness_actual;
+                    snapshot.builtin_brightness_note = disp.builtin_brightness_note.take();
                     snapshot.builtin_refresh = disp.builtin_refresh;
+                    snapshot.builtin_current_mode_id = disp.builtin_current_mode_id.clone();
+                    snapshot.builtin_available_modes =
+                        std::mem::take(&mut disp.builtin_available_modes);
 
                     if !queue.is_auto_refresh_enabled() {
-                        last_auto_refresh = None;
-                    } else if let Some(target) = auto_refresh_target(
-                        true,
-                        disp.builtin_available,
-                        disp.mirrored,
-                        disp.builtin_refresh,
-                        crate::telemetry::is_ac_online(),
-                    ) {
-                        let epoch = queue.auto_refresh_epoch();
-                        let ac_online = crate::telemetry::is_ac_online();
-                        if let Some(ac) = ac_online {
-                            if last_auto_refresh != Some((epoch, ac)) {
-                                last_auto_refresh = Some((epoch, ac));
-                                let (cur, _, _) = disp.builtin_refresh.unwrap_or((-1, -1, -1));
-                                if cur != target {
-                                    match display_client(&mut display)
+                        if auto_refresh
+                            .awaiting_confirmation
+                            .is_none_or(|deadline| Instant::now() >= deadline)
+                        {
+                            auto_refresh = AutoRefresh::default();
+                        }
+                    } else if let Some(ac) = (pending_topology.is_none()
+                        && topology_result.is_none())
+                    .then(tuf_core::battery::system_ac_online)
+                    .flatten()
+                    {
+                        if let (Some((current, _, _)), Some(target)) = (
+                            disp.builtin_refresh,
+                            auto_refresh_target(
+                                true,
+                                disp.builtin_available,
+                                disp.mirrored,
+                                disp.builtin_refresh,
+                                Some(ac),
+                            ),
+                        ) {
+                            auto_refresh_notice = auto_refresh.poll(
+                                (queue.auto_refresh_epoch(), ac, target),
+                                current,
+                                Instant::now(),
+                                || {
+                                    display_client(&mut display)
                                         .and_then(|d| d.set_refresh_rate_target(true, target))
-                                    {
-                                        Ok(()) => {
-                                            auto_refresh_notice = Some(Ok(format!(
-                                                "Auto refresh switched to {target} Hz ({})",
-                                                if ac { "AC" } else { "Battery" }
-                                            )));
-                                        }
-                                        Err(err) => {
-                                            auto_refresh_notice = Some(Err(format!(
-                                                "Auto refresh to {target} Hz failed: {err}"
-                                            )));
-                                        }
-                                    }
-                                }
-                            }
+                                },
+                            );
                         }
                     }
 
@@ -2818,7 +2972,17 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                         .display_cache
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    merge_display_snapshot(&mut cache, disp, force_ddc);
+                    let probe_needed = merge_display_snapshot(&mut cache, disp, force_ddc);
+                    drop(cache);
+                    if probe_needed {
+                        queue.request_full_refresh();
+                    }
+                } else {
+                    queue
+                        .display_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .stale = true;
                 }
                 if snapshot.profile.is_none() {
                     ppd = None;
@@ -2862,21 +3026,20 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                             app.set_display_brightness(prev_ext_bri);
                         }
                     }
-                    if let Some(notice) = auto_refresh_notice {
-                        match notice {
-                            Ok(msg) if !app.get_status_error() => {
-                                app.set_action_outcome_state("confirmed".into());
-                                app.set_action_outcome_target("builtin".into());
-                                app.set_status(msg.into());
-                            }
-                            Ok(_) => {}
-                            Err(msg) => {
-                                app.set_status_error(true);
-                                app.set_action_outcome_state("unknown".into());
-                                app.set_action_outcome_target("builtin".into());
-                                app.set_status(msg.into());
-                            }
-                        }
+                    if let Some((state, message)) = auto_refresh_notice {
+                        app.set_status_error(matches!(state, OutcomeState::OutcomeUnknown));
+                        app.set_action_outcome_state(state.as_str().into());
+                        app.set_action_outcome_target("builtin".into());
+                        app.set_status(message.into());
+                    }
+                    if let Some(report) = topology_result.filter(|report| {
+                        let target = report.target.as_label();
+                        app.get_action_outcome_target().as_str() == target
+                            && app.get_action_outcome_state().as_str() == "pending"
+                    }) {
+                        app.set_status_error(report.state != OutcomeState::Confirmed);
+                        app.set_action_outcome_state(report.state.as_str().into());
+                        app.set_status(report.message.into());
                     }
                     if force_ddc && !queue_for_ui.has_full_refresh_active_or_pending() {
                         app.set_refreshing(false);
@@ -2910,15 +3073,19 @@ fn apply_linked_brightness(
     queue: &HardwareQueue,
     display: &mut Option<DisplayClient>,
     value: i32,
-) -> zbus::Result<(Option<i32>, Vec<(DisplayTarget, i32)>, Vec<String>, Vec<String>)> {
+) -> zbus::Result<LinkedBrightnessResult> {
     let settings = queue.settings_snapshot();
-    let externals: Vec<(DisplayTarget, bool)> = {
-        let cache = queue.display_cache.lock().unwrap_or_else(|e| e.into_inner());
-        cache
+    let (externals, topology_stale): (Vec<(DisplayTarget, bool)>, bool) = {
+        let cache = queue
+            .display_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let externals = cache
             .externals
             .iter()
             .map(|ext| (ext.target(), ext.ddc_available))
-            .collect()
+            .collect();
+        (externals, cache.stale)
     };
     let client = display_client(display)?;
     let builtin_pct = value.clamp(5, 100);
@@ -2939,7 +3106,16 @@ fn apply_linked_brightness(
 
     let mut updated_externals = Vec::new();
     for (target, ddc_available) in externals {
-        if !ddc_available {
+        if !ddc_available || topology_stale {
+            failures.push(format!(
+                "{}: {}",
+                target.display_label(),
+                if topology_stale {
+                    "display discovery is stale"
+                } else {
+                    "DDC/CI unavailable"
+                }
+            ));
             continue;
         }
         let floor = controls::floor_for_target(&settings, &target);
@@ -2999,6 +3175,8 @@ fn classify_error_outcome(error: &zbus::Error) -> OutcomeState {
         || lower.contains("no matching")
         || lower.contains("ambiguous")
         || lower.contains("cancel or apply")
+        || lower.contains("confirm or revert")
+        || lower.contains("cooling duty must")
         || lower.contains("switch to automatic")
         || lower.contains("not monotonic")
         || lower.contains("changed externally")
@@ -3020,7 +3198,6 @@ fn build_action_report(
     action: &Action,
     outcome: &ActionOutcome,
     error: Option<&zbus::Error>,
-    is_mutter: bool,
 ) -> ActionResultReport {
     let label = action.label().unwrap_or("Hardware change");
     let target = action.target();
@@ -3031,6 +3208,7 @@ fn build_action_report(
             OutcomeState::OutcomeUnknown => "outcome unknown",
             OutcomeState::PartiallyApplied => "partially applied",
             OutcomeState::Confirmed => "confirmed",
+            OutcomeState::PendingConfirmation => "pending confirmation",
         };
         return ActionResultReport {
             sequence,
@@ -3061,17 +3239,23 @@ fn build_action_report(
         };
     }
 
+    if let ActionOutcome::Topology(TopologyApplyStatus::PendingConfirmation { detail }) = outcome {
+        return ActionResultReport {
+            sequence,
+            target,
+            state: OutcomeState::PendingConfirmation,
+            label,
+            message: detail.clone(),
+        };
+    }
+
     let message = if matches!(action, Action::GpuMode(_)) {
         "GPU change queued. Restart required.".into()
     } else if matches!(
-        action,
-        Action::DisplayRefresh { .. } | Action::BuiltinRefresh(_)
+        outcome,
+        ActionOutcome::Topology(TopologyApplyStatus::Applied)
     ) {
-        if is_mutter {
-            "Confirm the refresh rate in GNOME's dialog.".into()
-        } else {
-            "Refresh rate applied.".into()
-        }
+        format!("{label} applied")
     } else if let ActionOutcome::Profile(profile) = outcome {
         format!("Operating mode: {}", profile.as_str())
     } else if let ActionOutcome::Brightness(pct) = outcome {
@@ -3091,6 +3275,7 @@ fn build_action_report(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_action_result_to_ui(
     app: &AppWindow,
     queue: &HardwareQueue,
@@ -3116,6 +3301,7 @@ fn apply_action_result_to_ui(
                     app.set_display_failed_brightness_draft(*value);
                 }
             }
+            OutcomeState::PendingConfirmation => {}
         }
     }
     match report.state {
@@ -3123,7 +3309,10 @@ fn apply_action_result_to_ui(
             if allow_ui_value_update {
                 if !matches!(
                     (action, outcome),
-                    (Action::DisplayRgbPreset { .. }, ActionOutcome::PartiallyApplied { .. })
+                    (
+                        Action::DisplayRgbPreset { .. },
+                        ActionOutcome::PartiallyApplied { .. }
+                    )
                 ) {
                     action.show_confirmed_value(app, queue, rgb_switched_user);
                 }
@@ -3156,6 +3345,7 @@ fn apply_action_result_to_ui(
                     }
                     ActionOutcome::Done
                     | ActionOutcome::PartiallyApplied { .. }
+                    | ActionOutcome::Topology(_)
                     | ActionOutcome::AcceptedUnverified { .. } => {}
                 }
             }
@@ -3164,6 +3354,7 @@ fn apply_action_result_to_ui(
         OutcomeState::RejectedBeforeWrite | OutcomeState::OutcomeUnknown => {
             app.set_status_error(true);
         }
+        OutcomeState::PendingConfirmation => app.set_status_error(false),
     }
     app.set_action_outcome_state(report.state.as_str().into());
     app.set_action_outcome_target(report.target.as_label().into());
@@ -3187,6 +3378,147 @@ fn auto_refresh_target(
     Some(if ac_online? { high } else { low })
 }
 
+struct PendingTopologyChange {
+    action: Action,
+    report: ActionResultReport,
+    deadline: Instant,
+}
+
+impl PendingTopologyChange {
+    fn readback(mut self, snapshot: Option<&DisplaySnapshot>) -> ActionResultReport {
+        let applied = snapshot.is_some_and(|snapshot| {
+            let external = |target: &DisplayTarget| {
+                snapshot
+                    .external_displays
+                    .iter()
+                    .find(|ext| ext.target() == *target)
+            };
+            match self.action {
+                Action::BuiltinRefresh(ref value) => match value {
+                    DisplayRefreshSelection::Rate(hz) => {
+                        snapshot.builtin_refresh.is_some_and(|rate| rate.0 == *hz)
+                    }
+                    DisplayRefreshSelection::Mode(id) => {
+                        snapshot.builtin_current_mode_id.as_ref() == Some(id)
+                    }
+                },
+                Action::DisplayRefresh {
+                    ref target,
+                    ref value,
+                } => external(target).is_some_and(|ext| match value {
+                    DisplayRefreshSelection::Rate(hz) => {
+                        ext.refresh.is_some_and(|rate| rate.0 == *hz)
+                    }
+                    DisplayRefreshSelection::Mode(id) => ext.current_mode_id.as_ref() == Some(id),
+                }),
+                Action::DisplayOrientation { ref target, value } => {
+                    external(target).is_some_and(|ext| {
+                        ext.orientation
+                            .is_some_and(|orientation| orientation as i32 == value)
+                    })
+                }
+                _ => false,
+            }
+        });
+        self.report.state = if applied {
+            OutcomeState::Confirmed
+        } else {
+            OutcomeState::OutcomeUnknown
+        };
+        self.report.message = if applied {
+            format!("{} verified", self.report.label)
+        } else {
+            format!(
+                "{} could not be verified after confirmation. Check the current display settings.",
+                self.report.label
+            )
+        };
+        self.report
+    }
+}
+
+#[derive(Default)]
+struct AutoRefresh {
+    request: Option<(u64, bool, i32)>,
+    attempts: u8,
+    next_attempt: Option<Instant>,
+    awaiting_confirmation: Option<Instant>,
+    complete: bool,
+}
+
+impl AutoRefresh {
+    fn poll(
+        &mut self,
+        request: (u64, bool, i32),
+        current: i32,
+        now: Instant,
+        apply: impl FnOnce() -> zbus::Result<TopologyApplyStatus>,
+    ) -> Option<(OutcomeState, String)> {
+        let pending = self.awaiting_confirmation;
+        if pending.is_some_and(|deadline| now < deadline) {
+            return None;
+        }
+        if self.request != Some(request) {
+            *self = Self {
+                request: Some(request),
+                ..Self::default()
+            };
+        }
+        if self.complete {
+            return None;
+        }
+        let (_, ac, target) = request;
+        if current == target {
+            self.complete = true;
+            self.awaiting_confirmation = None;
+            return (self.attempts > 0).then(|| {
+                (
+                    OutcomeState::Confirmed,
+                    format!(
+                        "Auto refresh verified at {target} Hz ({})",
+                        if ac { "AC" } else { "Battery" }
+                    ),
+                )
+            });
+        }
+        if self.awaiting_confirmation.take().is_some() {
+            self.complete = true;
+            return Some((
+                OutcomeState::OutcomeUnknown,
+                format!("Display stayed at {current} Hz after auto refresh requested {target} Hz"),
+            ));
+        }
+        if self.next_attempt.is_some_and(|time| now < time) {
+            return None;
+        }
+        if self.attempts == 3 {
+            self.complete = true;
+            return Some((
+                OutcomeState::OutcomeUnknown,
+                format!("Could not verify auto refresh at {target} Hz after three attempts"),
+            ));
+        }
+        self.attempts += 1;
+        match apply() {
+            Ok(TopologyApplyStatus::Applied) => {
+                self.next_attempt = Some(now + Duration::from_secs(5));
+                None
+            }
+            Ok(TopologyApplyStatus::PendingConfirmation { detail }) => {
+                self.awaiting_confirmation = Some(now + TOPOLOGY_CONFIRM_TIMEOUT);
+                Some((OutcomeState::PendingConfirmation, detail))
+            }
+            Err(err) => {
+                self.next_attempt = Some(now + Duration::from_secs(25));
+                Some((
+                    OutcomeState::OutcomeUnknown,
+                    format!("Auto refresh to {target} Hz could not be verified: {err}"),
+                ))
+            }
+        }
+    }
+}
+
 fn snapshot_same_monitor(prev: &ExternalDisplaySnapshot, next: &ExternalDisplaySnapshot) -> bool {
     prev.id == next.id
         && prev.drm_device == next.drm_device
@@ -3202,7 +3534,17 @@ fn merge_display_snapshot(
     cache: &mut DisplaySelectionState,
     disp: tuf_core::dbus::display::DisplaySnapshot,
     force_ddc: bool,
-) {
+) -> bool {
+    let probe_needed = !force_ddc
+        && (cache.stale
+            || disp.external_displays.iter().any(|ext| {
+                !cache
+                    .externals
+                    .iter()
+                    .any(|prev| snapshot_same_monitor(prev, ext))
+            }))
+        && !disp.external_displays.is_empty();
+    cache.stale = false;
     cache.topology_backend = disp.topology_backend;
     cache.supports_refresh_switch = disp.supports_refresh_switch;
     cache.supports_rotation = disp.supports_rotation;
@@ -3214,7 +3556,11 @@ fn merge_display_snapshot(
     } else {
         let mut next = disp.external_displays;
         for ext in &mut next {
-            if let Some(prev) = cache.externals.iter().find(|p| snapshot_same_monitor(p, ext)) {
+            if let Some(prev) = cache
+                .externals
+                .iter()
+                .find(|p| snapshot_same_monitor(p, ext))
+            {
                 ext.bus = prev.bus;
                 ext.ddc_available = prev.ddc_available;
                 ext.ddc_status = prev.ddc_status.clone();
@@ -3241,6 +3587,7 @@ fn merge_display_snapshot(
     {
         cache.selected_connector = cache.externals.first().map(|ext| ext.id.clone());
     }
+    probe_needed
 }
 
 fn update_display_cache_after_action(
@@ -3332,12 +3679,18 @@ fn update_display_cache_after_action(
             });
         }
         Action::SystemVolume(value) => {
-            let mut cache = queue.display_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cache = queue
+                .display_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let muted = cache.system_audio.is_some_and(|(_, m)| m);
             cache.system_audio = Some((*value, muted));
         }
         Action::SystemMute(muted) => {
-            let mut cache = queue.display_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cache = queue
+                .display_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some((vol, _)) = cache.system_audio {
                 cache.system_audio = Some((vol, *muted));
             }
@@ -3371,7 +3724,12 @@ fn power_profiles_client(
 
 impl Action {
     /// Apply the result only to the display whose controls are currently visible.
-    fn show_confirmed_value(&self, app: &AppWindow, queue: &HardwareQueue, rgb_switched_user: bool) {
+    fn show_confirmed_value(
+        &self,
+        app: &AppWindow,
+        queue: &HardwareQueue,
+        rgb_switched_user: bool,
+    ) {
         if let Some(target) = self.action_target_obj() {
             if !queue.matches_selected_target(app, target) {
                 return;
@@ -3563,7 +3921,9 @@ mod tests {
         // Shutdown cancels pending work even if the deadline has already elapsed.
         assert_eq!(
             queue.request_state_for_test(req_id),
-            Some(RequestState::Finished(Err("Hardware worker stopped".into())))
+            Some(RequestState::Finished(
+                Err("Hardware worker stopped".into())
+            ))
         );
         assert!(matches!(queue.next_work(), WorkItem::Shutdown));
 
@@ -3572,7 +3932,10 @@ mod tests {
             .push_tracked_action(Action::CycleProfile, Some(Instant::now()))
             .unwrap();
         queue.request_full_refresh();
-        assert!(matches!(queue.next_work(), WorkItem::Refresh(RefreshKind::Full)));
+        assert!(matches!(
+            queue.next_work(),
+            WorkItem::Refresh(RefreshKind::Full)
+        ));
         assert_eq!(
             queue.request_state_for_test(req_id),
             Some(RequestState::Expired)
@@ -3608,7 +3971,10 @@ mod tests {
 
         // Subsequent non-idempotent action must see a Full refresh barrier before starting.
         queue.enqueue_action(Action::CycleProfile).unwrap();
-        assert!(matches!(queue.next_work(), WorkItem::Refresh(RefreshKind::Full)));
+        assert!(matches!(
+            queue.next_work(),
+            WorkItem::Refresh(RefreshKind::Full)
+        ));
         assert!(matches!(queue.next_work(), WorkItem::Action(_)));
     }
 
@@ -3707,6 +4073,95 @@ mod tests {
     }
 
     #[test]
+    fn auto_refresh_retries_after_a_delay_and_verifies_by_readback() {
+        let mut automation = AutoRefresh::default();
+        let now = Instant::now();
+        let request = (0, true, 144);
+        let failure = automation.poll(request, 60, now, || {
+            Err(zbus::Error::Failure("No reply".into()))
+        });
+        assert_eq!(failure.unwrap().0, OutcomeState::OutcomeUnknown);
+        assert!(automation
+            .poll(request, 60, now + Duration::from_secs(4), || panic!(
+                "retried early"
+            ))
+            .is_none());
+        assert!(automation
+            .poll(request, 60, now + Duration::from_secs(26), || Ok(
+                TopologyApplyStatus::Applied
+            ))
+            .is_none());
+        let report = automation.poll(request, 144, now + Duration::from_secs(30), || {
+            panic!("already applied")
+        });
+        assert_eq!(report.unwrap().0, OutcomeState::Confirmed);
+    }
+
+    #[test]
+    fn provisional_refresh_is_not_confirmed_and_cancel_does_not_reprompt() {
+        let mut automation = AutoRefresh::default();
+        let now = Instant::now();
+        let request = (0, true, 144);
+        let pending = automation.poll(request, 60, now, || {
+            Ok(TopologyApplyStatus::PendingConfirmation {
+                detail: "Confirm in GNOME".into(),
+            })
+        });
+        assert_eq!(pending.unwrap().0, OutcomeState::PendingConfirmation);
+        assert!(automation
+            .poll(request, 144, now + Duration::from_secs(5), || panic!(
+                "dialog is open"
+            ))
+            .is_none());
+        let cancelled = automation.poll(request, 60, now + TOPOLOGY_CONFIRM_TIMEOUT, || {
+            panic!("must not reopen")
+        });
+        assert_eq!(cancelled.unwrap().0, OutcomeState::OutcomeUnknown);
+        assert!(automation
+            .poll(request, 60, now + Duration::from_secs(60), || panic!(
+                "same power event"
+            ))
+            .is_none());
+    }
+
+    #[test]
+    fn mode_confirmation_checks_the_exact_mode_and_attachment() {
+        let mut ext = ExternalDisplaySnapshot {
+            id: "DP-1".into(),
+            attachment_revision: 1,
+            current_mode_id: Some("mode-a".into()),
+            refresh: Some((60, 60, 144)),
+            ..Default::default()
+        };
+        let action = Action::DisplayRefresh {
+            target: ext.target(),
+            value: DisplayRefreshSelection::Mode("mode-b".into()),
+        };
+        let outcome = ActionOutcome::Topology(TopologyApplyStatus::PendingConfirmation {
+            detail: "Confirm in GNOME".into(),
+        });
+        let report = build_action_report(1, &action, &outcome, None);
+        assert_eq!(report.state, OutcomeState::PendingConfirmation);
+        let resolve = |ext: ExternalDisplaySnapshot| {
+            PendingTopologyChange {
+                action: action.clone(),
+                report: report.clone(),
+                deadline: Instant::now(),
+            }
+            .readback(Some(&DisplaySnapshot {
+                external_displays: vec![ext],
+                ..Default::default()
+            }))
+            .state
+        };
+        assert_eq!(resolve(ext.clone()), OutcomeState::OutcomeUnknown);
+        ext.current_mode_id = Some("mode-b".into());
+        assert_eq!(resolve(ext.clone()), OutcomeState::Confirmed);
+        ext.attachment_revision = 2;
+        assert_eq!(resolve(ext), OutcomeState::OutcomeUnknown);
+    }
+
+    #[test]
     fn poll_preserves_ddc_cache_only_for_matching_edid() {
         let mut cache = DisplaySelectionState::default();
         let ext = ExternalDisplaySnapshot {
@@ -3783,7 +4238,7 @@ mod tests {
         queue.update_cached_target(&t1, |ext| ext.brightness = Some(70));
         let action = Action::StepMonitorBrightness(10);
         let outcome = ActionOutcome::Brightness(50);
-        let report = build_action_report(1, &action, &outcome, None, false);
+        let report = build_action_report(1, &action, &outcome, None);
         app.set_selected_external_index(0);
         apply_action_result_to_ui(&app, &queue, &action, 1, &outcome, false, None, &report);
 
@@ -3857,29 +4312,47 @@ mod tests {
             value,
         };
         queue.enqueue_action(brightness(20)).unwrap();
-        queue.enqueue_action(Action::DisplayInput {
-            target: Some(target("DP-1")),
-            vcp: 0x11,
-        }).unwrap();
+        queue
+            .enqueue_action(Action::DisplayInput {
+                target: Some(target("DP-1")),
+                vcp: 0x11,
+            })
+            .unwrap();
         queue.enqueue_action(brightness(80)).unwrap();
-        queue.enqueue_action(Action::DisplaySleep {
-            target: Some(target("DP-1")),
-        }).unwrap();
+        queue
+            .enqueue_action(Action::DisplaySleep {
+                target: Some(target("DP-1")),
+            })
+            .unwrap();
         queue.enqueue_action(brightness(60)).unwrap();
-        queue.enqueue_action(Action::DisplayRefresh {
-            target: target("DP-1"),
-            value: 144,
-        }).unwrap();
+        queue
+            .enqueue_action(Action::DisplayRefresh {
+                target: target("DP-1"),
+                value: DisplayRefreshSelection::Rate(144),
+            })
+            .unwrap();
         queue.enqueue_action(brightness(40)).unwrap();
         let (actions, _) = queue.drain_test_state();
         assert_eq!(actions.len(), 7);
-        assert!(matches!(actions[0], Action::DisplayBrightness { value: 20, .. }));
+        assert!(matches!(
+            actions[0],
+            Action::DisplayBrightness { value: 20, .. }
+        ));
         assert!(matches!(actions[1], Action::DisplayInput { .. }));
-        assert!(matches!(actions[2], Action::DisplayBrightness { value: 80, .. }));
+        assert!(matches!(
+            actions[2],
+            Action::DisplayBrightness { value: 80, .. }
+        ));
         assert!(matches!(actions[3], Action::DisplaySleep { .. }));
-        assert!(matches!(actions[4], Action::DisplayBrightness { value: 60, .. }));
+        assert!(matches!(
+            actions[4],
+            Action::DisplayBrightness { value: 60, .. }
+        ));
         assert!(matches!(actions[5], Action::DisplayRefresh { .. }));
-        assert!(matches!(actions[6], Action::DisplayBrightness { value: 40, .. }));
+        assert!(matches!(
+            actions[6],
+            Action::DisplayBrightness { value: 40, .. }
+        ));
     }
 
     #[test]
@@ -3909,7 +4382,7 @@ mod tests {
             value: 30,
         };
         let outcome = ActionOutcome::Done;
-        let report = build_action_report(seq, &action, &outcome, None, true);
+        let report = build_action_report(seq, &action, &outcome, None);
         apply_action_result_to_ui(&app, &queue, &action, seq, &outcome, false, None, &report);
 
         assert_eq!(app.get_display_brightness(), 85);
@@ -3927,7 +4400,6 @@ mod tests {
             Some(&zbus::Error::Failure(
                 "Custom fan control is unavailable for this unverified fan layout".into(),
             )),
-            false,
         );
         assert_eq!(rej.state, OutcomeState::RejectedBeforeWrite);
 
@@ -3938,7 +4410,6 @@ mod tests {
             Some(&zbus::Error::Failure(
                 "Fan update failed and automatic cooling could not be verified; cooling state is unknown".into(),
             )),
-            false,
         );
         assert_eq!(unk.state, OutcomeState::OutcomeUnknown);
 
@@ -3949,7 +4420,6 @@ mod tests {
                 detail: "Linked brightness partially applied (DP-1: error)".into(),
             },
             None,
-            false,
         );
         assert_eq!(partial.state, OutcomeState::PartiallyApplied);
     }
@@ -3975,12 +4445,8 @@ mod tests {
                 value: 80,
             })
             .unwrap();
-        queue
-            .enqueue_action(Action::BuiltinBrightness(30))
-            .unwrap();
-        queue
-            .enqueue_action(Action::BuiltinBrightness(65))
-            .unwrap();
+        queue.enqueue_action(Action::BuiltinBrightness(30)).unwrap();
+        queue.enqueue_action(Action::BuiltinBrightness(65)).unwrap();
 
         let (actions, _) = queue.drain_test_state();
         assert_eq!(actions.len(), 4);
@@ -3998,7 +4464,10 @@ mod tests {
             }
             _ => panic!("expected DP-1 display brightness"),
         }
-        assert!(matches!(&actions[2], Action::DisplayBrightness { value: 80, .. }));
+        assert!(matches!(
+            &actions[2],
+            Action::DisplayBrightness { value: 80, .. }
+        ));
         assert!(matches!(actions[3], Action::BuiltinBrightness(65)));
     }
 
@@ -4020,7 +4489,6 @@ mod tests {
         };
         assert_eq!(format_status_summary(&cache), "KScreen · DDC unavailable");
         let hint = format_ddc_permission_hint(&cache);
-        assert!(hint.contains("Dell U2723QE"));
         assert!(hint.contains("60-ddcci-linux-i2c.rules"));
 
         cache.externals[0].ddc_available = true;
@@ -4037,11 +4505,7 @@ mod tests {
             ordered_profile_options(&[0, 1, 3]),
             (
                 vec![3, 0, 1],
-                vec![
-                    "Low power".into(),
-                    "Balanced".into(),
-                    "Performance".into(),
-                ]
+                vec!["Low power".into(), "Balanced".into(), "Performance".into(),]
             )
         );
         assert_eq!(
@@ -4098,7 +4562,10 @@ mod tests {
         assert_eq!(edits.len(), 1);
         assert_eq!(edits[0].fan_name, "CPU");
         assert_eq!(edits[0].points[1], (None, None));
-        assert_eq!(edits[0].points[4], (None, Some(controls::percent_to_pwm(45))));
+        assert_eq!(
+            edits[0].points[4],
+            (None, Some(controls::percent_to_pwm(45)))
+        );
 
         // Mismatched profile rejects before queuing.
         assert!(queue
@@ -4123,7 +4590,9 @@ mod tests {
         assert!(app.get_gpu_queued());
         assert_eq!(app.get_gpu_queued_mode(), 0);
         assert_eq!(app.get_gpu_supported_modes(), 0b011);
-        assert!(app.get_gpu_pending_label().contains("Queued for restart: Eco"));
+        assert!(app
+            .get_gpu_pending_label()
+            .contains("Queued for restart: Eco"));
     }
 
     #[test]
@@ -4135,10 +4604,15 @@ mod tests {
         let key_b = controls::monitor_target_settings_key(&t_b);
         assert_ne!(key_a, key_b);
 
-        queue.update_settings(|s| {
-            s.ddc_min_floor.insert(key_a.clone(), 30);
-            s.ddc_min_floor.insert(key_b.clone(), 55);
-        });
+        queue
+            .update_settings_with(
+                |s| {
+                    s.ddc_min_floor.insert(key_a.clone(), 30);
+                    s.ddc_min_floor.insert(key_b.clone(), 55);
+                },
+                |_| Ok(()),
+            )
+            .unwrap();
         assert_eq!(queue.floor_for_target(&t_a), 30);
         assert_eq!(queue.floor_for_target(&t_b), 55);
 
@@ -4162,8 +4636,12 @@ mod tests {
             .unwrap();
         let (actions, _) = queue.drain_test_state();
         assert_eq!(actions.len(), 3);
-        assert!(matches!(&actions[1], Action::DisplayBrightness { target, value: 45 } if target == &t_b));
-        assert!(matches!(&actions[2], Action::DisplayBrightness { target, value: 80 } if target == &t_a));
+        assert!(
+            matches!(&actions[1], Action::DisplayBrightness { target, value: 45 } if target == &t_b)
+        );
+        assert!(
+            matches!(&actions[2], Action::DisplayBrightness { target, value: 80 } if target == &t_a)
+        );
     }
 
     #[test]
@@ -4205,7 +4683,10 @@ mod tests {
         // First click arms input switch.
         assert!(queue.trigger_input_confirmation(&app, 0x0f).is_none());
         assert!(app.get_display_input_armed());
-        assert_eq!(app.get_display_pending_input_label().as_str(), "DisplayPort-1");
+        assert_eq!(
+            app.get_display_pending_input_label().as_str(),
+            "DisplayPort-1"
+        );
 
         // Switching selected monitor disarms confirmation.
         queue.select_external_display(&app, 1);
@@ -4270,8 +4751,17 @@ mod tests {
             value: 35,
         };
         let err = zbus::Error::Failure("I2C read/write verification failed".into());
-        let report = build_action_report(10, &action, &ActionOutcome::Done, Some(&err), false);
-        apply_action_result_to_ui(&app, &queue, &action, 10, &ActionOutcome::Done, false, None, &report);
+        let report = build_action_report(10, &action, &ActionOutcome::Done, Some(&err));
+        apply_action_result_to_ui(
+            &app,
+            &queue,
+            &action,
+            10,
+            &ActionOutcome::Done,
+            false,
+            None,
+            &report,
+        );
         assert_eq!(app.get_display_failed_brightness_draft(), 35);
         assert!(matches!(
             queue.retry_failed_brightness_action(&app),
@@ -4418,9 +4908,12 @@ mod tests {
             true,
             Some(&[("Red", 100)]),
         );
-        let report = build_action_report(42, &preset_action, &partial_outcome, None, false);
+        let report = build_action_report(42, &preset_action, &partial_outcome, None);
         assert_eq!(report.state, OutcomeState::PartiallyApplied);
         let g = queue.display_cache.lock().unwrap();
-        assert_eq!(g.externals[0].rgb_gain_channels, (Some(100), Some(95), Some(100)));
+        assert_eq!(
+            g.externals[0].rgb_gain_channels,
+            (Some(100), Some(95), Some(100))
+        );
     }
 }

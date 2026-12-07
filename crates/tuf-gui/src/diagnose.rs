@@ -4,7 +4,9 @@ use tuf_core::ddcci_linux::{drm_bus_for_connector, drm_edid_for_connector};
 use tuf_core::display::backlight::discover_backlight;
 use tuf_core::display::DisplayClient;
 use tuf_core::graphics::NvidiaRuntime;
-use tuf_core::{AsusDbusClient, BatteryScanner, HwmonScanner, PowerProfilesClient, SystemCapabilities};
+use tuf_core::{
+    AsusDbusClient, BatteryScanner, HwmonScanner, PowerProfilesClient, SystemCapabilities,
+};
 
 /// Builds a privacy-sanitized Markdown hardware and compositor compatibility report for bug reports.
 pub fn build_diagnostic_report() -> String {
@@ -12,9 +14,19 @@ pub fn build_diagnostic_report() -> String {
     lines.push("### TUF-Helper System & Display Diagnostic Report".to_string());
     lines.push(String::new());
 
+    let commit = option_env!("TUF_HELPER_BUILD_COMMIT")
+        .filter(|sha| sha.len() == 40 && sha.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .unwrap_or("unrecorded");
+    lines.push(format!(
+        "- **Build:** `{}` (revision `{commit}`)",
+        env!("CARGO_PKG_VERSION")
+    ));
+
     let desktop = env::var("XDG_CURRENT_DESKTOP").unwrap_or_else(|_| "unknown".into());
     let session_type = env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "unknown".into());
-    lines.push(format!("- **Desktop / Session:** `{desktop}` (`{session_type}`)"));
+    lines.push(format!(
+        "- **Desktop / Session:** `{desktop}` (`{session_type}`)"
+    ));
 
     let asus = AsusDbusClient::new().ok();
     let ppd = PowerProfilesClient::new().ok();
@@ -46,12 +58,14 @@ pub fn build_diagnostic_report() -> String {
         lines.push(format!(
             "- **NVIDIA dGPU Runtime:** `{}` (outputs={})",
             nv.state.as_deref().unwrap_or("unknown"),
-            nv.outputs
-                .map_or_else(|| "unknown".into(), |o| if o.is_empty() {
+            nv.outputs.map_or_else(
+                || "unknown".into(),
+                |o| if o.is_empty() {
                     "none".into()
                 } else {
                     o.join(", ")
-                })
+                }
+            )
         ));
     }
 
@@ -133,7 +147,10 @@ pub fn build_diagnostic_report() -> String {
             }
         }
         Err(err) => {
-            lines.push(format!("- **Display Discovery Error:** {}", redact_sensitive_text(&err.to_string())));
+            lines.push(format!(
+                "- **Display Discovery Error:** {}",
+                redact_sensitive_text(&err.to_string())
+            ));
         }
     }
 

@@ -47,7 +47,9 @@ pub fn set_os_audio_volume(percent: i32) -> Result<()> {
         .status()
         .map_err(|e| Error::Failure(format!("Failed to run wpctl: {e}")))?;
     if !status.success() {
-        return Err(Error::Failure("Could not update audio volume via wpctl".into()));
+        return Err(Error::Failure(
+            "Could not update audio volume via wpctl".into(),
+        ));
     }
     Ok(())
 }
@@ -59,7 +61,9 @@ pub fn set_os_audio_mute(muted: bool) -> Result<()> {
         .status()
         .map_err(|e| Error::Failure(format!("Failed to run wpctl: {e}")))?;
     if !status.success() {
-        return Err(Error::Failure("Could not toggle audio mute via wpctl".into()));
+        return Err(Error::Failure(
+            "Could not toggle audio mute via wpctl".into(),
+        ));
     }
     Ok(())
 }

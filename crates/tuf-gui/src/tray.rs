@@ -1,14 +1,20 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
 
+use ksni::blocking::TrayMethods;
 use slint::{ComponentHandle, Weak};
+use zbus::blocking::{connection::Builder, proxy::Builder as ProxyBuilder, Proxy};
+use zbus::proxy::CacheProperties;
 
 use crate::{AppWindow, TuningAction};
 
 /// System tray (`ksni` StatusNotifierItem) providing adaptive quick profile, battery, and display controls.
+#[derive(Clone)]
 pub struct TufTray {
     pub ui: Weak<AppWindow>,
-    pub available: Arc<AtomicBool>,
+    pub watcher_online: Arc<AtomicBool>,
+    pub registered: Arc<AtomicBool>,
     pub charge_available: Arc<AtomicBool>,
     pub profile_available: Arc<AtomicBool>,
     pub icon: Option<ksni::Icon>,
@@ -36,22 +42,18 @@ impl ksni::Tray for TufTray {
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
-        let _ = self.ui.upgrade_in_event_loop(|app| {
-            if app.window().is_visible() {
-                let _ = app.hide();
-            } else if app.show().is_ok() {
-                app.invoke_refresh_requested();
-            }
-        });
+        let _ = crate::show_window(&self.ui);
     }
 
     fn watcher_online(&self) {
-        self.available.store(true, Ordering::Relaxed);
+        // ksni announces the watcher before sending the registration request.
+        self.watcher_online.store(true, Ordering::Release);
     }
 
     fn watcher_offline(&self, _reason: ksni::OfflineReason) -> bool {
-        self.available.store(false, Ordering::Relaxed);
-        let _ = crate::show_window(&self.ui);
+        self.watcher_online.store(false, Ordering::Release);
+        self.registered.store(false, Ordering::Release);
+        self.show_fallback();
         true
     }
 
@@ -76,8 +78,13 @@ impl ksni::Tray for TufTray {
                             label: format!("{pct}%"),
                             activate: Box::new(move |tray: &mut Self| {
                                 let _ = tray.ui.upgrade_in_event_loop(move |app| {
-                                    if app.get_display_is_external() && app.get_display_ddc_available() {
-                                        app.invoke_tuning_requested(TuningAction::DisplayBrightness, pct);
+                                    if app.get_display_is_external()
+                                        && app.get_display_ddc_available()
+                                    {
+                                        app.invoke_tuning_requested(
+                                            TuningAction::DisplayBrightness,
+                                            pct,
+                                        );
                                     } else {
                                         app.invoke_tuning_requested(
                                             TuningAction::BuiltinBrightness,
@@ -160,9 +167,110 @@ impl ksni::Tray for TufTray {
     }
 }
 
+impl TufTray {
+    fn show_fallback(&self) {
+        let _ = self.ui.upgrade_in_event_loop(|app| show_fallback(&app));
+    }
+
+    fn capabilities(&self) -> (bool, bool) {
+        (
+            self.charge_available.load(Ordering::Relaxed),
+            self.profile_available.load(Ordering::Relaxed),
+        )
+    }
+}
+
+pub(crate) fn show_fallback(app: &AppWindow) {
+    app.set_desktop_notice("Desktop tray unavailable. TUF-Helper is open in its window.".into());
+    if !app.window().is_visible() {
+        if let Err(error) = app.show() {
+            eprintln!("Could not show TUF-Helper: {error}");
+        }
+    }
+}
+
+/// Keep blocking registration and menu updates off the Slint event loop.
+/// Dropping the sender stops this service.
+pub fn spawn(tray: TufTray) -> std::io::Result<mpsc::Sender<()>> {
+    let (stop, receiver) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("tuf-tray".into())
+        .spawn(move || run(tray, receiver))?;
+    Ok(stop)
+}
+
+fn run(tray: TufTray, stop: mpsc::Receiver<()>) {
+    loop {
+        tray.watcher_online.store(true, Ordering::Release);
+        let handle = match tray.clone().assume_sni_available(true).spawn() {
+            Ok(handle) => handle,
+            Err(error) => {
+                tray.registered.store(false, Ordering::Release);
+                tray.show_fallback();
+                eprintln!("TUF-Helper tray unavailable: {error}");
+                if stop.recv_timeout(Duration::from_secs(5)) != Err(mpsc::RecvTimeoutError::Timeout)
+                {
+                    return;
+                }
+                continue;
+            }
+        };
+        let mut exported = None;
+        while !handle.is_closed() {
+            let watcher_online = tray.watcher_online.load(Ordering::Acquire);
+            let capabilities = tray.capabilities();
+            if watcher_online
+                && (exported != Some(capabilities) || !tray.registered.load(Ordering::Acquire))
+            {
+                // ksni completes an update after its in-flight registration
+                // finishes and reports any registration failure as offline.
+                if handle.update(|_| ()).is_none() {
+                    break;
+                }
+                if !tray.registered.load(Ordering::Acquire)
+                    && status_notifier_host_available().unwrap_or(false)
+                    && tray.watcher_online.load(Ordering::Acquire)
+                {
+                    tray.registered.store(true, Ordering::Release);
+                    let registered = tray.registered.clone();
+                    let _ = tray.ui.upgrade_in_event_loop(move |app| {
+                        if registered.load(Ordering::Acquire) {
+                            app.set_desktop_notice("".into());
+                        }
+                    });
+                }
+                exported = Some(capabilities);
+            }
+            if stop.recv_timeout(Duration::from_millis(500)) != Err(mpsc::RecvTimeoutError::Timeout)
+            {
+                handle.shutdown().wait();
+                return;
+            }
+        }
+        tray.registered.store(false, Ordering::Release);
+        tray.show_fallback();
+        if stop.recv_timeout(Duration::from_secs(1)) != Err(mpsc::RecvTimeoutError::Timeout) {
+            return;
+        }
+    }
+}
+
+fn status_notifier_host_available() -> zbus::Result<bool> {
+    let bus = Builder::session()?
+        .method_timeout(Duration::from_millis(500))
+        .build()?;
+    let watcher: Proxy<'_> = ProxyBuilder::new(&bus)
+        .destination("org.kde.StatusNotifierWatcher")?
+        .path("/StatusNotifierWatcher")?
+        .interface("org.kde.StatusNotifierWatcher")?
+        .cache_properties(CacheProperties::No)
+        .build()?;
+    watcher.get_property("IsStatusNotifierHostRegistered")
+}
+
 pub fn load_tray_icon() -> Option<ksni::Icon> {
-    let icon = slint::Image::load_from_svg_data(include_bytes!("../../../assets/tuf-helper.svg"))
-        .ok()?;
+    let icon =
+        slint::Image::load_from_svg_data(include_bytes!("../../../assets/tuf-helper.svg")).ok()?;
     let buffer = icon.to_rgba8()?;
     let mut data = Vec::with_capacity(buffer.as_bytes().len());
     for chunk in buffer.as_bytes().chunks_exact(4) {

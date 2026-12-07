@@ -5,8 +5,8 @@ use ddcci_linux::{EdidSummary, MonitorHint};
 use zbus::{Error, Result};
 
 use super::topology::{
-    format_display_name, is_builtin_connector_name, Orientation, TopologyBackend, TopologyMonitor,
-    TopologySnapshot,
+    format_display_name, is_builtin_connector_name, DisplayApplyStatus, Orientation,
+    TopologyBackend, TopologyMonitor, TopologySnapshot,
 };
 
 /// Compositor-agnostic `/sys/class/drm` fallback guaranteeing external monitor & DDC/CI control on any Linux desktop/WM.
@@ -21,13 +21,23 @@ impl TopologyBackend for DrmFallbackBackend {
         Ok(snapshot_drm_in(Path::new("/sys/class/drm")))
     }
 
-    fn set_refresh_rate(&self, _connector: Option<&str>, _builtin: bool, _hz: i32) -> Result<()> {
+    fn set_refresh_rate(
+        &self,
+        _connector: Option<&str>,
+        _builtin: bool,
+        _hz: i32,
+    ) -> Result<DisplayApplyStatus> {
         Err(Error::Failure(
-            "Per-display refresh switching requires GNOME, KDE, Hyprland, Sway, wlr-randr, or X11".into(),
+            "Per-display refresh switching requires GNOME, KDE, Hyprland, Sway, wlr-randr, or X11"
+                .into(),
         ))
     }
 
-    fn set_orientation(&self, _connector: Option<&str>, _orientation: Orientation) -> Result<()> {
+    fn set_orientation(
+        &self,
+        _connector: Option<&str>,
+        _orientation: Orientation,
+    ) -> Result<DisplayApplyStatus> {
         Err(Error::Failure(
             "Display rotation requires GNOME, KDE, Hyprland, Sway, wlr-randr, or X11".into(),
         ))
@@ -75,19 +85,16 @@ pub fn snapshot_drm_in(drm_root: &Path) -> TopologySnapshot {
             .as_ref()
             .map(MonitorHint::from_edid)
             .unwrap_or_default();
-        let display_name = format_display_name(
-            &connector,
-            None,
-            &hint.vendor,
-            &hint.model,
-            is_builtin,
-        );
+        let display_name =
+            format_display_name(&connector, None, &hint.vendor, &hint.model, is_builtin);
         let mon = TopologyMonitor {
             connector,
             drm_device: Some(card.to_string()),
             display_name,
             is_builtin,
             hint,
+            orientation: None,
+            mirror_group: Vec::new(),
             current_hz: None,
             low_hz: None,
             mid_hz: None,

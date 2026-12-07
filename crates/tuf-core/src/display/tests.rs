@@ -2,11 +2,16 @@ use std::collections::HashMap;
 use std::fs;
 use zbus::zvariant::Value;
 
-use super::backlight::{discover_backlight_in, set_backlight_via_logind_on};
+use super::backlight::{
+    discover_backlight_for_in, discover_backlight_in, set_backlight_via_logind_on,
+};
 use super::drm_fallback::snapshot_drm_in;
 use super::kscreen::parse_kscreen_json;
-use super::mutter::{dual_plan, logical_bounds, topology_from_mutter_state, CurrentState, Mode, Monitor, MonitorId};
-use super::wlroots::{parse_hyprctl_json, parse_wlr_outputs_json};
+use super::mutter::{
+    dual_plan, logical_bounds, topology_from_mutter_state, CurrentState, Mode, Monitor, MonitorId,
+};
+use super::topology::Orientation;
+use super::wlroots::{parse_hyprctl_json, parse_sway_outputs_json, parse_wlr_randr_json};
 use super::x11::parse_xrandr_output;
 use crate::platform::{profile_from_ppd_name, profile_to_ppd_name, PowerProfilesClient};
 use crate::{HwmonScanner, Profile};
@@ -34,7 +39,12 @@ fn make_monitor(id: MonitorId, modes: Vec<Mode>, builtin: bool) -> Monitor {
 #[test]
 fn mutter_dual_plan_discovers_builtin_and_multiple_external_monitors() {
     let edp_id: MonitorId = ("eDP-1".into(), "AUO".into(), "Panel".into(), "1".into());
-    let hdmi_id: MonitorId = ("HDMI-1".into(), "LEN".into(), "Monitor-A".into(), "S1".into());
+    let hdmi_id: MonitorId = (
+        "HDMI-1".into(),
+        "LEN".into(),
+        "Monitor-A".into(),
+        "S1".into(),
+    );
     let dp_id: MonitorId = ("DP-1".into(), "DEL".into(), "U2723QE".into(), "S2".into());
 
     let state: CurrentState = (
@@ -163,19 +173,32 @@ fn hyprland_sway_and_xrandr_parsers_discover_monitors_without_mutter() {
     let sway = r#"[
         {
             "name": "HDMI-A-1",
-            "enabled": true,
+            "active": true,
+            "transform": "90",
             "make": "DEL",
             "model": "U2723QE",
             "serial": "XYZ",
+            "current_mode": { "width": 3840, "height": 2160, "refresh": 60000 },
             "modes": [
-                { "width": 3840, "height": 2160, "refresh": 60000, "current": true },
-                { "width": 3840, "height": 2160, "refresh": 30000, "current": false }
+                { "width": 3840, "height": 2160, "refresh": 60000 },
+                { "width": 3840, "height": 2160, "refresh": 30000 }
             ]
+        },
+        {
+            "name": "DP-9",
+            "active": false,
+            "modes": [{ "width": 1920, "height": 1080, "refresh": 60000 }]
         }
     ]"#;
-    let s_topo = parse_wlr_outputs_json(sway, "Sway").unwrap();
+    let s_topo = parse_sway_outputs_json(sway).unwrap();
+    assert_eq!(s_topo.externals.len(), 1);
     assert_eq!(s_topo.externals[0].current_hz, Some(60));
     assert_eq!(s_topo.externals[0].low_hz, Some(30));
+    assert_eq!(s_topo.externals[0].orientation, Some(Orientation::Rotate90));
+    assert_eq!(
+        s_topo.externals[0].current_mode_id.as_deref(),
+        Some("3840x2160@60.000Hz")
+    );
 
     let xrandr = [
         "Screen 0: minimum 320 x 200, current 3840 x 1080, maximum 16384 x 16384",
@@ -188,6 +211,26 @@ fn hyprland_sway_and_xrandr_parsers_discover_monitors_without_mutter() {
     let x_topo = parse_xrandr_output(&xrandr);
     assert_eq!(x_topo.builtin.as_ref().unwrap().current_hz, Some(144));
     assert_eq!(x_topo.externals[0].mid_hz, Some(75));
+}
+
+#[test]
+fn xrandr_distinguishes_active_rotation_from_supported_rotations() {
+    for (active, expected) in [
+        ("", Orientation::Normal),
+        (" left", Orientation::Rotate90),
+        (" inverted", Orientation::Rotate180),
+        (" right", Orientation::Rotate270),
+    ] {
+        let output = format!(
+            "DP-1 connected 1920x1080+0+0{active} (normal left inverted right x axis y axis) 500mm x 300mm\n   1920x1080  60.00*+\n"
+        );
+        let snapshot = parse_xrandr_output(&output);
+        assert_eq!(snapshot.externals[0].orientation, Some(expected));
+    }
+    let above_left = "DP-1 connected 1920x1080-1920-1080 (normal left inverted right x axis y axis) 500mm x 300mm\n   1920x1080  60.00*+\n";
+    let snapshot = parse_xrandr_output(above_left);
+    assert_eq!(snapshot.externals.len(), 1);
+    assert_eq!(snapshot.externals[0].orientation, Some(Orientation::Normal));
 }
 
 #[test]
@@ -310,7 +353,10 @@ fn logind_and_upower_power_profiles_work_on_private_bus() {
         .unwrap()
         .name("org.freedesktop.login1")
         .unwrap()
-        .serve_at("/org/freedesktop/login1/session/auto", FakeSession(bl_call.clone()))
+        .serve_at(
+            "/org/freedesktop/login1/session/auto",
+            FakeSession(bl_call.clone()),
+        )
         .unwrap()
         .build()
         .unwrap();
@@ -366,6 +412,8 @@ fn attachment_tracker_keeps_revision_across_polls_and_bumps_on_reconnect_or_swap
                 drm_device: Some(drm.into()),
                 display_name: "Dell U2723QE".into(),
                 is_builtin: false,
+                orientation: None,
+                mirror_group: Vec::new(),
                 hint: MonitorHint {
                     vendor: "DEL".into(),
                     model: "U2723QE".into(),
@@ -437,7 +485,10 @@ fn attachment_tracker_keeps_revision_across_polls_and_bumps_on_reconnect_or_swap
 fn wpctl_audio_parser_fails_on_error_or_malformed_output_without_inventing_100() {
     use super::audio::parse_wpctl_volume_output;
 
-    assert_eq!(parse_wpctl_volume_output("Volume: 0.42").unwrap(), (42, false));
+    assert_eq!(
+        parse_wpctl_volume_output("Volume: 0.42").unwrap(),
+        (42, false)
+    );
     assert_eq!(
         parse_wpctl_volume_output("Volume: 0.08 [MUTED]").unwrap(),
         (8, true)
@@ -457,4 +508,73 @@ fn calibrated_ddc_floor_round_trip_matches_expectations() {
     assert_eq!(ddc_to_ui_brightness_core(20, 20), 0);
     assert_eq!(ddc_to_ui_brightness_core(60, 20), 50);
     assert_eq!(ddc_to_ui_brightness_core(100, 20), 100);
+}
+
+#[test]
+fn sway_and_wlr_randr_independent_parsers_keep_duplicate_rounded_hz_modes() {
+    let sway = r#"[
+        {
+            "name": "eDP-1",
+            "active": true,
+            "transform": "normal",
+            "current_mode": { "width": 1920, "height": 1080, "refresh": 59940 },
+            "modes": [
+                { "width": 1920, "height": 1080, "refresh": 59940 },
+                { "width": 1920, "height": 1080, "refresh": 60000 },
+                { "width": 1920, "height": 1080, "refresh": 144000 }
+            ]
+        }
+    ]"#;
+    let s = parse_sway_outputs_json(sway).unwrap();
+    let edp = s.builtin.unwrap();
+    assert_eq!(edp.refresh_modes.len(), 3);
+    assert_eq!(edp.current_mode_id.as_deref(), Some("1920x1080@59.940Hz"));
+
+    let wlr = r#"[
+        {
+            "name": "DP-1",
+            "enabled": true,
+            "transform": "270",
+            "modes": [
+                { "width": 2560, "height": 1440, "refresh": 59.951, "current": false },
+                { "width": 2560, "height": 1440, "refresh": 60.000, "current": true },
+                { "width": 2560, "height": 1440, "refresh": 165.000, "current": false }
+            ]
+        }
+    ]"#;
+    let w = parse_wlr_randr_json(wlr).unwrap();
+    assert_eq!(w.externals[0].refresh_modes.len(), 3);
+    assert_eq!(w.externals[0].orientation, Some(Orientation::Rotate270));
+    assert_eq!(
+        w.externals[0].current_mode_id.as_deref(),
+        Some("2560x1440@60.000Hz")
+    );
+}
+
+#[test]
+fn backlight_panel_matching_rejects_unlinked_ambiguity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bl = tmp.path().join("backlight");
+    let drm = tmp.path().join("drm");
+    fs::create_dir_all(drm.join("card1-eDP-1")).unwrap();
+    fs::create_dir_all(bl.join("amdgpu_bl1")).unwrap();
+    fs::create_dir_all(bl.join("nvidia_wmi_ec_backlight")).unwrap();
+
+    for (name, val) in [
+        ("type", "firmware"),
+        ("max_brightness", "255"),
+        ("brightness", "128"),
+    ] {
+        fs::write(bl.join("amdgpu_bl1").join(name), val).unwrap();
+        fs::write(bl.join("nvidia_wmi_ec_backlight").join(name), val).unwrap();
+    }
+    std::os::unix::fs::symlink(drm.join("card1-eDP-1"), bl.join("amdgpu_bl1/device")).unwrap();
+
+    let resolved = discover_backlight_for_in(&bl, &drm, Some("eDP-1")).unwrap();
+    assert_eq!(resolved.dir_name, "amdgpu_bl1");
+    assert_eq!(resolved.matched_connector.as_deref(), Some("eDP-1"));
+
+    // Without panel connector context, two equally ranked firmware backlights fail explicitly.
+    let err = discover_backlight_for_in(&bl, &drm, None).unwrap_err();
+    assert!(err.contains("Ambiguous"));
 }

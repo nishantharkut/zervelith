@@ -5,8 +5,8 @@ use serde_json::Value;
 use zbus::{Error, Result};
 
 use super::topology::{
-    compute_refresh_tiers, format_display_name, is_builtin_connector_name, Orientation,
-    TopologyBackend, TopologyMode, TopologyMonitor, TopologySnapshot,
+    compute_refresh_tiers, format_display_name, is_builtin_connector_name, DisplayApplyStatus,
+    Orientation, TopologyBackend, TopologyMode, TopologyMonitor, TopologySnapshot,
 };
 
 /// KDE Plasma (`kscreen-doctor -j`) display discovery, refresh rate, and rotation backend.
@@ -58,27 +58,58 @@ impl TopologyBackend for KScreenBackend {
         connector: Option<&str>,
         builtin: bool,
         selected_hz: i32,
-    ) -> Result<()> {
+    ) -> Result<DisplayApplyStatus> {
         let snap = self.snapshot()?;
         let target = select_target(&snap, connector, builtin)?;
         let mode = target
             .refresh_modes
             .iter()
             .find(|m| m.refresh_hz.round() as i32 == selected_hz)
-            .ok_or_else(|| Error::Failure("Requested refresh rate unavailable in KScreen".into()))?;
+            .ok_or_else(|| {
+                Error::Failure("Requested refresh rate unavailable in KScreen".into())
+            })?;
+        self.set_mode_by_id(Some(&target.connector), builtin, &mode.id)
+    }
+
+    fn set_mode_by_id(
+        &self,
+        connector: Option<&str>,
+        builtin: bool,
+        mode_id: &str,
+    ) -> Result<DisplayApplyStatus> {
+        let snap = self.snapshot()?;
+        let target = select_target(&snap, connector, builtin)?;
+        let mode = target
+            .refresh_modes
+            .iter()
+            .find(|m| m.id == mode_id)
+            .ok_or_else(|| Error::Failure("Requested mode ID unavailable in KScreen".into()))?;
         let arg = format!("output.{}.mode.{}", target.connector, mode.id);
         let status = Command::new("kscreen-doctor")
             .arg(&arg)
             .status()
             .map_err(|e| Error::Failure(format!("kscreen-doctor failed: {e}")))?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(Error::Failure("kscreen-doctor rejected mode change".into()))
+        if !status.success() {
+            return Err(Error::Failure("kscreen-doctor rejected mode change".into()));
         }
+        let updated = self.snapshot()?;
+        if select_target(&updated, Some(&target.connector), builtin)?
+            .current_mode_id
+            .as_deref()
+            != Some(mode_id)
+        {
+            return Err(Error::Failure(
+                "KScreen display mode could not be verified".into(),
+            ));
+        }
+        Ok(DisplayApplyStatus::Applied)
     }
 
-    fn set_orientation(&self, connector: Option<&str>, orientation: Orientation) -> Result<()> {
+    fn set_orientation(
+        &self,
+        connector: Option<&str>,
+        orientation: Orientation,
+    ) -> Result<DisplayApplyStatus> {
         let snap = self.snapshot()?;
         let target = match connector {
             Some(c) => select_target(&snap, Some(c), false)?,
@@ -99,11 +130,17 @@ impl TopologyBackend for KScreenBackend {
             .arg(&arg)
             .status()
             .map_err(|e| Error::Failure(format!("kscreen-doctor rotation failed: {e}")))?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(Error::Failure("kscreen-doctor rejected rotation".into()))
+        if !status.success() {
+            return Err(Error::Failure("kscreen-doctor rejected rotation".into()));
         }
+        let updated = self.snapshot()?;
+        if select_target(&updated, Some(&target.connector), false)?.orientation != Some(orientation)
+        {
+            return Err(Error::Failure(
+                "KScreen display rotation could not be verified".into(),
+            ));
+        }
+        Ok(DisplayApplyStatus::Applied)
     }
 }
 
@@ -133,9 +170,11 @@ pub fn parse_kscreen_json(json_str: &str) -> Result<TopologySnapshot> {
         };
         let is_builtin = is_builtin_connector_name(connector)
             || out.get("type").and_then(|v| v.as_i64()) == Some(14);
-        let current_mode_id = out
-            .get("currentModeId")
-            .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_i64().map(|n| n.to_string())));
+        let current_mode_id = out.get("currentModeId").and_then(|v| {
+            v.as_str()
+                .map(str::to_string)
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+        });
 
         let mut all_modes = Vec::new();
         let mut active_w = 0i32;
@@ -144,10 +183,11 @@ pub fn parse_kscreen_json(json_str: &str) -> Result<TopologySnapshot> {
 
         if let Some(modes) = out.get("modes").and_then(|v| v.as_array()) {
             for mode in modes {
-                let Some(id) = mode
-                    .get("id")
-                    .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_i64().map(|n| n.to_string())))
-                else {
+                let Some(id) = mode.get("id").and_then(|v| {
+                    v.as_str()
+                        .map(str::to_string)
+                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                }) else {
                     continue;
                 };
                 let w = mode
@@ -180,6 +220,16 @@ pub fn parse_kscreen_json(json_str: &str) -> Result<TopologySnapshot> {
             }
         }
 
+        let orientation = out
+            .get("rotation")
+            .and_then(|v| v.as_i64())
+            .and_then(|r| match r {
+                1 => Some(Orientation::Normal),
+                2 => Some(Orientation::Rotate90),
+                4 => Some(Orientation::Rotate180),
+                8 => Some(Orientation::Rotate270),
+                _ => None,
+            });
         let (low_hz, mid_hz, high_hz, refresh_modes) =
             compute_refresh_tiers(all_modes, active_w, active_h);
         let display_name = format_display_name(connector, None, "", "", is_builtin);
@@ -189,6 +239,8 @@ pub fn parse_kscreen_json(json_str: &str) -> Result<TopologySnapshot> {
             display_name,
             is_builtin,
             hint: MonitorHint::default(),
+            orientation,
+            mirror_group: Vec::new(),
             current_hz: active_hz,
             low_hz,
             mid_hz,
