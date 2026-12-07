@@ -362,7 +362,7 @@ export component FanCurveEditor inherits VerticalLayout {
                     clicked => { root.point_nudged(-1, 0); }
                 }
                 temp_input := LineEdit {
-                    width: 56px;
+                    width: 72px;
                     text: root.point_temp;
                     enabled: root.editable && !root.busy;
                     accessible-label: "Selected point temperature in degrees Celsius";
@@ -392,7 +392,7 @@ export component FanCurveEditor inherits VerticalLayout {
                     clicked => { root.point_nudged(0, -1); }
                 }
                 pwm_input := LineEdit {
-                    width: 56px;
+                    width: 72px;
                     text: root.point_pwm;
                     enabled: root.editable && !root.busy;
                     accessible-label: "Selected point fan duty in percent";

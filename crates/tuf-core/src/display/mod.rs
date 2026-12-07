@@ -17,29 +17,34 @@ use std::time::Duration;
 
 use ddcci_linux::{
     diagnose_connector_in, drm_bus_for_connector, drm_card_for_connector, drm_edid_for_connector,
-    has_ddcutil, parse_mccs_capabilities, DdcError, DdcTransport, DdcutilCliTransport,
-    EdidSummary, LinuxI2cTransport, MccsMonitor, MonitorHint, RgbBatchOutcome,
-    VCP_AUDIO_MUTE, VCP_AUDIO_VOLUME, VCP_COLOR_PRESET, VCP_CONTRAST, VCP_GAIN_B, VCP_GAIN_G,
-    VCP_GAIN_R, VCP_INPUT_SOURCE, VCP_POWER_MODE, VCP_SCALING_MODE,
+    has_ddcutil, parse_mccs_capabilities, DdcError, DdcTransport, DdcutilCliTransport, EdidSummary,
+    LinuxI2cTransport, MccsMonitor, MonitorHint, RgbBatchOutcome, VCP_AUDIO_MUTE, VCP_AUDIO_VOLUME,
+    VCP_COLOR_PRESET, VCP_CONTRAST, VCP_GAIN_B, VCP_GAIN_G, VCP_GAIN_R, VCP_INPUT_SOURCE,
+    VCP_POWER_MODE, VCP_SCALING_MODE,
 };
 use zbus::blocking::{connection::Builder, Connection};
 use zbus::{Error, Result};
 
-use audio::{read_os_audio_volume, set_os_audio_mute, set_os_audio_volume, SAFE_UNMUTE_FLOOR_PERCENT};
-use backlight::{discover_backlight, set_backlight_via_logind};
+use audio::{
+    read_os_audio_volume, set_os_audio_mute, set_os_audio_volume, SAFE_UNMUTE_FLOOR_PERCENT,
+};
+use backlight::{discover_backlight_for, set_backlight_via_logind};
 use drm_fallback::DrmFallbackBackend;
 use kscreen::KScreenBackend;
 use mutter::MutterBackend;
-use topology::{Orientation, TopologyBackend, TopologySnapshot};
+use topology::{DisplayApplyStatus, Orientation, TopologyBackend, TopologySnapshot};
 use wlroots::WlrootsBackend;
 use x11::XrandrBackend;
 
 pub use ddcci_linux::{
     DdcAccessStatus, EdidSummary as DisplayEdidSummary, MonitorCapabilities,
-    MonitorHint as DisplayMonitorHint, RgbBatchOutcome as DisplayRgbBatchOutcome,
-    RgbChannel, RgbChannel as DisplayRgbChannel,
+    MonitorHint as DisplayMonitorHint, RgbBatchOutcome as DisplayRgbBatchOutcome, RgbChannel,
+    RgbChannel as DisplayRgbChannel,
 };
-pub use topology::{Orientation as DisplayOrientation, TopologyMode, TopologyMonitor};
+pub use topology::{
+    DisplayApplyStatus as TopologyApplyStatus, Orientation as DisplayOrientation, TopologyMode,
+    TopologyMonitor,
+};
 
 /// Verified physical monitor identity pinning display actions across reconnects and swaps.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
@@ -177,7 +182,12 @@ pub struct DisplaySnapshot {
     pub builtin_available: bool,
     pub builtin_name: Option<String>,
     pub builtin_brightness: Option<i32>,
+    pub builtin_brightness_actual: Option<i32>,
+    pub builtin_brightness_note: Option<String>,
+    pub builtin_mirror_group: Vec<String>,
     pub builtin_refresh: Option<(i32, i32, i32)>,
+    pub builtin_current_mode_id: Option<String>,
+    pub builtin_available_modes: Vec<TopologyMode>,
     pub external_available: bool,
     pub external_name: Option<String>,
     pub external_ddc_available: bool,
@@ -194,7 +204,7 @@ pub struct DisplaySnapshot {
     pub external_displays: Vec<ExternalDisplaySnapshot>,
 }
 
-#[derive(Default, Debug, Clone, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, PartialEq)]
 pub struct ExternalDisplaySnapshot {
     pub id: String,
     pub drm_device: Option<String>,
@@ -219,6 +229,10 @@ pub struct ExternalDisplaySnapshot {
     pub scaling_mode: Option<u16>,
     pub refresh: Option<(i32, i32, i32)>,
     pub refresh_mid: Option<i32>,
+    pub orientation: Option<Orientation>,
+    pub current_mode_id: Option<String>,
+    pub available_modes: Vec<TopologyMode>,
+    pub mirror_group: Vec<String>,
     pub capabilities: Option<MonitorCapabilities>,
 }
 
@@ -318,21 +332,53 @@ impl DisplayClient {
             ..Default::default()
         };
 
+        let builtin_conn = topo.builtin.as_ref().map(|b| b.connector.as_str());
         let mut builtin_name = topo.builtin.as_ref().map(|b| b.display_name.clone());
-        let mut builtin_brightness = MutterBackend(&self.conn).read_builtin_brightness();
-        if builtin_brightness.is_none() {
-            if let Some(bl) = discover_backlight() {
-                builtin_brightness = Some(bl.percent());
-                if builtin_name.is_none() {
-                    builtin_name = Some("Laptop Display".into());
+        let mut builtin_brightness = None;
+        let mut builtin_brightness_actual = None;
+        let mut builtin_brightness_note = None;
+
+        if let Some(panel) = MutterBackend(&self.conn).read_backlight_panel() {
+            builtin_brightness = Some(panel.percent);
+            if let Ok(bl) = discover_backlight_for(Some(&panel.connector)) {
+                builtin_brightness_actual = bl.actual_percent();
+                if (bl.percent() - panel.percent).abs() > 1 {
+                    builtin_brightness_note = Some(format!(
+                        "Desktop request: {}%. Kernel request: {}%. Hardware output: {}.",
+                        panel.percent,
+                        bl.percent(),
+                        bl.actual_percent()
+                            .map_or_else(|| "unavailable".into(), |value| format!("{value}%"))
+                    ));
+                }
+            }
+        } else {
+            match discover_backlight_for(builtin_conn) {
+                Ok(bl) => {
+                    builtin_brightness = Some(bl.percent());
+                    builtin_brightness_actual = bl.actual_percent();
+                    if builtin_name.is_none() {
+                        builtin_name = Some("Laptop Display".into());
+                    }
+                }
+                Err(reason) => {
+                    if topo.builtin.is_some() {
+                        builtin_brightness_note = Some(reason);
+                    }
                 }
             }
         }
+
         if topo.builtin.is_some() || builtin_brightness.is_some() {
             out.builtin_available = true;
             out.builtin_name = builtin_name.or_else(|| Some("Laptop Display".into()));
             out.builtin_brightness = builtin_brightness;
+            out.builtin_brightness_actual = builtin_brightness_actual;
+            out.builtin_brightness_note = builtin_brightness_note;
             if let Some(b) = &topo.builtin {
+                out.builtin_mirror_group = b.mirror_group.clone();
+                out.builtin_current_mode_id = b.current_mode_id.clone();
+                out.builtin_available_modes = b.refresh_modes.clone();
                 if let (Some(c), Some(l), Some(h)) = (b.current_hz, b.low_hz, b.high_hz) {
                     out.builtin_refresh = Some((c, l, h));
                 }
@@ -357,7 +403,7 @@ impl DisplayClient {
         let mut external_displays: Vec<ExternalDisplaySnapshot> = topo
             .externals
             .iter()
-            .zip(revisions.into_iter())
+            .zip(revisions)
             .map(|(ext, revision)| ExternalDisplaySnapshot {
                 id: ext.connector.clone(),
                 drm_device: ext.drm_device.clone(),
@@ -373,6 +419,10 @@ impl DisplayClient {
                     _ => None,
                 },
                 refresh_mid: ext.mid_hz,
+                orientation: ext.orientation,
+                current_mode_id: ext.current_mode_id.clone(),
+                available_modes: ext.refresh_modes.clone(),
+                mirror_group: ext.mirror_group.clone(),
                 ..Default::default()
             })
             .collect();
@@ -502,32 +552,81 @@ impl DisplayClient {
         Ok(out)
     }
 
-    pub fn set_builtin_brightness(&self, percent: i32) -> Result<()> {
+    fn resolve_builtin_brightness_target(&self) -> Result<BuiltinBrightnessTarget> {
+        let active_conn = self
+            .discover_topology()
+            .ok()
+            .and_then(|t| t.builtin.map(|b| b.connector));
+        if let Some(panel) = MutterBackend(&self.conn).read_backlight_panel() {
+            return Ok(BuiltinBrightnessTarget::Mutter {
+                connector: panel.connector,
+                requested_percent: panel.percent,
+            });
+        }
+        let bl = discover_backlight_for(active_conn.as_deref()).map_err(Error::Failure)?;
+        Ok(BuiltinBrightnessTarget::Logind {
+            dir_name: bl.dir_name.clone(),
+            requested_percent: bl.percent(),
+            connector: active_conn.or(bl.matched_connector),
+        })
+    }
+
+    fn write_builtin_brightness_target(
+        &self,
+        resolved: &BuiltinBrightnessTarget,
+        percent: i32,
+    ) -> Result<()> {
         if !(5..=100).contains(&percent) {
             return Err(Error::Failure(
                 "Laptop brightness must be between 5% and 100%".into(),
             ));
         }
-        let mutter = MutterBackend(&self.conn);
-        if mutter.read_builtin_brightness().is_some() {
-            return mutter.set_builtin_brightness(percent);
+        match resolved {
+            BuiltinBrightnessTarget::Mutter { connector, .. } => {
+                MutterBackend(&self.conn).set_builtin_brightness_for_connector(connector, percent)
+            }
+            BuiltinBrightnessTarget::Logind {
+                dir_name,
+                connector,
+                ..
+            } => {
+                let revalidated =
+                    discover_backlight_for(connector.as_deref()).map_err(Error::Failure)?;
+                if revalidated.dir_name != *dir_name {
+                    return Err(Error::Failure(format!(
+                        "Laptop backlight device changed from '{}' to '{}' before write",
+                        dir_name, revalidated.dir_name
+                    )));
+                }
+                let raw = revalidated.raw_for_percent(percent);
+                if raw != revalidated.current_brightness {
+                    set_backlight_via_logind(&revalidated.dir_name, raw)?;
+                    let observed = discover_backlight_for(connector.as_deref()).ok();
+                    if !observed.is_some_and(|device| {
+                        device.dir_name == *dir_name && device.current_brightness == raw
+                    }) {
+                        return Err(Error::Failure(
+                            "Laptop backlight write could not be verified in sysfs".into(),
+                        ));
+                    }
+                }
+                Ok(())
+            }
         }
-        let bl = discover_backlight()
-            .ok_or_else(|| Error::Failure("No laptop backlight device found".into()))?;
-        let raw = bl.raw_for_percent(percent);
-        if raw != bl.current_brightness {
-            set_backlight_via_logind(&bl.dir_name, raw)?;
-        }
-        Ok(())
+    }
+
+    pub fn set_builtin_brightness(&self, percent: i32) -> Result<()> {
+        let resolved = self.resolve_builtin_brightness_target()?;
+        self.write_builtin_brightness_target(&resolved, percent)
     }
 
     pub fn step_builtin_brightness(&self, delta: i32) -> Result<i32> {
-        let current = MutterBackend(&self.conn)
-            .read_builtin_brightness()
-            .or_else(|| discover_backlight().map(|b| b.percent()))
-            .ok_or_else(|| Error::Failure("Built-in laptop brightness is unavailable".into()))?;
-        let target = (current.saturating_add(delta)).clamp(5, 100);
-        self.set_builtin_brightness(target)?;
+        let resolved = self.resolve_builtin_brightness_target()?;
+        let target = resolved
+            .requested_percent()
+            .saturating_add(delta)
+            .clamp(5, 100);
+        self.write_builtin_brightness_target(&resolved, target)?;
         Ok(target)
     }
 
@@ -536,16 +635,16 @@ impl DisplayClient {
         self.set_external_brightness_targeted(&target, percent)
     }
 
-    pub fn set_external_brightness_for(
-        &self,
-        connector: Option<&str>,
-        percent: i32,
-    ) -> Result<()> {
+    pub fn set_external_brightness_for(&self, connector: Option<&str>, percent: i32) -> Result<()> {
         let target = self.resolve_display_target(connector)?;
         self.set_external_brightness_targeted(&target, percent)
     }
 
-    pub fn set_external_brightness_targeted(&self, target: &DisplayTarget, percent: i32) -> Result<()> {
+    pub fn set_external_brightness_targeted(
+        &self,
+        target: &DisplayTarget,
+        percent: i32,
+    ) -> Result<()> {
         if !(0..=100).contains(&percent) {
             return Err(Error::Failure(
                 "Monitor brightness must be between 0% and 100%".into(),
@@ -560,11 +659,7 @@ impl DisplayClient {
         self.step_external_brightness_for(None, delta)
     }
 
-    pub fn step_external_brightness_for(
-        &self,
-        connector: Option<&str>,
-        delta: i32,
-    ) -> Result<i32> {
+    pub fn step_external_brightness_for(&self, connector: Option<&str>, delta: i32) -> Result<i32> {
         let target = self.resolve_display_target(connector)?;
         let (_, _, hw) = self.step_external_brightness_with_floor(&target, delta, 0)?;
         Ok(hw)
@@ -584,7 +679,9 @@ impl DisplayClient {
             .map_err(|e| Error::Failure(e.to_string()))?;
         let floor = min_floor.clamp(0, 80);
         let current_ui = ddc_to_ui_brightness_core(current_hw, floor);
-        let next_ui = current_ui.saturating_add(delta.clamp(-100, 100)).clamp(0, 100);
+        let next_ui = current_ui
+            .saturating_add(delta.clamp(-100, 100))
+            .clamp(0, 100);
         let next_hw = ui_to_ddc_brightness_core(next_ui, floor);
         mon.set_scaled_percent(op, next_hw, true)
             .map_err(|e| Error::Failure(e.to_string()))?;
@@ -632,8 +729,8 @@ impl DisplayClient {
         let target = self.resolve_display_target(None)?;
         let (mut mon, caps) = self.open_verified_target(&target)?;
         if let Some(c) = caps.as_ref().filter(|c| !c.partial_or_missing_caps) {
-            if !c.supports_discrete_value(VCP_COLOR_PRESET, primary_vcp)
-                && !(preset_ui == 0 && c.supports_discrete_value(VCP_COLOR_PRESET, 0x05))
+            if !(c.supports_discrete_value(VCP_COLOR_PRESET, primary_vcp)
+                || preset_ui == 0 && c.supports_discrete_value(VCP_COLOR_PRESET, 0x05))
             {
                 return Err(Error::Failure(
                     "Selected color preset is not advertised by this monitor".into(),
@@ -652,16 +749,16 @@ impl DisplayClient {
         Ok(())
     }
 
-    pub fn set_color_preset_raw_for(
-        &self,
-        connector: Option<&str>,
-        vcp_val: u16,
-    ) -> Result<()> {
+    pub fn set_color_preset_raw_for(&self, connector: Option<&str>, vcp_val: u16) -> Result<()> {
         let target = self.resolve_display_target(connector)?;
         self.set_color_preset_raw_targeted(&target, vcp_val)
     }
 
-    pub fn set_color_preset_raw_targeted(&self, target: &DisplayTarget, vcp_val: u16) -> Result<()> {
+    pub fn set_color_preset_raw_targeted(
+        &self,
+        target: &DisplayTarget,
+        vcp_val: u16,
+    ) -> Result<()> {
         let (mut mon, caps) = self.open_verified_target(target)?;
         if let Some(c) = caps.as_ref().filter(|c| !c.partial_or_missing_caps) {
             if !c.supports_discrete_value(VCP_COLOR_PRESET, vcp_val) {
@@ -722,13 +819,7 @@ impl DisplayClient {
         self.set_rgb_gain_for(None, r, g, b)
     }
 
-    pub fn set_rgb_gain_for(
-        &self,
-        connector: Option<&str>,
-        r: i32,
-        g: i32,
-        b: i32,
-    ) -> Result<()> {
+    pub fn set_rgb_gain_for(&self, connector: Option<&str>, r: i32, g: i32, b: i32) -> Result<()> {
         let target = self.resolve_display_target(connector)?;
         let _ = self.set_rgb_gains_targeted(&target, Some(r), Some(g), Some(b))?;
         Ok(())
@@ -787,7 +878,11 @@ impl DisplayClient {
                 )));
             }
         }
-        let key = mon.transport().edid().cloned().or_else(|| target.edid.clone());
+        let key = mon
+            .transport()
+            .edid()
+            .cloned()
+            .or_else(|| target.edid.clone());
         match mon.set_volume(clamped) {
             Ok(()) => {
                 if let Some(k) = key {
@@ -818,7 +913,11 @@ impl DisplayClient {
                 )));
             }
         }
-        let key = mon.transport().edid().cloned().or_else(|| target.edid.clone());
+        let key = mon
+            .transport()
+            .edid()
+            .cloned()
+            .or_else(|| target.edid.clone());
         if !muted {
             if let Ok(cur) = mon.get_scaled_percent(VCP_AUDIO_VOLUME) {
                 if cur == 0 {
@@ -856,12 +955,7 @@ impl DisplayClient {
 
     pub fn set_volume(&self, percent: i32) -> Result<()> {
         if let Ok(target) = self.resolve_display_target(None) {
-            if target
-                .edid
-                .as_ref()
-                .and_then(ddc_audio_known_supported_for)
-                == Some(true)
-            {
+            if target.edid.as_ref().and_then(ddc_audio_known_supported_for) == Some(true) {
                 return self.set_monitor_volume_targeted(&target, percent);
             }
         }
@@ -870,12 +964,7 @@ impl DisplayClient {
 
     pub fn set_mute(&self, muted: bool) -> Result<()> {
         if let Ok(target) = self.resolve_display_target(None) {
-            if target
-                .edid
-                .as_ref()
-                .and_then(ddc_audio_known_supported_for)
-                == Some(true)
-            {
+            if target.edid.as_ref().and_then(ddc_audio_known_supported_for) == Some(true) {
                 return self.set_monitor_mute_targeted(&target, muted);
             }
         }
@@ -917,18 +1006,33 @@ impl DisplayClient {
         }
     }
 
-    pub fn set_orientation(&self, orient_id: i32) -> Result<()> {
+    pub fn set_orientation(&self, orient_id: i32) -> Result<DisplayApplyStatus> {
         self.set_orientation_for(None, orient_id)
     }
 
-    pub fn set_orientation_for(&self, connector: Option<&str>, orient_id: i32) -> Result<()> {
+    pub fn set_orientation_for(
+        &self,
+        connector: Option<&str>,
+        orient_id: i32,
+    ) -> Result<DisplayApplyStatus> {
         let orient = Orientation::from_id(orient_id)
             .ok_or_else(|| Error::Failure("Invalid display orientation".into()))?;
-        self.topology_backend()
-            .set_orientation(connector, orient)
+        self.topology_backend().set_orientation(connector, orient)
     }
 
-    pub fn set_refresh_rate(&self, selected: i32) -> Result<()> {
+    pub fn set_orientation_targeted(
+        &self,
+        target: &DisplayTarget,
+        orient_id: i32,
+    ) -> Result<DisplayApplyStatus> {
+        let orient = Orientation::from_id(orient_id)
+            .ok_or_else(|| Error::Failure("Invalid display orientation".into()))?;
+        let backend = self.topology_backend();
+        self.verify_topology_target(backend.as_ref(), target)?;
+        backend.set_orientation(Some(&target.connector), orient)
+    }
+
+    pub fn set_refresh_rate(&self, selected: i32) -> Result<DisplayApplyStatus> {
         self.set_refresh_rate_target(false, selected)
     }
 
@@ -936,14 +1040,51 @@ impl DisplayClient {
         &self,
         connector: Option<&str>,
         selected: i32,
-    ) -> Result<()> {
+    ) -> Result<DisplayApplyStatus> {
         self.topology_backend()
             .set_refresh_rate(connector, false, selected)
     }
 
-    pub fn set_refresh_rate_target(&self, builtin: bool, selected: i32) -> Result<()> {
+    pub fn set_external_refresh_rate_targeted(
+        &self,
+        target: &DisplayTarget,
+        selected: i32,
+    ) -> Result<DisplayApplyStatus> {
+        let backend = self.topology_backend();
+        self.verify_topology_target(backend.as_ref(), target)?;
+        backend.set_refresh_rate(Some(&target.connector), false, selected)
+    }
+
+    pub fn set_external_mode_by_id_for(
+        &self,
+        connector: Option<&str>,
+        mode_id: &str,
+    ) -> Result<DisplayApplyStatus> {
+        self.topology_backend()
+            .set_mode_by_id(connector, false, mode_id)
+    }
+
+    pub fn set_external_mode_targeted(
+        &self,
+        target: &DisplayTarget,
+        mode_id: &str,
+    ) -> Result<DisplayApplyStatus> {
+        let backend = self.topology_backend();
+        self.verify_topology_target(backend.as_ref(), target)?;
+        backend.set_mode_by_id(Some(&target.connector), false, mode_id)
+    }
+
+    pub fn set_refresh_rate_target(
+        &self,
+        builtin: bool,
+        selected: i32,
+    ) -> Result<DisplayApplyStatus> {
         self.topology_backend()
             .set_refresh_rate(None, builtin, selected)
+    }
+
+    pub fn set_builtin_mode_by_id(&self, mode_id: &str) -> Result<DisplayApplyStatus> {
+        self.topology_backend().set_mode_by_id(None, true, mode_id)
     }
 
     pub fn is_mutter_available(&self) -> bool {
@@ -968,7 +1109,11 @@ impl DisplayClient {
     }
 
     fn discover_topology(&self) -> Result<TopologySnapshot> {
-        let mut topo = self.topology_backend().snapshot()?;
+        Self::read_topology(self.topology_backend().as_ref())
+    }
+
+    fn read_topology(backend: &dyn TopologyBackend) -> Result<TopologySnapshot> {
+        let mut topo = backend.snapshot()?;
         for mon in &mut topo.externals {
             if mon.drm_device.is_none() {
                 mon.drm_device = drm_card_for_connector(&mon.connector);
@@ -978,6 +1123,20 @@ impl DisplayClient {
             }
         }
         Ok(topo)
+    }
+
+    fn verify_topology_target(
+        &self,
+        backend: &dyn TopologyBackend,
+        target: &DisplayTarget,
+    ) -> Result<()> {
+        let topo = Self::read_topology(backend)?;
+        let revisions = self
+            .attachments
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sync_externals(&topo);
+        verify_target_against_topology(&topo, &revisions, target)
     }
 
     pub fn resolve_display_target(&self, connector: Option<&str>) -> Result<DisplayTarget> {
@@ -1003,9 +1162,9 @@ impl DisplayClient {
                 edid: non_empty_edid_from_hint(&ext.hint),
             });
         }
-        let ext = topo.primary_external().ok_or_else(|| {
-            Error::Failure("No connected external monitor found".into())
-        })?;
+        let ext = topo
+            .primary_external()
+            .ok_or_else(|| Error::Failure("No connected external monitor found".into()))?;
         Ok(DisplayTarget {
             connector: ext.connector.clone(),
             drm_device: ext.drm_device.clone(),
@@ -1018,12 +1177,7 @@ impl DisplayClient {
         &self,
         target: &DisplayTarget,
     ) -> Result<(MccsMonitor<AnyTransport>, Option<MonitorCapabilities>)> {
-        let topo = self.discover_topology()?;
-        let revisions = {
-            let mut tracker = self.attachments.lock().unwrap_or_else(|e| e.into_inner());
-            tracker.sync_externals(&topo)
-        };
-        verify_target_against_topology(&topo, &revisions, target)?;
+        self.verify_topology_target(self.topology_backend().as_ref(), target)?;
 
         let hint = target.hint();
         let (mon, _) = self
@@ -1096,9 +1250,10 @@ impl DisplayClient {
                     ) =>
             {
                 let cli = if let Some(conn) = connector {
-                    match DdcutilCliTransport::from_drm_connector_in(
+                    match DdcutilCliTransport::from_drm_target_in(
                         Path::new("/sys/class/drm"),
                         conn,
+                        drm_device,
                         hint,
                     ) {
                         Ok(c) => c,
@@ -1302,6 +1457,31 @@ fn set_cached_ddc_audio_for(edid: &EdidSummary, supported: bool) {
             *existing = supported;
         } else {
             g.push((edid.clone(), supported));
+        }
+    }
+}
+
+enum BuiltinBrightnessTarget {
+    Mutter {
+        connector: String,
+        requested_percent: i32,
+    },
+    Logind {
+        dir_name: String,
+        requested_percent: i32,
+        connector: Option<String>,
+    },
+}
+
+impl BuiltinBrightnessTarget {
+    fn requested_percent(&self) -> i32 {
+        match self {
+            Self::Mutter {
+                requested_percent, ..
+            }
+            | Self::Logind {
+                requested_percent, ..
+            } => *requested_percent,
         }
     }
 }

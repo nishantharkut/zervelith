@@ -29,6 +29,13 @@ pub struct TopologyMode {
     pub refresh_hz: f64,
 }
 
+/// Outcome of applying a compositor topology or refresh/orientation change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DisplayApplyStatus {
+    Applied,
+    PendingConfirmation { detail: String },
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TopologyMonitor {
     pub connector: String,
@@ -36,6 +43,8 @@ pub struct TopologyMonitor {
     pub display_name: String,
     pub is_builtin: bool,
     pub hint: MonitorHint,
+    pub orientation: Option<Orientation>,
+    pub mirror_group: Vec<String>,
     pub current_hz: Option<i32>,
     pub low_hz: Option<i32>,
     pub mid_hz: Option<i32>,
@@ -65,8 +74,27 @@ impl TopologySnapshot {
 pub trait TopologyBackend {
     fn backend_name(&self) -> &'static str;
     fn snapshot(&self) -> Result<TopologySnapshot>;
-    fn set_refresh_rate(&self, connector: Option<&str>, builtin: bool, selected_hz: i32) -> Result<()>;
-    fn set_orientation(&self, connector: Option<&str>, orientation: Orientation) -> Result<()>;
+    fn set_refresh_rate(
+        &self,
+        connector: Option<&str>,
+        builtin: bool,
+        selected_hz: i32,
+    ) -> Result<DisplayApplyStatus>;
+    fn set_mode_by_id(
+        &self,
+        _connector: Option<&str>,
+        _builtin: bool,
+        _mode_id: &str,
+    ) -> Result<DisplayApplyStatus> {
+        Err(zbus::Error::Failure(
+            "Explicit mode ID selection is unavailable on this backend".into(),
+        ))
+    }
+    fn set_orientation(
+        &self,
+        connector: Option<&str>,
+        orientation: Orientation,
+    ) -> Result<DisplayApplyStatus>;
 }
 
 pub fn is_builtin_connector_name(connector: &str) -> bool {
@@ -74,7 +102,7 @@ pub fn is_builtin_connector_name(connector: &str) -> bool {
     lower.starts_with("edp-") || lower.starts_with("lvds-") || lower == "edp"
 }
 
-/// Computes sorted unique refresh choices at the active `(width, height)` resolution and extracts `(low, mid, high)`.
+/// Computes sorted refresh choices at the active `(width, height)` resolution, retaining distinct backend mode IDs while extracting `(low, mid, high)` tiers.
 pub fn compute_refresh_tiers(
     modes: Vec<TopologyMode>,
     active_width: i32,
@@ -90,18 +118,24 @@ pub fn compute_refresh_tiers(
         })
         .collect();
     matching.sort_by(|a, b| a.refresh_hz.total_cmp(&b.refresh_hz));
-    matching.dedup_by_key(|m| m.refresh_hz.round() as i32);
+    let mut seen_ids = std::collections::HashSet::new();
+    matching.retain(|m| seen_ids.insert(m.id.clone()));
 
-    if matching.len() < 2 {
-        return (None, None, None, Vec::new());
+    let mut rounded: Vec<i32> = matching
+        .iter()
+        .map(|m| m.refresh_hz.round() as i32)
+        .collect();
+    rounded.dedup();
+    if rounded.len() < 2 {
+        return (None, None, None, matching);
     }
-    let low = matching[0].refresh_hz.round() as i32;
-    let high = matching[matching.len() - 1].refresh_hz.round() as i32;
+    let low = rounded[0];
+    let high = rounded[rounded.len() - 1];
     if low == high {
-        return (None, None, None, Vec::new());
+        return (None, None, None, matching);
     }
-    let mid = if matching.len() >= 3 {
-        Some(matching[matching.len() / 2].refresh_hz.round() as i32)
+    let mid = if rounded.len() >= 3 {
+        Some(rounded[rounded.len() / 2])
     } else {
         None
     };

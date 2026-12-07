@@ -4,8 +4,8 @@ use ddcci_linux::{drm_edid_for_connector, MonitorHint};
 use zbus::{Error, Result};
 
 use super::topology::{
-    compute_refresh_tiers, format_display_name, is_builtin_connector_name, Orientation,
-    TopologyBackend, TopologyMode, TopologyMonitor, TopologySnapshot,
+    compute_refresh_tiers, format_display_name, is_builtin_connector_name, DisplayApplyStatus,
+    Orientation, TopologyBackend, TopologyMode, TopologyMonitor, TopologySnapshot,
 };
 
 /// Universal X11 fallback using `xrandr` (i3, XFCE, MATE, Cinnamon).
@@ -53,48 +53,38 @@ impl TopologyBackend for XrandrBackend {
         connector: Option<&str>,
         builtin: bool,
         selected_hz: i32,
-    ) -> Result<()> {
+    ) -> Result<DisplayApplyStatus> {
         let snap = self.snapshot()?;
-        let target = if let Some(conn) = connector {
-            snap.externals
-                .iter()
-                .find(|m| m.connector.eq_ignore_ascii_case(conn))
-                .or_else(|| {
-                    snap.builtin
-                        .as_ref()
-                        .filter(|b| b.connector.eq_ignore_ascii_case(conn))
-                })
-        } else if builtin {
-            snap.builtin.as_ref()
-        } else {
-            snap.externals.first().or(snap.builtin.as_ref())
-        }
-        .ok_or_else(|| Error::Failure("Display target not found in xrandr".into()))?;
-
+        let target = select_x11_target(&snap, connector, builtin)?;
         let mode = target
             .refresh_modes
             .iter()
             .find(|m| m.refresh_hz.round() as i32 == selected_hz)
             .ok_or_else(|| Error::Failure("Requested refresh rate unavailable".into()))?;
-        let status = Command::new("xrandr")
-            .args([
-                "--output",
-                &target.connector,
-                "--mode",
-                &mode.id,
-                "--rate",
-                &format!("{:.2}", mode.refresh_hz),
-            ])
-            .status()
-            .map_err(|e| Error::Failure(e.to_string()))?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(Error::Failure("xrandr failed to set refresh rate".into()))
-        }
+        self.apply_xrandr_mode(&target.connector, mode)
     }
 
-    fn set_orientation(&self, connector: Option<&str>, orientation: Orientation) -> Result<()> {
+    fn set_mode_by_id(
+        &self,
+        connector: Option<&str>,
+        builtin: bool,
+        mode_id: &str,
+    ) -> Result<DisplayApplyStatus> {
+        let snap = self.snapshot()?;
+        let target = select_x11_target(&snap, connector, builtin)?;
+        let mode = target
+            .refresh_modes
+            .iter()
+            .find(|m| m.id == mode_id)
+            .ok_or_else(|| Error::Failure("Requested mode ID unavailable".into()))?;
+        self.apply_xrandr_mode(&target.connector, mode)
+    }
+
+    fn set_orientation(
+        &self,
+        connector: Option<&str>,
+        orientation: Orientation,
+    ) -> Result<DisplayApplyStatus> {
         let snap = self.snapshot()?;
         let target = match connector {
             Some(c) => snap
@@ -120,11 +110,75 @@ impl TopologyBackend for XrandrBackend {
             .args(["--output", &target.connector, "--rotate", rot])
             .status()
             .map_err(|e| Error::Failure(e.to_string()))?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(Error::Failure("xrandr rotation failed".into()))
+        if !status.success() {
+            return Err(Error::Failure("xrandr rotation failed".into()));
         }
+        let updated = self.snapshot()?;
+        if select_x11_target(&updated, Some(&target.connector), false)?.orientation
+            != Some(orientation)
+        {
+            return Err(Error::Failure(
+                "X11 display rotation could not be verified".into(),
+            ));
+        }
+        Ok(DisplayApplyStatus::Applied)
+    }
+}
+
+fn select_x11_target<'a>(
+    snap: &'a TopologySnapshot,
+    connector: Option<&str>,
+    builtin: bool,
+) -> Result<&'a TopologyMonitor> {
+    if let Some(conn) = connector {
+        snap.externals
+            .iter()
+            .find(|m| m.connector.eq_ignore_ascii_case(conn))
+            .or_else(|| {
+                snap.builtin
+                    .as_ref()
+                    .filter(|b| b.connector.eq_ignore_ascii_case(conn))
+            })
+    } else if builtin {
+        snap.builtin.as_ref()
+    } else {
+        snap.externals.first().or(snap.builtin.as_ref())
+    }
+    .ok_or_else(|| Error::Failure("Display target not found in xrandr".into()))
+}
+
+impl XrandrBackend {
+    fn apply_xrandr_mode(
+        &self,
+        connector: &str,
+        mode: &TopologyMode,
+    ) -> Result<DisplayApplyStatus> {
+        let res = format!("{}x{}", mode.width, mode.height);
+        let status = Command::new("xrandr")
+            .args([
+                "--output",
+                connector,
+                "--mode",
+                &res,
+                "--rate",
+                &format!("{:.2}", mode.refresh_hz),
+            ])
+            .status()
+            .map_err(|e| Error::Failure(e.to_string()))?;
+        if !status.success() {
+            return Err(Error::Failure("xrandr failed to set refresh rate".into()));
+        }
+        let updated = self.snapshot()?;
+        if select_x11_target(&updated, Some(connector), false)?
+            .current_mode_id
+            .as_deref()
+            != Some(mode.id.as_str())
+        {
+            return Err(Error::Failure(
+                "X11 display mode could not be verified".into(),
+            ));
+        }
+        Ok(DisplayApplyStatus::Applied)
     }
 }
 
@@ -138,9 +192,11 @@ pub fn parse_xrandr_output(text: &str) -> TopologySnapshot {
 
     struct Pending {
         connector: String,
+        orientation: Option<Orientation>,
         active_w: i32,
         active_h: i32,
         active_hz: Option<i32>,
+        current_mode_id: Option<String>,
         modes: Vec<TopologyMode>,
     }
 
@@ -158,11 +214,13 @@ pub fn parse_xrandr_output(text: &str) -> TopologySnapshot {
             drm_device: None,
             is_builtin,
             hint: MonitorHint::default(),
+            orientation: p.orientation,
+            mirror_group: Vec::new(),
             current_hz: p.active_hz,
             low_hz,
             mid_hz,
             high_hz,
-            current_mode_id: None,
+            current_mode_id: p.current_mode_id,
             current_width: p.active_w,
             current_height: p.active_h,
             refresh_modes,
@@ -182,21 +240,38 @@ pub fn parse_xrandr_output(text: &str) -> TopologySnapshot {
             let mut parts = line.split_whitespace();
             let Some(name) = parts.next() else { continue };
             let Some(state) = parts.next() else { continue };
-            if state == "connected" && line.contains('+') {
+            let has_geometry = line
+                .split_whitespace()
+                .any(|part| part.contains('x') && (part.contains('+') || part.contains('-')));
+            if state == "connected" && has_geometry {
+                let orientation = if line.contains(" left (") {
+                    Some(Orientation::Rotate90)
+                } else if line.contains(" inverted (") {
+                    Some(Orientation::Rotate180)
+                } else if line.contains(" right (") {
+                    Some(Orientation::Rotate270)
+                } else if line.contains(" (normal ") || line.contains(" normal (") {
+                    Some(Orientation::Normal)
+                } else {
+                    None
+                };
                 cur = Some(Pending {
                     connector: name.to_string(),
+                    orientation,
                     active_w: 0,
                     active_h: 0,
                     active_hz: None,
+                    current_mode_id: None,
                     modes: Vec::new(),
                 });
             }
         } else if let Some(ref mut pending) = cur {
             let mut parts = line.split_whitespace();
             let Some(res) = parts.next() else { continue };
-            let Some((w, h)) = res.split_once('x').and_then(|(a, b)| {
-                Some((a.parse::<i32>().ok()?, b.parse::<i32>().ok()?))
-            }) else {
+            let Some((w, h)) = res
+                .split_once('x')
+                .and_then(|(a, b)| Some((a.parse::<i32>().ok()?, b.parse::<i32>().ok()?)))
+            else {
                 continue;
             };
             for tok in parts {
@@ -207,13 +282,15 @@ pub fn parse_xrandr_output(text: &str) -> TopologySnapshot {
                     .collect();
                 if let Ok(hz) = num_str.parse::<f64>() {
                     if hz > 0.0 {
+                        let id = format!("{w}x{h}@{hz:.2}");
                         if is_cur {
                             pending.active_w = w;
                             pending.active_h = h;
                             pending.active_hz = Some(hz.round() as i32);
+                            pending.current_mode_id = Some(id.clone());
                         }
                         pending.modes.push(TopologyMode {
-                            id: res.to_string(),
+                            id,
                             width: w,
                             height: h,
                             refresh_hz: hz,
