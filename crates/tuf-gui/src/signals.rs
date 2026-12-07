@@ -480,10 +480,8 @@ fn run_filtered_listener<'a>(
                             return;
                         }
                         match msg {
-                            Ok(message) if accept(&message) => {
-                                if tx.send(event).is_err() {
-                                    return;
-                                }
+                            Ok(message) if accept(&message) && tx.send(event).is_err() => {
+                                return;
                             }
                             Ok(_) => {}
                             Err(_) => break,

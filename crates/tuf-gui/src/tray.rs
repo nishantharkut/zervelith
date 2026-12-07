@@ -273,8 +273,8 @@ pub fn load_tray_icon() -> Option<ksni::Icon> {
         slint::Image::load_from_svg_data(include_bytes!("../../../assets/tuf-helper.svg")).ok()?;
     let buffer = icon.to_rgba8()?;
     let mut data = Vec::with_capacity(buffer.as_bytes().len());
-    for chunk in buffer.as_bytes().chunks_exact(4) {
-        data.extend_from_slice(&[chunk[3], chunk[0], chunk[1], chunk[2]]);
+    for &[r, g, b, a] in buffer.as_bytes().as_chunks::<4>().0 {
+        data.extend_from_slice(&[a, r, g, b]);
     }
     Some(ksni::Icon {
         width: buffer.width() as i32,
