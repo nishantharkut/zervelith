@@ -7,23 +7,74 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish (optional; defaults to pushed tag ref)"
+        description: "Existing tag to build (leave blank to build the selected ref)"
         required: false
         type: string
+      publish:
+        description: "Publish the verified tag after building"
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  release:
+  build:
     name: Build & Package Release (Ubuntu 22.04)
     runs-on: ubuntu-22.04
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+      tag: ${{ steps.source.outputs.tag }}
+      publish: ${{ steps.source.outputs.publish }}
     steps:
-      - name: Checkout repository
+      - name: Resolve source
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+        run: |
+          tag="$INPUT_TAG"
+          publish=false
+          commit="$GITHUB_SHA"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            tag="${GITHUB_REF#refs/tags/}"
+            publish=true
+          elif [[ "$INPUT_PUBLISH" == true ]]; then
+            if [[ -z "$tag" ]]; then
+              echo "::error::Manual publishing requires an existing release tag"
+              exit 1
+            fi
+            publish=true
+          fi
+
+          if [[ -n "$tag" ]]; then
+            if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::Expected a version tag such as v0.3.0 or v0.3.0-rc.1"
+              exit 1
+            fi
+            commit="$(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$tag" --jq .sha)"
+            if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_SHA" != "$commit" ]]; then
+              # An annotated tag push may identify the tag object itself.
+              tag_object="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq .object.sha)"
+              if [[ "$GITHUB_SHA" != "$tag_object" ]]; then
+                echo "::error::The release tag no longer refers to the pushed revision"
+                exit 1
+              fi
+            fi
+          fi
+
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
+          printf 'commit=%s\ntag=%s\npublish=%s\n' "$commit" "$tag" "$publish" >> "$GITHUB_OUTPUT"
+
+      - name: Check out resolved commit
         uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.source.outputs.commit }}
+          persist-credentials: false
 
       - name: Install system build & packaging dependencies
         run: |
@@ -33,11 +84,25 @@ jobs:
             pkg-config \
             libfontconfig1-dev \
             dbus \
-            appstream \
             desktop-file-utils
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify source and version
+        id: version
+        env:
+          SOURCE_COMMIT: ${{ steps.source.outputs.commit }}
+          RELEASE_TAG: ${{ steps.source.outputs.tag }}
+        run: |
+          [[ "$(git rev-parse HEAD)" == "$SOURCE_COMMIT" ]]
+          version="$(cargo metadata --format-version 1 --no-deps --locked \
+            | jq -er '.packages[] | select(.name == "tuf-gui") | .version')"
+          if [[ -n "$RELEASE_TAG" && "v$version" != "$RELEASE_TAG" ]]; then
+            echo "::error::Release tag $RELEASE_TAG does not match tuf-gui version $version"
+            exit 1
+          fi
+          printf 'app=%s\n' "$version" >> "$GITHUB_OUTPUT"
 
       - name: Install cargo-deb
         uses: taiki-e/install-action@cargo-deb
@@ -46,65 +111,109 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Validate desktop entry
-        # AppStream 1.0 metainfo validation runs in ci.yml (Ubuntu 24.04); Ubuntu 22.04 ships appstream 0.15.
+        # AppStream 1.0 metainfo validation runs in ci.yml (Ubuntu 24.04).
         run: desktop-file-validate packaging/tuf-helper.desktop
 
+      - name: Test workspace
+        run: cargo test --workspace --all-targets --locked
+
       - name: Build release workspace
+        env:
+          TUF_HELPER_BUILD_COMMIT: ${{ steps.source.outputs.commit }}
         run: cargo build --release --workspace --locked
 
       - name: Strip release binary
         run: strip -s target/release/tuf-gui
 
-      - name: Build Debian package
+      - name: Build and verify Debian package
+        env:
+          VERSION: ${{ steps.version.outputs.app }}
         run: |
           mkdir -p dist
-          cargo deb -p tuf-gui --no-build --no-strip -o dist/
-          dpkg-deb --info dist/*.deb
-          dpkg-deb --contents dist/*.deb
+          # Debian sorts a prerelease after the preceding version and before the final version.
+          deb_version="${VERSION/-/\~}-1"
+          cargo deb -p tuf-gui --no-build --no-strip --deb-version "$deb_version" -o dist/
+          packages=(dist/*.deb)
+          [[ "${#packages[@]}" == 1 ]]
+          [[ "$(dpkg-deb -f "${packages[0]}" Version)" == "$deb_version" ]]
+          stage_dir="$(mktemp -d)"
+          trap 'rm -rf -- "$stage_dir"' EXIT
+          dpkg-deb -x "${packages[0]}" "$stage_dir"
+          cmp target/release/tuf-gui "$stage_dir/usr/bin/tuf-gui"
+          desktop="$stage_dir/usr/share/applications/tuf-helper.desktop"
+          desktop-file-validate "$desktop"
+          grep -Fx 'Exec=tuf-gui' "$desktop"
+          dpkg-deb --contents "${packages[0]}"
 
       - name: Package portable tarball
         env:
-          INPUT_TAG: ${{ inputs.tag }}
+          VERSION: ${{ steps.version.outputs.app }}
+          SOURCE_COMMIT: ${{ steps.source.outputs.commit }}
+          RELEASE_TAG: ${{ steps.source.outputs.tag }}
         run: |
-          if [[ -n "$INPUT_TAG" ]]; then
-            VERSION="${INPUT_TAG#v}"
-          elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
-            VERSION="${GITHUB_REF_NAME#v}"
-          else
-            VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
-          fi
-          ARCH="$(uname -m)"
-          STAGE_NAME="tuf-helper-${VERSION}-linux-${ARCH}"
-          STAGE_DIR="$(mktemp -d)"
-          mkdir -p "$STAGE_DIR/$STAGE_NAME" dist
-          install -m 0755 target/release/tuf-gui "$STAGE_DIR/$STAGE_NAME/tuf-gui"
-          install -m 0644 assets/tuf-helper.svg "$STAGE_DIR/$STAGE_NAME/tuf-helper.svg"
-          install -m 0644 packaging/tuf-helper.desktop "$STAGE_DIR/$STAGE_NAME/tuf-helper.desktop"
-          install -m 0644 LICENSE "$STAGE_DIR/$STAGE_NAME/LICENSE"
-          install -m 0644 README.md "$STAGE_DIR/$STAGE_NAME/README.md"
-          tar -C "$STAGE_DIR" -czf "dist/${STAGE_NAME}.tar.gz" "$STAGE_NAME"
-          rm -rf "$STAGE_DIR"
+          stage_name="tuf-helper-${VERSION}-linux-$(uname -m)"
+          stage_dir="$(mktemp -d)"
+          trap 'rm -rf -- "$stage_dir"' EXIT
+          archive="$stage_dir/$stage_name"
+          mkdir "$archive"
+          printf 'Version: %s\nCommit: %s\nTag: %s\n' \
+            "$VERSION" "$SOURCE_COMMIT" "${RELEASE_TAG:-none}" > dist/BUILD-INFO
+          install -m 0755 target/release/tuf-gui "$archive/tuf-gui"
+          install -m 0644 assets/tuf-helper.svg LICENSE README.md dist/BUILD-INFO "$archive/"
+          install -m 0644 packaging/tuf-helper.desktop "$archive/"
+          for asset in 60-ddcci-linux-i2c.rules modules-ddcci.conf; do
+            if [[ -f "packaging/$asset" ]]; then
+              install -m 0644 "packaging/$asset" "$archive/"
+            fi
+          done
+          tar -C "$stage_dir" -czf "dist/$stage_name.tar.gz" "$stage_name"
+          tar -tzf "dist/$stage_name.tar.gz" | grep -Fx "$stage_name/tuf-gui"
 
       - name: Compute SHA256SUMS
+        working-directory: dist
         run: |
-          cd dist
-          sha256sum *.deb *.tar.gz > SHA256SUMS
-          cat SHA256SUMS
+          sha256sum -- *.deb *.tar.gz BUILD-INFO > SHA256SUMS
           sha256sum -c SHA256SUMS
 
       - name: Upload release build artifacts
         uses: actions/upload-artifact@v7
         with:
           name: tuf-helper-release-assets
-          path: dist/*
+          path: dist/
+          if-no-files-found: error
 
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/') || inputs.tag != ''
-        uses: softprops/action-gh-release@v3
+  publish:
+    name: Publish verified release
+    needs: build
+    if: needs.build.outputs.publish == 'true'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download release build artifacts
+        uses: actions/download-artifact@v8
         with:
-          tag_name: ${{ inputs.tag || github.ref_name }}
-          generate_release_notes: true
-          files: |
-            dist/*.deb
-            dist/*.tar.gz
-            dist/SHA256SUMS
+          name: tuf-helper-release-assets
+          path: dist
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_COMMIT: ${{ needs.build.outputs.commit }}
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+        working-directory: dist
+        run: |
+          sha256sum -c SHA256SUMS
+          grep -Fx "Commit: $SOURCE_COMMIT" BUILD-INFO
+          grep -Fx "Tag: $RELEASE_TAG" BUILD-INFO
+          commit="$(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$RELEASE_TAG" --jq .sha)"
+          if [[ "$commit" != "$SOURCE_COMMIT" ]]; then
+            echo "::error::The release tag moved after the build"
+            exit 1
+          fi
+          args=()
+          if [[ "$RELEASE_TAG" == *-* ]]; then
+            args+=(--prerelease)
+          fi
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --generate-notes "${args[@]}" -- *.deb *.tar.gz BUILD-INFO SHA256SUMS

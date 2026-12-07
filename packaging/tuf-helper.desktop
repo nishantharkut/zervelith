@@ -1,11 +1,12 @@
 [Desktop Entry]
 Type=Application
 Name=TUF-Helper
-GenericName=ASUS Laptop & Monitor Control
-Comment=Manage ASUS TUF/ROG power profiles, fans, battery, lighting, and DDC/CI external displays
+GenericName=Display & Hardware Control
+Comment=Control laptop and external DDC/CI displays, power profiles, cooling, and hardware on Linux
 Exec=tuf-gui
 Icon=tuf-helper
 StartupWMClass=tuf-helper
+StartupNotify=true
 Terminal=false
 Categories=Settings;HardwareSettings;
-Keywords=ASUS;TUF;ROG;Battery;Cooling;Fans;Keyboard;Monitor;DDC;Wayland;
+Keywords=Display;Monitor;DDC;Brightness;Refresh;Backlight;Linux;Power;Battery;Cooling;ASUS;TUF;ROG;Wayland;
