@@ -1,5 +1,6 @@
 mod autostart;
 mod controls;
+mod demo;
 mod diagnose;
 mod fan_editor;
 mod hardware;
@@ -894,8 +895,16 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
         }
     });
     let ui = app.as_weak();
+    let sender = queue.clone();
     app.on_autostart_toggled(move |enabled| {
         if let Some(app) = ui.upgrade() {
+            if sender.is_demo_mode() {
+                app.set_autostart_enabled(enabled);
+                app.set_desktop_settings_status(
+                    "Demo mode: login setting previewed (not saved).".into(),
+                );
+                return;
+            }
             match autostart::set_enabled(enabled).and_then(|()| autostart::enabled()) {
                 Ok(actual) if actual == enabled => {
                     app.set_autostart_enabled(actual);
@@ -917,7 +926,11 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
     let sender = queue.clone();
     app.on_theme_preference_changed(move |index| {
         if let (Some(app), Some(preference)) = (ui.upgrade(), ThemePreference::from_index(index)) {
-            update_theme_preference(&app, &sender, preference, controls::save_settings);
+            if sender.is_demo_mode() {
+                update_theme_preference(&app, &sender, preference, |_| Ok(()));
+            } else {
+                update_theme_preference(&app, &sender, preference, controls::save_settings);
+            }
         }
     });
     let ui = app.as_weak();
@@ -1084,6 +1097,7 @@ fn usage_text() -> &'static str {
         "  --set-monitor-input <CODE>           Switch external monitor input source (e.g. 0x11 for HDMI-1)\n",
         "  --list-displays                      List detected internal/external displays and DDC/CI status\n",
         "  --diagnose                           Print privacy-sanitized system and display diagnostics\n",
+        "  --demo                               Launch interactive UI preview with simulated hardware & displays\n",
         "  -h, --help                           Print this help text",
     )
 }
@@ -1142,7 +1156,8 @@ fn try_forward_to_running(cmd: CliCommand) -> Result<bool, Box<dyn std::error::E
         | CliCommand::StepLaptopBrightness(_)
         | CliCommand::SetMonitorInput(_)
         | CliCommand::ListDisplays
-        | CliCommand::Diagnose => Ok(false),
+        | CliCommand::Diagnose
+        | CliCommand::Demo => Ok(false),
     }
 }
 
@@ -1322,10 +1337,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         CliCommand::StepMonitorBrightness(delta) => return run_brightness_shortcut(delta),
         CliCommand::StepLaptopBrightness(delta) => return run_laptop_brightness_shortcut(delta),
         CliCommand::SetMonitorInput(code) => return run_monitor_input_shortcut(code),
-        CliCommand::Open | CliCommand::Minimized | CliCommand::Toggle => {}
+        CliCommand::Open | CliCommand::Minimized | CliCommand::Toggle | CliCommand::Demo => {}
     }
 
-    if try_forward_to_running(cmd)? {
+    let demo_mode = matches!(cmd, CliCommand::Demo);
+    if !demo_mode && try_forward_to_running(cmd)? {
         return Ok(());
     }
 
@@ -1335,72 +1351,105 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let _ = slint::set_xdg_app_id("tuf-helper");
     let app = AppWindow::new()?;
-    let settings = match controls::load_settings() {
-        Ok(settings) => settings,
-        Err(error) => {
-            show_settings_read_error(&app, &error);
-            app.set_status_error(true);
-            app.set_status("Saved preferences are unreadable. Defaults are active.".into());
-            eprintln!("Could not read saved preferences: {error}");
-            controls::AppSettings::default()
+    let settings = if demo_mode {
+        controls::AppSettings {
+            theme: ThemePreference::Dark,
+            ..controls::AppSettings::default()
+        }
+    } else {
+        match controls::load_settings() {
+            Ok(settings) => settings,
+            Err(error) => {
+                show_settings_read_error(&app, &error);
+                app.set_status_error(true);
+                app.set_status("Saved preferences are unreadable. Defaults are active.".into());
+                eprintln!("Could not read saved preferences: {error}");
+                controls::AppSettings::default()
+            }
         }
     };
     app.set_auto_refresh_enabled(settings.auto_refresh);
     app.set_linked_brightness(settings.linked_brightness);
     apply_theme_preference(&app, settings.theme);
-    let queue = HardwareQueue::with_settings(settings);
-    let session = Builder::session()?
-        .method_timeout(CONTROL_DBUS_TIMEOUT)
-        .serve_at(
-            APP_PATH,
-            Activation {
-                ui: app.as_weak(),
-                queue: queue.clone(),
-            },
-        )?
-        .build()?;
-    match session.request_name_with_flags(APP_NAME, RequestNameFlags::DoNotQueue.into()) {
-        Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => {}
-        Ok(RequestNameReply::Exists | RequestNameReply::InQueue) | Err(zbus::Error::NameTaken) => {
-            match cmd {
-                CliCommand::Toggle => {
-                    Proxy::new(&session, APP_NAME, APP_PATH, APP_NAME)?
-                        .call::<_, _, ()>("Toggle", &())?;
+    let queue = if demo_mode {
+        HardwareQueue::new_demo(settings)
+    } else {
+        HardwareQueue::with_settings(settings)
+    };
+    let _session = if demo_mode {
+        None
+    } else {
+        let session = Builder::session()?
+            .method_timeout(CONTROL_DBUS_TIMEOUT)
+            .serve_at(
+                APP_PATH,
+                Activation {
+                    ui: app.as_weak(),
+                    queue: queue.clone(),
+                },
+            )?
+            .build()?;
+        match session.request_name_with_flags(APP_NAME, RequestNameFlags::DoNotQueue.into()) {
+            Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => {}
+            Ok(RequestNameReply::Exists | RequestNameReply::InQueue)
+            | Err(zbus::Error::NameTaken) => {
+                match cmd {
+                    CliCommand::Toggle => {
+                        Proxy::new(&session, APP_NAME, APP_PATH, APP_NAME)?
+                            .call::<_, _, ()>("Toggle", &())?;
+                    }
+                    CliCommand::Open => {
+                        Proxy::new(&session, APP_NAME, APP_PATH, APP_NAME)?
+                            .call::<_, _, ()>("Show", &())?;
+                    }
+                    _ => {}
                 }
-                CliCommand::Open => {
-                    Proxy::new(&session, APP_NAME, APP_PATH, APP_NAME)?
-                        .call::<_, _, ()>("Show", &())?;
-                }
-                _ => {}
+                return Ok(());
             }
-            return Ok(());
+            Err(error) => return Err(error.into()),
         }
-        Err(error) => return Err(error.into()),
-    }
+        Some(session)
+    };
 
-    app.set_model(read_system_model_name().into());
-    match autostart::enabled() {
-        Ok(enabled) => app.set_autostart_enabled(enabled),
-        Err(error) => {
-            app.set_desktop_settings_status(
-                format!("Could not read the login setting: {error}").into(),
-            );
+    let detected_model = read_system_model_name();
+    app.set_model(if demo_mode && detected_model == "Linux System" {
+        "ASUS TUF Gaming A15".into()
+    } else {
+        detected_model.into()
+    });
+    if demo_mode {
+        app.set_autostart_enabled(false);
+        app.set_desktop_settings_status(
+            "Demo mode active: hardware, config, and login writes stay in memory.".into(),
+        );
+    } else {
+        match autostart::enabled() {
+            Ok(enabled) => app.set_autostart_enabled(enabled),
+            Err(error) => {
+                app.set_desktop_settings_status(
+                    format!("Could not read the login setting: {error}").into(),
+                );
+            }
         }
     }
 
     let tray_available = Arc::new(AtomicBool::new(false));
-    let tray = TufTray {
-        ui: app.as_weak(),
-        watcher_online: Arc::new(AtomicBool::new(true)),
-        registered: tray_available.clone(),
-        charge_available: queue.charge_available_flag(),
-        profile_available: queue.profile_available_flag(),
-        icon: load_tray_icon(),
+    let tray_stop = if demo_mode {
+        None
+    } else {
+        let tray = TufTray {
+            ui: app.as_weak(),
+            watcher_online: Arc::new(AtomicBool::new(true)),
+            registered: tray_available.clone(),
+            charge_available: queue.charge_available_flag(),
+            profile_available: queue.profile_available_flag(),
+            icon: load_tray_icon(),
+        };
+        Some(tray::spawn(tray)?)
     };
-    let tray_stop = tray::spawn(tray)?;
     let availability = tray_available.clone();
     app.window().on_close_requested(move || {
-        if !availability.load(Ordering::Relaxed) {
+        if demo_mode || !availability.load(Ordering::Relaxed) {
             let _ = slint::quit_event_loop();
         }
         slint::CloseRequestResponse::HideWindow
@@ -1411,17 +1460,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let ui = app.as_weak();
     let worker_queue = queue.clone();
+    let demo_hint = demo_mode.then(|| Arc::new(telemetry::DemoTelemetryHint::default()));
+    let worker_hint = demo_hint.clone();
     let worker = std::thread::Builder::new()
-        .name("tuf-hardware".into())
-        .spawn(move || hardware::run(worker_queue, ui))?;
+        .name(
+            if demo_mode {
+                "tuf-demo-worker"
+            } else {
+                "tuf-hardware"
+            }
+            .into(),
+        )
+        .spawn(move || {
+            if let Some(hint) = worker_hint {
+                demo::run(worker_queue, ui, hint);
+            } else {
+                hardware::run(worker_queue, ui);
+            }
+        })?;
     wire_controls(&app, &queue);
-    let signal_handle = signals::spawn(queue.clone(), app.as_weak());
+    let signal_handle = (!demo_mode).then(|| signals::spawn(queue.clone(), app.as_weak()));
 
     let (sample_sender, sample_requests) = sync_channel(1);
     let ui = app.as_weak();
     std::thread::Builder::new()
         .name("tuf-sensors".into())
-        .spawn(move || telemetry::run(sample_requests, ui))?;
+        .spawn(move || {
+            if let Some(hint) = demo_hint {
+                telemetry::run_demo(sample_requests, ui, hint);
+            } else {
+                telemetry::run(sample_requests, ui);
+            }
+        })?;
 
     let telemetry = slint::Timer::default();
     let ui = app.as_weak();
@@ -1479,7 +1549,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     app.invoke_refresh_requested();
 
     let result = slint::run_event_loop_until_quit();
-    signal_handle.stop();
+    if let Some(handle) = signal_handle {
+        handle.stop();
+    }
     queue.shutdown();
     let _ = app.hide();
     drop(tray_stop);
