@@ -60,5 +60,5 @@ jobs:
       - name: Validate installer script & packaging metadata
         run: |
           bash -n scripts/install.sh
-          desktop-file-validate packaging/tuf-helper.desktop
-          appstreamcli validate --no-net packaging/io.github.nishantharkut.TufHelper.metainfo.xml
+          desktop-file-validate packaging/zervelith.desktop
+          appstreamcli validate --no-net packaging/io.github.nishantharkut.Zervelith.metainfo.xml

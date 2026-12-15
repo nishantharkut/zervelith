@@ -1,5 +1,5 @@
 # Maintainer: Nishant Harkut <nhnishantharkut@gmail.com>
-pkgname=tuf-helper
+pkgname=zervelith
 pkgver=0.3.0
 pkgrel=1
 pkgdesc="Linux display brightness, DDC/CI monitor control, and adaptive hardware tuning GUI"
@@ -8,10 +8,13 @@ url="https://github.com/nishantharkut/zervelith"
 license=('GPL-3.0-or-later')
 depends=('dbus' 'fontconfig' 'hicolor-icon-theme')
 makedepends=('cargo' 'git')
+conflicts=('tuf-helper')
+replaces=('tuf-helper')
 optdepends=(
   'asusd: ASUS laptop fan curves, GPU MUX switching, battery limits, and Aura RGB'
   'ddcutil: external monitor DDC/CI control'
 )
+# Update pkgver and sha256sums when cutting the next zervelith release tag (v0.3.0 shipped legacy tuf-gui paths).
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('8754a1108d03625aa14cead319af1de5f134df957b7b8b5c1e1672e93b556444')
 
@@ -37,10 +40,14 @@ check() {
 
 package() {
   cd "$srcdir/zervelith-$pkgver"
-  install -Dm755 "target/release/tuf-gui" "$pkgdir/usr/bin/tuf-gui"
-  install -Dm644 "packaging/tuf-helper.desktop" "$pkgdir/usr/share/applications/tuf-helper.desktop"
-  install -Dm644 "assets/tuf-helper.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/tuf-helper.svg"
-  install -Dm644 "packaging/io.github.nishantharkut.TufHelper.metainfo.xml" \
-    "$pkgdir/usr/share/metainfo/io.github.nishantharkut.TufHelper.metainfo.xml"
+  install -Dm755 "target/release/zervelith" "$pkgdir/usr/bin/zervelith"
+  install -Dm644 "packaging/zervelith.desktop" "$pkgdir/usr/share/applications/zervelith.desktop"
+  install -Dm644 "assets/zervelith.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/zervelith.svg"
+  install -Dm644 "packaging/io.github.nishantharkut.Zervelith.metainfo.xml" \
+    "$pkgdir/usr/share/metainfo/io.github.nishantharkut.Zervelith.metainfo.xml"
+  install -Dm644 "packaging/60-ddcci-linux-i2c.rules" \
+    "$pkgdir/usr/lib/udev/rules.d/60-ddcci-linux-i2c.rules"
+  install -Dm644 "packaging/modules-ddcci.conf" \
+    "$pkgdir/usr/lib/modules-load.d/ddcci-linux.conf"
   install -Dm644 "LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

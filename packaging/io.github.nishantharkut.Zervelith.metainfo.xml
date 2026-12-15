@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>io.github.nishantharkut.TufHelper</id>
+  <id>io.github.nishantharkut.Zervelith</id>
   <metadata_license>FSFAP</metadata_license>
   <project_license>GPL-3.0-or-later</project_license>
   <name>Zervelith</name>
@@ -21,9 +21,9 @@
       <li>Low-overhead hwmon telemetry across AMD, Intel, ThinkPad, Dell, Super-I/O, and ASUS sensors without waking suspended NVIDIA discrete GPUs</li>
     </ul>
   </description>
-  <launchable type="desktop-id">tuf-helper.desktop</launchable>
+  <launchable type="desktop-id">zervelith.desktop</launchable>
   <provides>
-    <binary>tuf-gui</binary>
+    <binary>zervelith</binary>
   </provides>
   <url type="homepage">https://github.com/nishantharkut/zervelith</url>
   <url type="bugtracker">https://github.com/nishantharkut/zervelith/issues</url>

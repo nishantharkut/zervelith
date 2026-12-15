@@ -1,5 +1,5 @@
 use std::fs;
-use tuf_core::{BatteryScanner, HwmonScanner, Profile};
+use zervelith_core::{BatteryScanner, HwmonScanner, Profile};
 
 #[test]
 fn missing_sensors_are_unknown_but_a_stopped_fan_is_zero() {
@@ -85,7 +85,7 @@ fn cpu_threshold_comes_from_the_same_sensor() {
 
 #[test]
 fn external_power_supports_usbc_pd_and_preserves_unknown_on_disagreement() {
-    use tuf_core::battery::combine_power_sources;
+    use zervelith_core::battery::combine_power_sources;
 
     let root = tempfile::tempdir().unwrap();
     let acad = root.path().join("ACAD");

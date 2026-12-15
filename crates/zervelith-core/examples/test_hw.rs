@@ -1,4 +1,4 @@
-use tuf_core::{AsusDbusClient, BatteryScanner, HwmonScanner};
+use zervelith_core::{AsusDbusClient, BatteryScanner, HwmonScanner};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = AsusDbusClient::new()?;
@@ -16,7 +16,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Keyboard: {keyboard:?}");
     println!(
         "NVIDIA runtime: {:?}",
-        tuf_core::graphics::NvidiaRuntime::read()
+        zervelith_core::graphics::NvidiaRuntime::read()
     );
     println!("Sensors: {:?}", HwmonScanner::new().read_sensors());
     println!("Battery: {:?}", BatteryScanner::new().read_battery());

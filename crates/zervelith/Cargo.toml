@@ -1,5 +1,5 @@
 [package]
-name = "tuf-gui"
+name = "zervelith"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,7 +11,7 @@ description = "Linux desktop display brightness, VESA DDC/CI monitor calibration
 build = "build.rs"
 
 [dependencies]
-tuf-core = { path = "../tuf-core" }
+zervelith-core = { path = "../zervelith-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 zbus = { version = "5", features = ["blocking-api"] }
@@ -29,6 +29,8 @@ i-slint-backend-testing = "=1.18.1"
 maintainer = "Nishant Harkut <nhnishantharkut@gmail.com>"
 copyright = "2026, Nishant Harkut <nhnishantharkut@gmail.com>"
 license-file = ["../../LICENSE", "4"]
+conflicts = "tuf-gui"
+replaces = "tuf-gui"
 extended-description = """\
 Universal Linux display and hardware control center built with Rust and Slint. \
 Supports built-in panel backlight and refresh control across GNOME Mutter, KDE \
@@ -40,10 +42,10 @@ priority = "optional"
 depends = "$auto, dbus"
 recommends = "asusd, ddcutil"
 assets = [
-    ["target/release/tuf-gui", "usr/bin/tuf-gui", "755"],
-    ["../../packaging/tuf-helper.desktop", "usr/share/applications/tuf-helper.desktop", "644"],
-    ["../../assets/tuf-helper.svg", "usr/share/icons/hicolor/scalable/apps/tuf-helper.svg", "644"],
-    ["../../packaging/io.github.nishantharkut.TufHelper.metainfo.xml", "usr/share/metainfo/io.github.nishantharkut.TufHelper.metainfo.xml", "644"],
+    ["target/release/zervelith", "usr/bin/zervelith", "755"],
+    ["../../packaging/zervelith.desktop", "usr/share/applications/zervelith.desktop", "644"],
+    ["../../assets/zervelith.svg", "usr/share/icons/hicolor/scalable/apps/zervelith.svg", "644"],
+    ["../../packaging/io.github.nishantharkut.Zervelith.metainfo.xml", "usr/share/metainfo/io.github.nishantharkut.Zervelith.metainfo.xml", "644"],
     ["../../packaging/60-ddcci-linux-i2c.rules", "usr/lib/udev/rules.d/60-ddcci-linux-i2c.rules", "644"],
     ["../../packaging/modules-ddcci.conf", "usr/lib/modules-load.d/ddcci-linux.conf", "644"],
 ]

@@ -182,8 +182,8 @@ pub fn aura_name(id: u32) -> String {
     .into()
 }
 
-pub fn config_dir() -> io::Result<PathBuf> {
-    let config = env::var_os("XDG_CONFIG_HOME")
+fn xdg_config_root() -> io::Result<PathBuf> {
+    env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .or_else(|| {
@@ -192,12 +192,49 @@ pub fn config_dir() -> io::Result<PathBuf> {
                 .filter(|path| path.is_absolute())
                 .map(|path| path.join(".config"))
         })
-        .ok_or_else(|| io::Error::other("Could not locate desktop configuration directory"))?;
-    Ok(config.join("tuf-helper"))
+        .ok_or_else(|| io::Error::other("Could not locate desktop configuration directory"))
+}
+
+pub fn config_dir() -> io::Result<PathBuf> {
+    Ok(xdg_config_root()?.join("zervelith"))
+}
+
+fn legacy_config_dir() -> io::Result<PathBuf> {
+    Ok(xdg_config_root()?.join("tuf-helper"))
 }
 
 pub fn load_settings() -> io::Result<AppSettings> {
-    load_settings_from(&config_dir()?.join("config.json"))
+    let legacy = legacy_config_dir().ok();
+    load_settings_with_migration(&config_dir()?, legacy.as_deref())
+}
+
+fn has_saved_config(dir: &Path) -> io::Result<bool> {
+    for name in ["config.json", "auto_refresh"] {
+        match fs::metadata(dir.join(name)) {
+            Ok(_) => return Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
+}
+
+fn load_settings_with_migration(
+    current_dir: &Path,
+    legacy_dir: Option<&Path>,
+) -> io::Result<AppSettings> {
+    let current_path = current_dir.join("config.json");
+    if has_saved_config(current_dir)? {
+        return load_settings_from(&current_path);
+    }
+    if let Some(old_dir) = legacy_dir {
+        if has_saved_config(old_dir)? {
+            let migrated = load_settings_from(&old_dir.join("config.json"))?;
+            write_settings_to(&current_path, &migrated)?;
+            return Ok(migrated);
+        }
+    }
+    load_settings_from(&current_path)
 }
 
 fn load_settings_from(path: &Path) -> io::Result<AppSettings> {
@@ -251,28 +288,50 @@ fn write_settings_to(path: &Path, settings: &AppSettings) -> io::Result<()> {
 }
 
 pub fn recover_settings(settings: &AppSettings) -> io::Result<PathBuf> {
-    recover_settings_at(&config_dir()?, settings)
+    let legacy = legacy_config_dir().ok();
+    recover_settings_with_migration(&config_dir()?, legacy.as_deref(), settings)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn recover_settings_at(config: &Path, settings: &AppSettings) -> io::Result<PathBuf> {
+    recover_settings_with_migration(config, None, settings)
+}
+
+fn recover_settings_with_migration(
+    config: &Path,
+    legacy: Option<&Path>,
+    settings: &AppSettings,
+) -> io::Result<PathBuf> {
     let path = config.join("config.json");
-    let original = fs::read(&path)?;
-    if parse_settings(&original).is_ok() {
+    let source = match fs::read(&path) {
+        Ok(original) => original,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let Some(old_path) = legacy.map(|dir| dir.join("config.json")) else {
+                return Err(error);
+            };
+            fs::read(&old_path)?
+        }
+        Err(error) => return Err(error),
+    };
+    if parse_settings(&source).is_ok() {
         return Err(io::Error::other(
             "Saved preferences are readable. Reopen Zervelith to load them.",
         ));
     }
+    fs::create_dir_all(config)?;
     let mut backup = tempfile::Builder::new()
         .prefix("config.json.backup-")
         .tempfile_in(config)?;
-    backup.write_all(&original)?;
+    backup.write_all(&source)?;
     backup.as_file().sync_all()?;
     let (_, backup_path) = backup.keep()?;
     fs::File::open(config)?.sync_all()?;
-    if fs::read(&path)? != original {
-        return Err(io::Error::other(
-            "Saved preferences changed. Reopen Zervelith to load them.",
-        ));
+    if let Ok(current) = fs::read(&path) {
+        if current != source {
+            return Err(io::Error::other(
+                "Saved preferences changed. Reopen Zervelith to load them.",
+            ));
+        }
     }
     write_settings_to(&path, settings)?;
     Ok(backup_path)
@@ -315,7 +374,9 @@ pub fn monitor_settings_key(vendor: &str, model: &str, serial: &str, connector: 
 }
 
 /// Stable settings key honoring binary EDID serials when text serial is absent.
-pub fn monitor_target_settings_key(target: &tuf_core::dbus::display::DisplayTarget) -> String {
+pub fn monitor_target_settings_key(
+    target: &zervelith_core::dbus::display::DisplayTarget,
+) -> String {
     match &target.edid {
         Some(edid) if !edid.serial.is_empty() => {
             format!("{}:{}:{}", edid.vendor, edid.model, edid.serial)
@@ -335,7 +396,7 @@ pub fn monitor_target_settings_key(target: &tuf_core::dbus::display::DisplayTarg
     }
 }
 
-fn legacy_edid_key(target: &tuf_core::dbus::display::DisplayTarget) -> Option<String> {
+fn legacy_edid_key(target: &zervelith_core::dbus::display::DisplayTarget) -> Option<String> {
     let edid = target.edid.as_ref()?;
     Some(monitor_settings_key(
         &edid.vendor,
@@ -346,14 +407,14 @@ fn legacy_edid_key(target: &tuf_core::dbus::display::DisplayTarget) -> Option<St
 }
 
 fn legacy_connector_matches(connector: &str, key: &str) -> bool {
-    tuf_core::ddcci_linux::connector_matches_drm(connector, key)
-        || tuf_core::ddcci_linux::connector_matches_drm(key, connector)
+    zervelith_core::ddcci_linux::connector_matches_drm(connector, key)
+        || zervelith_core::ddcci_linux::connector_matches_drm(key, connector)
 }
 
 /// Looks up the calibrated minimum, including old EDID and connector preferences.
 pub fn floor_for_target(
     settings: &AppSettings,
-    target: &tuf_core::dbus::display::DisplayTarget,
+    target: &zervelith_core::dbus::display::DisplayTarget,
 ) -> i32 {
     let primary_key = monitor_target_settings_key(target);
     if let Some(&v) = settings.ddc_min_floor.get(&primary_key) {
@@ -378,7 +439,7 @@ pub fn floor_for_target(
 /// Migrates legacy connector-keyed or binary-omitted floor entries ONLY when a unique connected monitor matches unambiguously.
 pub fn migrate_legacy_ddc_floors(
     settings: &mut AppSettings,
-    externals: &[tuf_core::dbus::display::ExternalDisplaySnapshot],
+    externals: &[zervelith_core::dbus::display::ExternalDisplaySnapshot],
 ) -> bool {
     let mut changed = false;
     let mut existing_keys: Vec<String> = settings.ddc_min_floor.keys().cloned().collect();
@@ -473,45 +534,45 @@ mod tests {
 
     #[test]
     fn parses_cli_commands_and_rejects_invalid_flags() {
-        assert_eq!(parse_cli_args(["tuf-gui"]).unwrap(), CliCommand::Open);
+        assert_eq!(parse_cli_args(["zervelith"]).unwrap(), CliCommand::Open);
         assert_eq!(
-            parse_cli_args(["tuf-gui", "--minimized"]).unwrap(),
+            parse_cli_args(["zervelith", "--minimized"]).unwrap(),
             CliCommand::Minimized
         );
         assert_eq!(
-            parse_cli_args(["tuf-gui", "--toggle"]).unwrap(),
+            parse_cli_args(["zervelith", "--toggle"]).unwrap(),
             CliCommand::Toggle
         );
         assert_eq!(
-            parse_cli_args(["tuf-gui", "--cycle-profile"]).unwrap(),
+            parse_cli_args(["zervelith", "--cycle-profile"]).unwrap(),
             CliCommand::CycleProfile
         );
         assert_eq!(
-            parse_cli_args(["tuf-gui", "--list-displays"]).unwrap(),
+            parse_cli_args(["zervelith", "--list-displays"]).unwrap(),
             CliCommand::ListDisplays
         );
         assert_eq!(
-            parse_cli_args(["tuf-gui", "--diagnose"]).unwrap(),
+            parse_cli_args(["zervelith", "--diagnose"]).unwrap(),
             CliCommand::Diagnose
         );
         assert_eq!(
-            parse_cli_args(["tuf-gui", "--demo"]).unwrap(),
+            parse_cli_args(["zervelith", "--demo"]).unwrap(),
             CliCommand::Demo
         );
         assert_eq!(
-            parse_cli_args(["tuf-gui", "--step-monitor-brightness", "+10"]).unwrap(),
+            parse_cli_args(["zervelith", "--step-monitor-brightness", "+10"]).unwrap(),
             CliCommand::StepMonitorBrightness(10)
         );
         assert_eq!(
-            parse_cli_args(["tuf-gui", "--step-laptop-brightness=-15"]).unwrap(),
+            parse_cli_args(["zervelith", "--step-laptop-brightness=-15"]).unwrap(),
             CliCommand::StepLaptopBrightness(-15)
         );
         assert_eq!(
-            parse_cli_args(["tuf-gui", "--set-monitor-input", "0x11"]).unwrap(),
+            parse_cli_args(["zervelith", "--set-monitor-input", "0x11"]).unwrap(),
             CliCommand::SetMonitorInput(0x11)
         );
-        assert!(parse_cli_args(["tuf-gui", "--step-monitor-brightness", "150"]).is_err());
-        assert!(parse_cli_args(["tuf-gui", "--unknown"]).is_err());
+        assert!(parse_cli_args(["zervelith", "--step-monitor-brightness", "150"]).is_err());
+        assert!(parse_cli_args(["zervelith", "--unknown"]).is_err());
     }
 
     #[test]
@@ -605,6 +666,54 @@ mod tests {
     }
 
     #[test]
+    fn migrates_legacy_tuf_helper_config_once_and_recovers_malformed_legacy_safely() {
+        let root = tempdir().unwrap();
+        let current = root.path().join("zervelith");
+        let legacy = root.path().join("tuf-helper");
+        fs::create_dir_all(&legacy).unwrap();
+        let legacy_json = legacy.join("config.json");
+        let legacy_cfg = AppSettings {
+            auto_refresh: true,
+            linked_brightness: true,
+            ddc_min_floor: HashMap::from([("LG:27GL850:123".into(), 25)]),
+            theme: ThemePreference::Dark,
+            extra: HashMap::new(),
+        };
+        write_settings_to(&legacy_json, &legacy_cfg).unwrap();
+
+        let loaded = load_settings_with_migration(&current, Some(&legacy)).unwrap();
+        assert_eq!(loaded, legacy_cfg);
+        assert!(current.join("config.json").is_file());
+
+        // Subsequent updates to the canonical zervelith config are never overwritten by old data.
+        let updated = AppSettings {
+            theme: ThemePreference::Light,
+            ..legacy_cfg
+        };
+        write_settings_to(&current.join("config.json"), &updated).unwrap();
+        assert_eq!(
+            load_settings_with_migration(&current, Some(&legacy)).unwrap(),
+            updated
+        );
+
+        // Malformed legacy config errors cleanly instead of discarding settings, and can recover.
+        let malformed_dir = root.path().join("zervelith-bad");
+        let malformed_legacy = root.path().join("tuf-helper-bad");
+        fs::create_dir_all(&malformed_legacy).unwrap();
+        let malformed_bytes = b"{\"theme\":\xff}";
+        fs::write(malformed_legacy.join("config.json"), malformed_bytes).unwrap();
+        assert!(load_settings_with_migration(&malformed_dir, Some(&malformed_legacy)).is_err());
+        let backup =
+            recover_settings_with_migration(&malformed_dir, Some(&malformed_legacy), &updated)
+                .unwrap();
+        assert_eq!(fs::read(backup).unwrap(), malformed_bytes);
+        assert_eq!(
+            load_settings_with_migration(&malformed_dir, Some(&malformed_legacy)).unwrap(),
+            updated
+        );
+    }
+
+    #[test]
     fn fan_curve_pwm_conversions_and_validation_preserve_bounds() {
         assert_eq!(pwm_to_percent(0), 0);
         assert_eq!(pwm_to_percent(255), 100);
@@ -638,7 +747,7 @@ mod tests {
 
     #[test]
     fn legacy_ddc_floor_migrates_only_when_one_identity_maps_unambiguously() {
-        use tuf_core::dbus::display::ExternalDisplaySnapshot;
+        use zervelith_core::dbus::display::ExternalDisplaySnapshot;
 
         // 1. Unique monitor on HDMI-1 migrates to EDID key cleanly.
         let mut settings = AppSettings {

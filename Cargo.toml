@@ -1,8 +1,8 @@
 [workspace]
 members = [
     "crates/ddcci-linux",
-    "crates/tuf-core",
-    "crates/tuf-gui",
+    "crates/zervelith-core",
+    "crates/zervelith",
 ]
 resolver = "2"
 

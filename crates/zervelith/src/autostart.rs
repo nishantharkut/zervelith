@@ -5,14 +5,16 @@ use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-const ENTRY: &str = "autostart/tuf-helper.desktop";
+const ENTRY: &str = "autostart/zervelith.desktop";
+const LEGACY_ENTRY: &str = "autostart/tuf-helper.desktop";
 const GROUP: &str = "[Desktop Entry]";
-const TEMPLATE: &str = "[Desktop Entry]\nType=Application\nName=Zervelith\nIcon=tuf-helper\nStartupWMClass=tuf-helper\nTerminal=false\nX-TUF-Helper-Managed=true\n";
+const TEMPLATE: &str = "[Desktop Entry]\nType=Application\nName=Zervelith\nIcon=zervelith\nStartupWMClass=zervelith\nTerminal=false\nX-Zervelith-Managed=true\n";
 // GIO resolves the first token before expanding percent field codes.
 const SHELL_PREFIX: &str = r#"/bin/sh -c "exec \\"\\$0\\" \\"\\$@\\"" "#;
 
 struct Autostart {
     user: PathBuf,
+    legacy_user: Option<PathBuf>,
     system: Vec<PathBuf>,
     desktops: Vec<String>,
     bin_dirs: Vec<PathBuf>,
@@ -44,6 +46,7 @@ impl Autostart {
         ];
         Ok(Self {
             user: config.join(ENTRY),
+            legacy_user: Some(config.join(LEGACY_ENTRY)),
             system: env::split_paths(&system)
                 .filter(|path| path.is_absolute())
                 .map(|path| path.join(ENTRY))
@@ -70,12 +73,54 @@ impl Autostart {
         Ok(None)
     }
 
-    fn enabled(&self) -> io::Result<bool> {
-        let entry = match read_optional(&self.user)? {
-            Some(entry) => Some(entry),
-            None => self.inherited()?,
+    fn legacy_managed_active(&self, entry: &str) -> bool {
+        let value = |key| desktop_value(entry, key);
+        desktop_value(entry, "X-TUF-Helper-Managed") == Some("true")
+            && value("Type") == Some("Application")
+            && value("Hidden") != Some("true")
+            && value("X-GNOME-Autostart-enabled") != Some("false")
+    }
+
+    fn migrate_legacy_entry(&self) -> io::Result<bool> {
+        let Some(legacy_path) = &self.legacy_user else {
+            return Ok(false);
         };
-        Ok(entry.is_some_and(|entry| self.entry_enabled(&entry)))
+        let Some(legacy) = read_optional(legacy_path)? else {
+            return Ok(false);
+        };
+        if desktop_value(&legacy, "X-TUF-Helper-Managed") != Some("true") {
+            return Ok(false);
+        }
+        let active = self.legacy_managed_active(&legacy);
+        if active {
+            if self.set_enabled(true).is_ok() {
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        let _ = fs::remove_file(legacy_path);
+        Ok(false)
+    }
+
+    fn cleanup_legacy_entry(&self) {
+        let Some(legacy_path) = &self.legacy_user else {
+            return;
+        };
+        if let Ok(Some(legacy)) = read_optional(legacy_path) {
+            if desktop_value(&legacy, "X-TUF-Helper-Managed") == Some("true") {
+                let _ = fs::remove_file(legacy_path);
+            }
+        }
+    }
+
+    fn enabled(&self) -> io::Result<bool> {
+        if let Some(entry) = read_optional(&self.user)? {
+            return Ok(self.entry_enabled(&entry));
+        }
+        if let Some(entry) = self.inherited()? {
+            return Ok(self.entry_enabled(&entry));
+        }
+        self.migrate_legacy_entry()
     }
 
     fn entry_enabled(&self, entry: &str) -> bool {
@@ -132,7 +177,9 @@ impl Autostart {
                 .as_deref()
                 .is_some_and(|entry| self.entry_enabled(entry))
         {
-            return fs::remove_file(&self.user);
+            fs::remove_file(&self.user)?;
+            self.cleanup_legacy_entry();
+            return Ok(());
         }
 
         let mut entry = user.unwrap_or_else(|| TEMPLATE.into());
@@ -144,7 +191,7 @@ impl Autostart {
                 .install_dirs
                 .iter()
                 .chain(&self.bin_dirs)
-                .map(|dir| dir.join("tuf-gui"))
+                .map(|dir| dir.join("zervelith"))
                 .find(|path| {
                     executable(path)
                         && path.canonicalize().is_ok_and(|actual| {
@@ -172,7 +219,7 @@ impl Autostart {
             };
             update_value(&mut entry, "Exec", &format!("{prefix}{quoted} --minimized"));
             if desktop_value(&entry, "TryExec").is_some()
-                && desktop_value(&entry, "X-TUF-Helper-Managed") == Some("true")
+                && desktop_value(&entry, "X-Zervelith-Managed") == Some("true")
             {
                 let try_exec = exec
                     .to_str()
@@ -191,6 +238,7 @@ impl Autostart {
         staged.write_all(entry.as_bytes())?;
         staged.as_file().sync_all()?;
         staged.persist(&self.user)?;
+        self.cleanup_legacy_entry();
         Ok(())
     }
 }
@@ -332,8 +380,8 @@ mod tests {
     #[test]
     fn desktop_entry_quotes_paths_and_field_codes() {
         assert_eq!(
-            desktop_exec(Path::new("/tmp/a b%/tuf-gui")).unwrap(),
-            "\"/tmp/a b%%/tuf-gui\""
+            desktop_exec(Path::new("/tmp/a b%/zervelith")).unwrap(),
+            "\"/tmp/a b%%/zervelith\""
         );
         assert!(desktop_exec(Path::new("/tmp/bad\nname")).is_err());
     }
@@ -341,12 +389,12 @@ mod tests {
     #[test]
     fn inherited_login_entry_obeys_desktop_and_user_override() {
         let tmp = tempfile::tempdir().unwrap();
-        let bin = tmp.path().join("custom bin%").join("tuf-gui");
+        let bin = tmp.path().join("custom bin%").join("zervelith");
         fs::create_dir_all(bin.parent().unwrap()).unwrap();
         fs::write(&bin, "").unwrap();
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
-        let user = tmp.path().join("config/autostart/tuf-helper.desktop");
-        let system = tmp.path().join("etc/autostart/tuf-helper.desktop");
+        let user = tmp.path().join("config/autostart/zervelith.desktop");
+        let system = tmp.path().join("etc/autostart/zervelith.desktop");
         fs::create_dir_all(system.parent().unwrap()).unwrap();
         let command = desktop_exec(&bin).unwrap();
         fs::write(
@@ -356,6 +404,7 @@ mod tests {
         .unwrap();
         let config = Autostart {
             user: user.clone(),
+            legacy_user: None,
             system: vec![system.clone()],
             desktops: vec!["KDE".into()],
             bin_dirs: vec![bin.parent().unwrap().into()],
@@ -383,11 +432,12 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("bin=50% \"quoted\" \\ dollar$");
         fs::create_dir_all(&dir).unwrap();
-        let program = dir.join("tuf-gui");
+        let program = dir.join("zervelith");
         fs::write(&program, "").unwrap();
         fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
         let config = Autostart {
-            user: tmp.path().join("autostart/tuf-helper.desktop"),
+            user: tmp.path().join("autostart/zervelith.desktop"),
+            legacy_user: None,
             system: vec![],
             desktops: vec![],
             bin_dirs: vec![],
@@ -397,5 +447,37 @@ mod tests {
         assert!(config.enabled().unwrap());
         fs::remove_file(program).unwrap();
         assert!(!config.enabled().unwrap());
+    }
+
+    #[test]
+    fn migrates_managed_legacy_autostart_entry_to_zervelith() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let program = bin_dir.join("zervelith");
+        fs::write(&program, "").unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let autostart_dir = tmp.path().join("autostart");
+        fs::create_dir_all(&autostart_dir).unwrap();
+        let legacy = autostart_dir.join("tuf-helper.desktop");
+        fs::write(
+            &legacy,
+            "[Desktop Entry]\nType=Application\nName=Zervelith\nExec=/usr/bin/tuf-gui --minimized\nHidden=false\nX-TUF-Helper-Managed=true\n",
+        )
+        .unwrap();
+
+        let user = autostart_dir.join("zervelith.desktop");
+        let config = Autostart {
+            user: user.clone(),
+            legacy_user: Some(legacy.clone()),
+            system: vec![],
+            desktops: vec![],
+            bin_dirs: vec![],
+            install_dirs: vec![bin_dir],
+        };
+        assert!(config.enabled().unwrap());
+        assert!(user.is_file());
+        assert!(!legacy.exists());
     }
 }

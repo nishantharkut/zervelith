@@ -1,10 +1,10 @@
 use std::env;
 
-use tuf_core::ddcci_linux::{drm_bus_for_connector, drm_edid_for_connector};
-use tuf_core::display::backlight::discover_backlight;
-use tuf_core::display::DisplayClient;
-use tuf_core::graphics::NvidiaRuntime;
-use tuf_core::{
+use zervelith_core::ddcci_linux::{drm_bus_for_connector, drm_edid_for_connector};
+use zervelith_core::display::backlight::discover_backlight;
+use zervelith_core::display::{DdcAccessStatus, DisplayClient};
+use zervelith_core::graphics::NvidiaRuntime;
+use zervelith_core::{
     AsusDbusClient, BatteryScanner, HwmonScanner, PowerProfilesClient, SystemCapabilities,
 };
 
@@ -14,7 +14,8 @@ pub fn build_diagnostic_report() -> String {
     lines.push("### Zervelith System & Display Diagnostic Report".to_string());
     lines.push(String::new());
 
-    let commit = option_env!("TUF_HELPER_BUILD_COMMIT")
+    let commit = option_env!("ZERVELITH_BUILD_COMMIT")
+        .or(option_env!("TUF_HELPER_BUILD_COMMIT"))
         .filter(|sha| sha.len() == 40 && sha.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .unwrap_or("unrecorded");
     lines.push(format!(
@@ -102,25 +103,20 @@ pub fn build_diagnostic_report() -> String {
                         .unwrap_or_else(|| format!("{} {}", ext.edid_vendor, ext.edid_model));
                     let bus = ext.bus.or_else(|| drm_bus_for_connector(&ext.id));
                     let status_label = match &ext.ddc_status {
-                        Some(tuf_core::display::DdcAccessStatus::Available { bus, .. }) => {
+                        Some(DdcAccessStatus::Available { bus, .. }) => {
                             format!("Available(bus={bus})")
                         }
-                        Some(tuf_core::display::DdcAccessStatus::PermissionDenied { dev_path }) => {
+                        Some(DdcAccessStatus::PermissionDenied { dev_path }) => {
                             format!("PermissionDenied({})", dev_path.display())
                         }
-                        Some(tuf_core::display::DdcAccessStatus::KernelModuleMissing) => {
-                            "KernelModuleMissing".into()
-                        }
-                        Some(tuf_core::display::DdcAccessStatus::MonitorAsleep { connector }) => {
+                        Some(DdcAccessStatus::KernelModuleMissing) => "KernelModuleMissing".into(),
+                        Some(DdcAccessStatus::MonitorAsleep { connector }) => {
                             format!("MonitorAsleep({connector})")
                         }
-                        Some(tuf_core::display::DdcAccessStatus::OsdDisabledOrNoAck {
-                            connector,
-                            bus,
-                        }) => format!("OsdDisabledOrNoAck({connector}, bus={bus:?})"),
-                        Some(tuf_core::display::DdcAccessStatus::NoExternalMonitor) => {
-                            "NoExternalMonitor".into()
+                        Some(DdcAccessStatus::OsdDisabledOrNoAck { connector, bus }) => {
+                            format!("OsdDisabledOrNoAck({connector}, bus={bus:?})")
                         }
+                        Some(DdcAccessStatus::NoExternalMonitor) => "NoExternalMonitor".into(),
                         None => "Unknown".into(),
                     };
                     let vcp_list = ext
@@ -185,11 +181,11 @@ mod tests {
     #[test]
     fn redacts_home_and_user_paths_from_diagnostics() {
         let home = env::var("HOME").unwrap_or_else(|_| "/home/sampleuser".into());
-        let sample = format!("Opened {home}/.config/tuf-helper/config.json with EDID SN=XYZ");
+        let sample = format!("Opened {home}/.config/zervelith/config.json with EDID SN=XYZ");
         let redacted = redact_sensitive_text(&sample);
         if home != "/" {
             assert!(!redacted.contains(&home));
         }
-        assert!(redacted.contains("~/.config/tuf-helper/config.json"));
+        assert!(redacted.contains("~/.config/zervelith/config.json"));
     }
 }

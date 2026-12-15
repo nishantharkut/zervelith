@@ -97,9 +97,9 @@ jobs:
         run: |
           [[ "$(git rev-parse HEAD)" == "$SOURCE_COMMIT" ]]
           version="$(cargo metadata --format-version 1 --no-deps --locked \
-            | jq -er '.packages[] | select(.name == "tuf-gui") | .version')"
+            | jq -er '.packages[] | select(.name == "zervelith") | .version')"
           if [[ -n "$RELEASE_TAG" && "v$version" != "$RELEASE_TAG" ]]; then
-            echo "::error::Release tag $RELEASE_TAG does not match tuf-gui version $version"
+            echo "::error::Release tag $RELEASE_TAG does not match zervelith version $version"
             exit 1
           fi
           printf 'app=%s\n' "$version" >> "$GITHUB_OUTPUT"
@@ -112,18 +112,18 @@ jobs:
 
       - name: Validate desktop entry
         # AppStream 1.0 metainfo validation runs in ci.yml (Ubuntu 24.04).
-        run: desktop-file-validate packaging/tuf-helper.desktop
+        run: desktop-file-validate packaging/zervelith.desktop
 
       - name: Test workspace
         run: cargo test --workspace --all-targets --locked
 
       - name: Build release workspace
         env:
-          TUF_HELPER_BUILD_COMMIT: ${{ steps.source.outputs.commit }}
+          ZERVELITH_BUILD_COMMIT: ${{ steps.source.outputs.commit }}
         run: cargo build --release --workspace --locked
 
       - name: Strip release binary
-        run: strip -s target/release/tuf-gui
+        run: strip -s target/release/zervelith
 
       - name: Build and verify Debian package
         env:
@@ -132,17 +132,17 @@ jobs:
           mkdir -p dist
           # Debian sorts a prerelease after the preceding version and before the final version.
           deb_version="${VERSION/-/\~}-1"
-          cargo deb -p tuf-gui --no-build --no-strip --deb-version "$deb_version" -o dist/
+          cargo deb -p zervelith --no-build --no-strip --deb-version "$deb_version" -o dist/
           packages=(dist/*.deb)
           [[ "${#packages[@]}" == 1 ]]
           [[ "$(dpkg-deb -f "${packages[0]}" Version)" == "$deb_version" ]]
           stage_dir="$(mktemp -d)"
           trap 'rm -rf -- "$stage_dir"' EXIT
           dpkg-deb -x "${packages[0]}" "$stage_dir"
-          cmp target/release/tuf-gui "$stage_dir/usr/bin/tuf-gui"
-          desktop="$stage_dir/usr/share/applications/tuf-helper.desktop"
+          cmp target/release/zervelith "$stage_dir/usr/bin/zervelith"
+          desktop="$stage_dir/usr/share/applications/zervelith.desktop"
           desktop-file-validate "$desktop"
-          grep -Fx 'Exec=tuf-gui' "$desktop"
+          grep -Fx 'Exec=zervelith' "$desktop"
           dpkg-deb --contents "${packages[0]}"
 
       - name: Package portable tarball
@@ -158,16 +158,16 @@ jobs:
           mkdir "$archive"
           printf 'Version: %s\nCommit: %s\nTag: %s\n' \
             "$VERSION" "$SOURCE_COMMIT" "${RELEASE_TAG:-none}" > dist/BUILD-INFO
-          install -m 0755 target/release/tuf-gui "$archive/tuf-gui"
-          install -m 0644 assets/tuf-helper.svg LICENSE README.md dist/BUILD-INFO "$archive/"
-          install -m 0644 packaging/tuf-helper.desktop "$archive/"
+          install -m 0755 target/release/zervelith "$archive/zervelith"
+          install -m 0644 assets/zervelith.svg LICENSE README.md dist/BUILD-INFO "$archive/"
+          install -m 0644 packaging/zervelith.desktop "$archive/"
           for asset in 60-ddcci-linux-i2c.rules modules-ddcci.conf; do
             if [[ -f "packaging/$asset" ]]; then
               install -m 0644 "packaging/$asset" "$archive/"
             fi
           done
           tar -C "$stage_dir" -czf "dist/$stage_name.tar.gz" "$stage_name"
-          tar -tzf "dist/$stage_name.tar.gz" | grep -Fx "$stage_name/tuf-gui"
+          tar -tzf "dist/$stage_name.tar.gz" | grep -Fx "$stage_name/zervelith"
 
       - name: Compute SHA256SUMS
         working-directory: dist

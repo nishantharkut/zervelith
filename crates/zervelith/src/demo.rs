@@ -2,7 +2,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use slint::Weak;
-use tuf_core::{
+use zervelith_core::{
     dbus::asus_client::{
         build_responsive_fan_curves, merge_baseline_with_edits, validate_fan_curves,
         validate_hot_fan_duty, FanCurveProfile, FanLayoutSupport, GpuModeState,
@@ -10,7 +10,7 @@ use tuf_core::{
     },
     dbus::display::{
         DisplayOrientation, DisplaySnapshot, DisplayTarget, ExternalDisplaySnapshot,
-        MonitorCapabilities, RgbChannel, TopologyMode,
+        MonitorCapabilities, RgbChannel, TopologyApplyStatus, TopologyMode,
     },
     ddcci_linux::{
         VCP_AUDIO_MUTE, VCP_AUDIO_VOLUME, VCP_BRIGHTNESS, VCP_COLOR_PRESET, VCP_CONTRAST,
@@ -244,7 +244,7 @@ fn demo_err(msg: impl Into<String>) -> zbus::Error {
     zbus::Error::Failure(msg.into())
 }
 
-/// In-memory simulated hardware and multi-monitor state used by `tuf-gui --demo`.
+/// In-memory simulated hardware and multi-monitor state used by `zervelith --demo`.
 pub(crate) struct DemoState {
     profile: Profile,
     curves_by_profile: [Vec<FanCurveProfile>; 3],
@@ -671,8 +671,7 @@ impl DemoState {
                         }
                     }
                 }
-                outcome =
-                    ActionOutcome::Topology(tuf_core::dbus::display::TopologyApplyStatus::Applied);
+                outcome = ActionOutcome::Topology(TopologyApplyStatus::Applied);
                 Ok(())
             }
             Action::StepMonitorBrightness(delta) => {
@@ -741,7 +740,7 @@ impl DemoState {
                             }
                         }
                         outcome = ActionOutcome::Topology(
-                            tuf_core::dbus::display::TopologyApplyStatus::Applied,
+                            zervelith_core::dbus::display::TopologyApplyStatus::Applied,
                         );
                         Ok(())
                     }
@@ -846,7 +845,7 @@ impl DemoState {
                     (Some(orient), Ok(ext)) => {
                         ext.orientation = Some(orient);
                         outcome = ActionOutcome::Topology(
-                            tuf_core::dbus::display::TopologyApplyStatus::Applied,
+                            zervelith_core::dbus::display::TopologyApplyStatus::Applied,
                         );
                         Ok(())
                     }
@@ -928,7 +927,7 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>, hint: Arc<DemoTelemetryHin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tuf_core::dbus::asus_client::FanCurveEdit;
+    use zervelith_core::dbus::asus_client::FanCurveEdit;
 
     #[test]
     fn demo_state_updates_monitors_and_enforces_fan_safety_in_memory() {

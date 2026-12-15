@@ -10,7 +10,8 @@ CONFIG_DIR="${XDG_CONFIG_HOME:-}"
 [[ "$CONFIG_DIR" == /* ]] || CONFIG_DIR="$HOME/.config"
 APP_DIR="$DATA_DIR/applications"
 ICON_DIR="$DATA_DIR/icons/hicolor/scalable/apps"
-AUTOSTART="$CONFIG_DIR/autostart/tuf-helper.desktop"
+AUTOSTART="$CONFIG_DIR/autostart/zervelith.desktop"
+LEGACY_AUTOSTART="$CONFIG_DIR/autostart/tuf-helper.desktop"
 
 BUILD=1
 UNINSTALL=0
@@ -26,7 +27,7 @@ Usage: ./scripts/install.sh [OPTIONS]
 Install Zervelith for the current desktop user (binary, SVG icon, and desktop launcher).
 
 Options:
-  --no-build    Install existing target/release/tuf-gui without running cargo build
+  --no-build    Install existing target/release/zervelith without running cargo build
   --uninstall   Remove installed binary, icon, and desktop entry
   -h, --help    Show this help message
 EOF
@@ -50,13 +51,19 @@ refresh_caches() {
 
 if [[ "$UNINSTALL" -eq 1 ]]; then
     if [[ -d "$APP_DIR" ]]; then
-        exec 9>"$APP_DIR/.tuf-helper-install.lock"
+        exec 9>"$APP_DIR/.zervelith-install.lock"
         flock -x 9
     fi
-    rm -f "$BIN_DIR/tuf-gui" "$ICON_DIR/tuf-helper.svg" "$APP_DIR/tuf-helper.desktop"
+    rm -f \
+        "$BIN_DIR/zervelith" "$ICON_DIR/zervelith.svg" "$APP_DIR/zervelith.desktop" \
+        "$BIN_DIR/tuf-gui" "$ICON_DIR/tuf-helper.svg" "$APP_DIR/tuf-helper.desktop"
     if [[ -f "$AUTOSTART" && ! -L "$AUTOSTART" ]] &&
-        grep -Fxq 'X-TUF-Helper-Managed=true' "$AUTOSTART"; then
+        grep -Fxq 'X-Zervelith-Managed=true' "$AUTOSTART"; then
         rm -f -- "$AUTOSTART"
+    fi
+    if [[ -f "$LEGACY_AUTOSTART" && ! -L "$LEGACY_AUTOSTART" ]] &&
+        grep -Fxq 'X-TUF-Helper-Managed=true' "$LEGACY_AUTOSTART"; then
+        rm -f -- "$LEGACY_AUTOSTART"
     fi
     refresh_caches
     echo "Removed Zervelith from $BIN_DIR and $DATA_DIR."
@@ -89,9 +96,9 @@ if [[ "$BIN_DIR" == *[=%]* ]]; then
     # in the executable token. Pass the path as a positional argument.
     # shellcheck disable=SC2016
     DESKTOP_EXEC='/bin/sh -c "exec \\"\\$0\\""'
-    DESKTOP_EXEC+=" $(desktop_quote "$BIN_DIR/tuf-gui")"
+    DESKTOP_EXEC+=" $(desktop_quote "$BIN_DIR/zervelith")"
 else
-    DESKTOP_EXEC="$(desktop_quote "$BIN_DIR/tuf-gui")"
+    DESKTOP_EXEC="$(desktop_quote "$BIN_DIR/zervelith")"
 fi
 
 if [[ "$BUILD" -eq 1 ]]; then
@@ -99,26 +106,26 @@ if [[ "$BUILD" -eq 1 ]]; then
     (
         cd "$ROOT_DIR"
         if git diff --quiet HEAD 2>/dev/null; then
-            TUF_HELPER_BUILD_COMMIT="$(git rev-parse HEAD)"
-            export TUF_HELPER_BUILD_COMMIT
+            ZERVELITH_BUILD_COMMIT="$(git rev-parse HEAD)"
+            export ZERVELITH_BUILD_COMMIT
         fi
-        cargo build --release -p tuf-gui --locked
+        cargo build --release -p zervelith --locked
     )
 fi
 
 TARGET_DIR="${CARGO_TARGET_DIR:-target}"
 [[ "$TARGET_DIR" == /* ]] || TARGET_DIR="$ROOT_DIR/$TARGET_DIR"
-BIN_SRC="$TARGET_DIR/release/tuf-gui"
+BIN_SRC="$TARGET_DIR/release/zervelith"
 if [[ ! -x "$BIN_SRC" ]]; then
     echo "Release binary not found at $BIN_SRC. Run without --no-build first." >&2
     exit 1
 fi
 
 install -d "$BIN_DIR" "$ICON_DIR" "$APP_DIR"
-exec 9>"$APP_DIR/.tuf-helper-install.lock"
+exec 9>"$APP_DIR/.zervelith-install.lock"
 flock -x 9
 
-destinations=("$BIN_DIR/tuf-gui" "$ICON_DIR/tuf-helper.svg" "$APP_DIR/tuf-helper.desktop")
+destinations=("$BIN_DIR/zervelith" "$ICON_DIR/zervelith.svg" "$APP_DIR/zervelith.desktop")
 staging=()
 replaced=0
 complete=false
@@ -154,7 +161,7 @@ for destination in "${destinations[@]}"; do
         echo "Cannot replace directory $destination." >&2
         exit 1
     fi
-    pending="$(mktemp -d "${destination%/*}/.tuf-helper.XXXXXXXX")"
+    pending="$(mktemp -d "${destination%/*}/.zervelith.XXXXXXXX")"
     staging+=("$pending")
     if [[ -e "$destination" || -L "$destination" ]]; then
         cp -a -- "$destination" "$pending/old"
@@ -166,29 +173,30 @@ if command -v strip >/dev/null 2>&1; then
     strip -s "${staging[0]}/new" 2>/dev/null || true
 fi
 
-install -m 0644 "$ROOT_DIR/assets/tuf-helper.svg" "${staging[1]}/new"
+install -m 0644 "$ROOT_DIR/assets/zervelith.svg" "${staging[1]}/new"
 while IFS= read -r line || [[ -n "$line" ]]; do
     if [[ "$line" == Exec=* ]]; then
         printf 'Exec=%s\n' "$DESKTOP_EXEC"
     else
         printf '%s\n' "$line"
     fi
-done < "$ROOT_DIR/packaging/tuf-helper.desktop" > "${staging[2]}/tuf-helper.desktop"
-chmod 0644 "${staging[2]}/tuf-helper.desktop"
+done < "$ROOT_DIR/packaging/zervelith.desktop" > "${staging[2]}/zervelith.desktop"
+chmod 0644 "${staging[2]}/zervelith.desktop"
 if command -v desktop-file-validate >/dev/null 2>&1; then
-    desktop-file-validate "${staging[2]}/tuf-helper.desktop"
+    desktop-file-validate "${staging[2]}/zervelith.desktop"
 fi
 
-staged_files=("${staging[0]}/new" "${staging[1]}/new" "${staging[2]}/tuf-helper.desktop")
+staged_files=("${staging[0]}/new" "${staging[1]}/new" "${staging[2]}/zervelith.desktop")
 for i in "${!destinations[@]}"; do
     replaced=$((i+1))
     mv -fT -- "${staged_files[i]}" "${destinations[i]}"
 done
 complete=true
+rm -f "$BIN_DIR/tuf-gui" "$ICON_DIR/tuf-helper.svg" "$APP_DIR/tuf-helper.desktop"
 refresh_caches
 
-echo "Installed Zervelith to $BIN_DIR/tuf-gui"
-echo "Launcher installed at $APP_DIR/tuf-helper.desktop"
+echo "Installed Zervelith to $BIN_DIR/zervelith"
+echo "Launcher installed at $APP_DIR/zervelith.desktop"
 if ! ls /dev/i2c-* >/dev/null 2>&1; then
     echo "Note: No /dev/i2c-* devices detected. Load 'i2c-dev' (sudo modprobe i2c-dev) for external DDC/CI monitors."
 elif [[ ! -w /dev/i2c-0 ]] && ! sh -c 'for f in /dev/i2c-*; do [ -w "$f" ] && exit 0; done; exit 1' 2>/dev/null; then
