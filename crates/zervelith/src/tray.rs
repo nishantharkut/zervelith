@@ -11,7 +11,7 @@ use crate::{AppWindow, TuningAction};
 
 /// System tray (`ksni` StatusNotifierItem) providing adaptive quick profile, battery, and display controls.
 #[derive(Clone)]
-pub struct TufTray {
+pub struct ZervelithTray {
     pub ui: Weak<AppWindow>,
     pub watcher_online: Arc<AtomicBool>,
     pub registered: Arc<AtomicBool>,
@@ -20,16 +20,16 @@ pub struct TufTray {
     pub icon: Option<ksni::Icon>,
 }
 
-impl ksni::Tray for TufTray {
+impl ksni::Tray for ZervelithTray {
     fn id(&self) -> String {
-        "io.github.nishantharkut.TufHelper".into()
+        "io.github.nishantharkut.Zervelith".into()
     }
 
     fn icon_name(&self) -> String {
         if self.icon.is_some() {
             String::new()
         } else {
-            "tuf-helper".into()
+            "zervelith".into()
         }
     }
 
@@ -167,7 +167,7 @@ impl ksni::Tray for TufTray {
     }
 }
 
-impl TufTray {
+impl ZervelithTray {
     fn show_fallback(&self) {
         let _ = self.ui.upgrade_in_event_loop(|app| show_fallback(&app));
     }
@@ -191,15 +191,15 @@ pub(crate) fn show_fallback(app: &AppWindow) {
 
 /// Keep blocking registration and menu updates off the Slint event loop.
 /// Dropping the sender stops this service.
-pub fn spawn(tray: TufTray) -> std::io::Result<mpsc::Sender<()>> {
+pub fn spawn(tray: ZervelithTray) -> std::io::Result<mpsc::Sender<()>> {
     let (stop, receiver) = mpsc::channel();
     std::thread::Builder::new()
-        .name("tuf-tray".into())
+        .name("zervelith-tray".into())
         .spawn(move || run(tray, receiver))?;
     Ok(stop)
 }
 
-fn run(tray: TufTray, stop: mpsc::Receiver<()>) {
+fn run(tray: ZervelithTray, stop: mpsc::Receiver<()>) {
     loop {
         tray.watcher_online.store(true, Ordering::Release);
         let handle = match tray.clone().assume_sni_available(true).spawn() {
@@ -270,7 +270,7 @@ fn status_notifier_host_available() -> zbus::Result<bool> {
 
 pub fn load_tray_icon() -> Option<ksni::Icon> {
     let icon =
-        slint::Image::load_from_svg_data(include_bytes!("../../../assets/tuf-helper.svg")).ok()?;
+        slint::Image::load_from_svg_data(include_bytes!("../../../assets/zervelith.svg")).ok()?;
     let buffer = icon.to_rgba8()?;
     let mut data = Vec::with_capacity(buffer.as_bytes().len());
     for &[r, g, b, a] in buffer.as_bytes().as_chunks::<4>().0 {

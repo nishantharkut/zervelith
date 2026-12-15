@@ -139,18 +139,18 @@ pub fn spawn(queue: HardwareQueue, ui: Weak<AppWindow>) -> SignalHandle {
     let asus_tx = ev_tx.clone();
     let asus_stop = stop.clone();
     let _ = thread::Builder::new()
-        .name("tuf-sig-asus".into())
+        .name("zervelith-sig-asus".into())
         .spawn(move || listen_asusd(&asus_tx, &asus_stop));
 
     let upower_tx = ev_tx.clone();
     let upower_stop = stop.clone();
     let _ = thread::Builder::new()
-        .name("tuf-sig-upower".into())
+        .name("zervelith-sig-upower".into())
         .spawn(move || listen_upower(&upower_tx, &upower_stop));
 
     for (name, path) in [
-        ("tuf-sig-ppd", "/org/freedesktop/UPower/PowerProfiles"),
-        ("tuf-sig-ppd-legacy", "/net/hadess/PowerProfiles"),
+        ("zervelith-sig-ppd", "/org/freedesktop/UPower/PowerProfiles"),
+        ("zervelith-sig-ppd-legacy", "/net/hadess/PowerProfiles"),
     ] {
         let pp_tx = ev_tx.clone();
         let pp_stop = stop.clone();
@@ -162,30 +162,30 @@ pub fn spawn(queue: HardwareQueue, ui: Weak<AppWindow>) -> SignalHandle {
     let owner_tx = ev_tx.clone();
     let owner_stop = stop.clone();
     let _ = thread::Builder::new()
-        .name("tuf-sig-service-owner".into())
+        .name("zervelith-sig-service-owner".into())
         .spawn(move || listen_system_service_changes(&owner_tx, &owner_stop));
 
     // Match rules can be installed before the compositor service owns its name.
     let mutter_monitors_tx = ev_tx.clone();
     let mutter_monitors_stop = stop.clone();
     let _ = thread::Builder::new()
-        .name("tuf-sig-mutter".into())
+        .name("zervelith-sig-mutter".into())
         .spawn(move || listen_mutter_monitors(&mutter_monitors_tx, &mutter_monitors_stop));
 
     let mutter_props_stop = stop.clone();
     let _ = thread::Builder::new()
-        .name("tuf-sig-backlight".into())
+        .name("zervelith-sig-backlight".into())
         .spawn(move || listen_mutter_properties(&ev_tx, &mutter_props_stop));
 
     let portal_ui = ui.clone();
     let portal_stop = stop.clone();
     let _ = thread::Builder::new()
-        .name("tuf-sig-portal".into())
+        .name("zervelith-sig-portal".into())
         .spawn(move || listen_portal_theme(portal_ui, &portal_stop));
 
     let dispatch_stop = stop.clone();
     let _ = thread::Builder::new()
-        .name("tuf-sig-dispatch".into())
+        .name("zervelith-sig-dispatch".into())
         .spawn(move || debounce_loop(ev_rx, queue, dispatch_stop));
 
     SignalHandle { stop }

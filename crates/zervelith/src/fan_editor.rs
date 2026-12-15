@@ -2,8 +2,8 @@ use std::fmt::Write;
 use std::time::{Duration, Instant};
 
 use slint::{Model, ModelRc, SharedString, VecModel};
-use tuf_core::dbus::asus_client::{FanCurveEdit, FanCurveProfile};
-use tuf_core::{is_responsive_fan_curve, Profile};
+use zervelith_core::dbus::asus_client::{FanCurveEdit, FanCurveProfile};
+use zervelith_core::{is_responsive_fan_curve, Profile};
 
 use crate::{controls, AppWindow};
 

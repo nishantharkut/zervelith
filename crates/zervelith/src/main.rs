@@ -21,12 +21,12 @@ use zbus::fdo::{RequestNameFlags, RequestNameReply};
 
 use controls::{CliCommand, ThemePreference};
 use hardware::{Action, ActionOutcome, DisplayRefreshSelection, HardwareQueue, PropKey};
-use tray::{load_tray_icon, TufTray};
+use tray::{load_tray_icon, ZervelithTray};
 
 slint::include_modules!();
 
-const APP_NAME: &str = "io.github.nishantharkut.TufHelper";
-const APP_PATH: &str = "/io/github/nishantharkut/TufHelper";
+const APP_NAME: &str = "io.github.nishantharkut.Zervelith";
+const APP_PATH: &str = "/io/github/nishantharkut/Zervelith";
 const CONTROL_DBUS_TIMEOUT: Duration = Duration::from_secs(2);
 const SHORTCUT_WORKER_TIMEOUT: Duration = Duration::from_secs(12);
 const SHORTCUT_DBUS_TIMEOUT: Duration = Duration::from_secs(15);
@@ -83,7 +83,7 @@ struct Activation {
     queue: HardwareQueue,
 }
 
-#[zbus::interface(name = "io.github.nishantharkut.TufHelper")]
+#[zbus::interface(name = "io.github.nishantharkut.Zervelith")]
 impl Activation {
     fn show(&self) -> zbus::fdo::Result<()> {
         show_window(&self.ui)
@@ -166,7 +166,7 @@ impl Activation {
 fn require_selected_target(
     app: &AppWindow,
     sender: &HardwareQueue,
-) -> Option<tuf_core::dbus::display::DisplayTarget> {
+) -> Option<zervelith_core::dbus::display::DisplayTarget> {
     if let Some(target) = sender.selected_target(app) {
         return Some(target);
     }
@@ -222,14 +222,14 @@ fn selected_connector(app: &AppWindow) -> Option<String> {
     (!conn.is_empty()).then(|| conn.to_string())
 }
 
-fn observed_tuning_context(app: &AppWindow) -> tuf_core::dbus::asus_client::TuningContext {
+fn observed_tuning_context(app: &AppWindow) -> zervelith_core::dbus::asus_client::TuningContext {
     let profile = u32::try_from(app.get_profile_id()).ok();
     let ac_online = match app.get_ac_status().as_str() {
         "Connected" => Some(true),
         "Disconnected" => Some(false),
         _ => None,
     };
-    tuf_core::dbus::asus_client::TuningContext { profile, ac_online }
+    zervelith_core::dbus::asus_client::TuningContext { profile, ac_online }
 }
 
 fn apply_theme_preference(app: &AppWindow, preference: ThemePreference) {
@@ -719,9 +719,9 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
     app.on_display_rgb_channel_changed(move |channel_idx, value| {
         if let Some(app) = ui.upgrade() {
             let channel = match channel_idx {
-                0 => tuf_core::dbus::display::RgbChannel::Red,
-                1 => tuf_core::dbus::display::RgbChannel::Green,
-                2 => tuf_core::dbus::display::RgbChannel::Blue,
+                0 => zervelith_core::dbus::display::RgbChannel::Red,
+                1 => zervelith_core::dbus::display::RgbChannel::Green,
+                2 => zervelith_core::dbus::display::RgbChannel::Blue,
                 _ => return,
             };
             let Some(target) = require_selected_target(&app, &sender) else {
@@ -1087,7 +1087,7 @@ fn configure_startup_activation() -> Result<(), slint::PlatformError> {
 
 fn usage_text() -> &'static str {
     concat!(
-        "Usage: tuf-gui [OPTION]\n\n",
+        "Usage: zervelith [OPTION]\n\n",
         "Options:\n",
         "  --minimized                          Start hidden in the system tray\n",
         "  --toggle                             Toggle main window visibility\n",
@@ -1172,20 +1172,20 @@ fn run_profile_shortcut() -> Result<(), Box<dyn std::error::Error>> {
         Err(err) if is_instance_absent(&err) => {}
         Err(err) => return Err(err.into()),
     }
-    if let Ok(client) = tuf_core::AsusDbusClient::new() {
+    if let Ok(client) = zervelith_core::AsusDbusClient::new() {
         if let Ok(profile) = client.cycle_profile() {
             println!("Operating mode: {}", profile.as_str());
             return Ok(());
         }
     }
-    let ppd = tuf_core::platform::PowerProfilesClient::new()?;
+    let ppd = zervelith_core::platform::PowerProfilesClient::new()?;
     let avail = ppd.available_profiles().unwrap_or_default();
     let cur = ppd.active_profile()?;
     let order = if avail.is_empty() {
         vec![
-            tuf_core::Profile::Balanced,
-            tuf_core::Profile::Performance,
-            tuf_core::Profile::Quiet,
+            zervelith_core::Profile::Balanced,
+            zervelith_core::Profile::Performance,
+            zervelith_core::Profile::Quiet,
         ]
     } else {
         avail
@@ -1208,7 +1208,7 @@ fn run_brightness_shortcut(delta: i32) -> Result<(), Box<dyn std::error::Error>>
         Err(err) if is_instance_absent(&err) => {}
         Err(err) => return Err(err.into()),
     }
-    let client = tuf_core::dbus::display::DisplayClient::new()?;
+    let client = zervelith_core::dbus::display::DisplayClient::new()?;
     let settings = controls::load_settings()?;
     let target = client.resolve_display_target(None)?;
     let floor = controls::floor_for_target(&settings, &target);
@@ -1230,7 +1230,7 @@ fn run_laptop_brightness_shortcut(delta: i32) -> Result<(), Box<dyn std::error::
         Err(err) if is_instance_absent(&err) => {}
         Err(err) => return Err(err.into()),
     }
-    let next = tuf_core::dbus::display::DisplayClient::new()?.step_builtin_brightness(delta)?;
+    let next = zervelith_core::dbus::display::DisplayClient::new()?.step_builtin_brightness(delta)?;
     println!("Laptop brightness: {next}%");
     Ok(())
 }
@@ -1246,15 +1246,15 @@ fn run_monitor_input_shortcut(code: u16) -> Result<(), Box<dyn std::error::Error
         Err(err) if is_instance_absent(&err) => {}
         Err(err) => return Err(err.into()),
     }
-    let client = tuf_core::dbus::display::DisplayClient::new()?;
+    let client = zervelith_core::dbus::display::DisplayClient::new()?;
     let target = client.resolve_display_target(None)?;
     let label = target.display_label();
     match client.set_input_source_targeted(&target, code) {
-        Ok(tuf_core::dbus::display::VcpWriteStatus::Verified) => {
+        Ok(zervelith_core::dbus::display::VcpWriteStatus::Verified) => {
             println!("{label} input set to 0x{code:02X} (verified)");
             Ok(())
         }
-        Ok(tuf_core::dbus::display::VcpWriteStatus::AcceptedUnverified { detail }) => {
+        Ok(zervelith_core::dbus::display::VcpWriteStatus::AcceptedUnverified { detail }) => {
             Err(detail.into())
         }
         Err(err) => Err(format!("Failed to set input 0x{code:02X} on {label}: {err}").into()),
@@ -1262,7 +1262,7 @@ fn run_monitor_input_shortcut(code: u16) -> Result<(), Box<dyn std::error::Error
 }
 
 fn run_list_displays() -> Result<(), Box<dyn std::error::Error>> {
-    let snap = tuf_core::dbus::display::DisplayClient::new()?.snapshot(true)?;
+    let snap = zervelith_core::dbus::display::DisplayClient::new()?.snapshot(true)?;
     println!("Backend: {}", snap.topology_backend);
     if snap.builtin_available {
         println!(
@@ -1349,7 +1349,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     configure_renderer();
     configure_startup_activation()?;
 
-    let _ = slint::set_xdg_app_id("tuf-helper");
+    let _ = slint::set_xdg_app_id("zervelith");
     let app = AppWindow::new()?;
     let settings = if demo_mode {
         controls::AppSettings {
@@ -1437,7 +1437,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tray_stop = if demo_mode {
         None
     } else {
-        let tray = TufTray {
+        let tray = ZervelithTray {
             ui: app.as_weak(),
             watcher_online: Arc::new(AtomicBool::new(true)),
             registered: tray_available.clone(),
@@ -1465,9 +1465,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let worker = std::thread::Builder::new()
         .name(
             if demo_mode {
-                "tuf-demo-worker"
+                "zervelith-demo-worker"
             } else {
-                "tuf-hardware"
+                "zervelith-hw"
             }
             .into(),
         )
@@ -1484,7 +1484,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (sample_sender, sample_requests) = sync_channel(1);
     let ui = app.as_weak();
     std::thread::Builder::new()
-        .name("tuf-sensors".into())
+        .name("zervelith-sensors".into())
         .spawn(move || {
             if let Some(hint) = demo_hint {
                 telemetry::run_demo(sample_requests, ui, hint);
@@ -1742,7 +1742,7 @@ mod tests {
         assert!(!app.get_busy());
         assert!(app.get_status_error());
         queue.seed_external_displays_for_test(vec![
-            tuf_core::dbus::display::ExternalDisplaySnapshot {
+            zervelith_core::dbus::display::ExternalDisplaySnapshot {
                 id: "DP-2".into(),
                 attachment_revision: 1,
                 ..Default::default()
@@ -1790,7 +1790,7 @@ mod tests {
             &actions[2],
             Action::DisplayRgbChannel {
                 target,
-                channel: tuf_core::dbus::display::RgbChannel::Green,
+                channel: zervelith_core::dbus::display::RgbChannel::Green,
                 value: 77
             } if target.connector == "DP-2"
         ));
@@ -1839,7 +1839,7 @@ mod tests {
 
     #[test]
     fn phase_3a_fan_editor_ui_interactions_boundaries_tab_roundtrip_and_gated_reset() {
-        use tuf_core::dbus::asus_client::FanCurveProfile;
+        use zervelith_core::dbus::asus_client::FanCurveProfile;
 
         i_slint_backend_testing::init_no_event_loop();
         let app = AppWindow::new().unwrap();

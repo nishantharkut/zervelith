@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 #[cfg(test)]
-use tuf_core::dbus::display::DdcAccessStatus;
-use tuf_core::{
+use zervelith_core::dbus::display::DdcAccessStatus;
+use zervelith_core::{
     dbus::asus_client::{
         AutomationApplyReport, FanCurveEdit, FanCurveProfile, FanLayoutSupport, GpuModeState,
         PlatformAutomationState, TuningContext,
@@ -3084,7 +3084,7 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                         }
                     } else if let Some(ac) = (pending_topology.is_none()
                         && topology_result.is_none())
-                    .then(tuf_core::battery::system_ac_online)
+                    .then(zervelith_core::battery::system_ac_online)
                     .flatten()
                     {
                         if let (Some((current, _, _)), Some(target)) = (
@@ -3633,7 +3633,7 @@ fn snapshot_same_monitor(prev: &ExternalDisplaySnapshot, next: &ExternalDisplayS
 
 pub(crate) fn merge_display_snapshot(
     cache: &mut DisplaySelectionState,
-    disp: tuf_core::dbus::display::DisplaySnapshot,
+    disp: zervelith_core::dbus::display::DisplaySnapshot,
     force_ddc: bool,
 ) -> bool {
     let probe_needed = !force_ddc
@@ -3934,7 +3934,7 @@ impl Action {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tuf_core::ddcci_linux::EdidSummary;
+    use zervelith_core::ddcci_linux::EdidSummary;
 
     fn target(connector: &str) -> DisplayTarget {
         DisplayTarget {
@@ -4276,14 +4276,14 @@ mod tests {
             input_source: Some(0x11),
             ..Default::default()
         };
-        let mut full = tuf_core::dbus::display::DisplaySnapshot::default();
+        let mut full = zervelith_core::dbus::display::DisplaySnapshot::default();
         full.external_displays.push(ext.clone());
         merge_display_snapshot(&mut cache, full, true);
         assert_eq!(cache.externals[0].brightness, Some(80));
         assert_eq!(cache.externals[0].input_source, Some(0x11));
 
         // Fast Poll with same monitor EDID preserves DDC fields.
-        let mut poll = tuf_core::dbus::display::DisplaySnapshot::default();
+        let mut poll = zervelith_core::dbus::display::DisplaySnapshot::default();
         poll.external_displays.push(ExternalDisplaySnapshot {
             id: "HDMI-A-1".into(),
             name: "External MCCS Monitor".into(),
@@ -4297,7 +4297,7 @@ mod tests {
         assert_eq!(cache.externals[0].input_source, Some(0x11));
 
         // Fast Poll with swapped monitor EDID on same port does NOT leak stale DDC state.
-        let mut swapped = tuf_core::dbus::display::DisplaySnapshot::default();
+        let mut swapped = zervelith_core::dbus::display::DisplaySnapshot::default();
         swapped.external_displays.push(ExternalDisplaySnapshot {
             id: "HDMI-A-1".into(),
             name: "Dell U2723QE".into(),
@@ -4921,7 +4921,7 @@ mod tests {
             selected_connector: Some("DP-1".into()),
             ..Default::default()
         };
-        let mut next = tuf_core::dbus::display::DisplaySnapshot::default();
+        let mut next = zervelith_core::dbus::display::DisplaySnapshot::default();
         next.external_displays.push(ExternalDisplaySnapshot {
             id: "DP-1".into(),
             drm_device: Some("card1".into()),

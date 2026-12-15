@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use slint::{SharedString, Weak};
-use tuf_core::{graphics::NvidiaRuntime, BatteryInfo, BatteryScanner, HwmonScanner, Sensors};
+use zervelith_core::{graphics::NvidiaRuntime, BatteryInfo, BatteryScanner, HwmonScanner, Sensors};
 
 use crate::AppWindow;
 
@@ -22,7 +22,7 @@ const MAX_GAP: Duration = Duration::from_secs(4);
 const MAX_SAMPLES: usize = 121;
 
 pub fn is_ac_online() -> Option<bool> {
-    tuf_core::battery::system_ac_online()
+    zervelith_core::battery::system_ac_online()
 }
 
 #[derive(Default)]
