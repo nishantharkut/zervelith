@@ -1230,7 +1230,8 @@ fn run_laptop_brightness_shortcut(delta: i32) -> Result<(), Box<dyn std::error::
         Err(err) if is_instance_absent(&err) => {}
         Err(err) => return Err(err.into()),
     }
-    let next = zervelith_core::dbus::display::DisplayClient::new()?.step_builtin_brightness(delta)?;
+    let next =
+        zervelith_core::dbus::display::DisplayClient::new()?.step_builtin_brightness(delta)?;
     println!("Laptop brightness: {next}%");
     Ok(())
 }
