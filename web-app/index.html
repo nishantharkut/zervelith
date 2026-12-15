@@ -18,7 +18,7 @@
   <meta name="twitter:description" content="Native monitor, cooling, graphics and power controls for Linux." />
   <meta name="twitter:image" content="https://nishantharkut.github.io/zervelith/assets/og-preview.png" />
   <title>Zervelith — Hardware controls for Linux</title>
-  <link rel="icon" href="assets/tuf-helper.svg" />
+  <link rel="icon" href="assets/zervelith.svg" />
   <link rel="stylesheet" href="style.css" />
   <script defer src="script.js"></script>
   <link rel="preload" as="image" href="assets/display-controls.png" />
@@ -28,7 +28,7 @@
 
   <header class="site-header">
     <div class="wrap header">
-      <a class="brand" href="#main"><img alt="" height="34" src="assets/tuf-helper.svg" width="34" />Zervelith</a>
+      <a class="brand" href="#main"><img alt="" height="34" src="assets/zervelith.svg" width="34" />Zervelith</a>
       <nav aria-label="Main navigation">
         <a href="#explore">Explore</a>
         <a href="#why">Why Zervelith</a>
@@ -240,7 +240,7 @@
             <p>Rapid slider changes for the same target can replace pending requests rather than fill the bounded hardware queue. Already-running writes are not cancelled. Sensor sampling runs separately.</p>
             <button class="lab-action" id="run-queue" type="button">Replay slider changes <span>↻</span></button>
             <p class="lab-status" id="queue-status" role="status">Illustrative pending requests: 30% → 75%.</p>
-            <a href="https://github.com/nishantharkut/zervelith/blob/main/crates/tuf-gui/src/hardware.rs">Read queue implementation <svg aria-hidden="true" class="arrow-icon" fill="none" height="16" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" viewBox="0 0 24 24" width="16"><path d="M7 17 17 7M7 7h10v10"></path></svg></a>
+            <a href="https://github.com/nishantharkut/zervelith/blob/main/crates/zervelith/src/hardware.rs">Read queue implementation <svg aria-hidden="true" class="arrow-icon" fill="none" height="16" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" viewBox="0 0 24 24" width="16"><path d="M7 17 17 7M7 7h10v10"></path></svg></a>
           </div>
         </div>
 
@@ -323,7 +323,7 @@
               <input id="fan-duty" max="100" min="65" step="1" type="range" value="88" />
             </div>
             <p class="lab-status" id="fan-status" role="status">80°C duty check passes. Other checks still required.</p>
-            <a href="https://github.com/nishantharkut/zervelith/blob/main/crates/tuf-gui/ui/tabs/cooling.slint">Explore cooling controls <svg aria-hidden="true" class="arrow-icon" fill="none" height="16" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" viewBox="0 0 24 24" width="16"><path d="M7 17 17 7M7 7h10v10"></path></svg></a>
+            <a href="https://github.com/nishantharkut/zervelith/blob/main/crates/zervelith/ui/tabs/cooling.slint">Explore cooling controls <svg aria-hidden="true" class="arrow-icon" fill="none" height="16" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" viewBox="0 0 24 24" width="16"><path d="M7 17 17 7M7 7h10v10"></path></svg></a>
           </div>
         </div>
       </div>
@@ -430,7 +430,7 @@
               <li>Rotation</li>
               <li>Internal panel overdrive on supported ASUS hardware</li>
             </ul>
-            <a class="plain" href="https://github.com/nishantharkut/zervelith/blob/main/crates/tuf-gui/ui/tabs/display.slint">View implementation <svg aria-hidden="true" class="arrow-icon" fill="none" height="16" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" viewBox="0 0 24 24" width="16"><path d="M7 17 17 7M7 7h10v10"></path></svg></a>
+            <a class="plain" href="https://github.com/nishantharkut/zervelith/blob/main/crates/zervelith/ui/tabs/display.slint">View implementation <svg aria-hidden="true" class="arrow-icon" fill="none" height="16" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" viewBox="0 0 24 24" width="16"><path d="M7 17 17 7M7 7h10v10"></path></svg></a>
           </div>
         </details>
         <details open>
@@ -447,7 +447,7 @@
               <li>Monitor speaker volume and mute</li>
               <li>PipeWire system audio fallback</li>
             </ul>
-            <a class="plain" href="https://github.com/nishantharkut/zervelith/blob/main/crates/tuf-core/src/display/mod.rs">View implementation <svg aria-hidden="true" class="arrow-icon" fill="none" height="16" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" viewBox="0 0 24 24" width="16"><path d="M7 17 17 7M7 7h10v10"></path></svg></a>
+            <a class="plain" href="https://github.com/nishantharkut/zervelith/blob/main/crates/zervelith-core/src/display/mod.rs">View implementation <svg aria-hidden="true" class="arrow-icon" fill="none" height="16" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" viewBox="0 0 24 24" width="16"><path d="M7 17 17 7M7 7h10v10"></path></svg></a>
           </div>
         </details>
         <details>
@@ -461,7 +461,7 @@
               <li>GPU MUX modes and cancel queued change</li>
               <li>NVIDIA runtime state and routed outputs</li>
             </ul>
-            <a class="plain" href="https://github.com/nishantharkut/zervelith/blob/main/crates/tuf-gui/src/hardware.rs">View implementation <svg aria-hidden="true" class="arrow-icon" fill="none" height="16" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" viewBox="0 0 24 24" width="16"><path d="M7 17 17 7M7 7h10v10"></path></svg></a>
+            <a class="plain" href="https://github.com/nishantharkut/zervelith/blob/main/crates/zervelith/src/hardware.rs">View implementation <svg aria-hidden="true" class="arrow-icon" fill="none" height="16" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" viewBox="0 0 24 24" width="16"><path d="M7 17 17 7M7 7h10v10"></path></svg></a>
           </div>
         </details>
         <details>
@@ -477,7 +477,7 @@
               <li>Validated fan curve changes</li>
               <li>Polling pauses when hidden</li>
             </ul>
-            <a class="plain" href="https://github.com/nishantharkut/zervelith/blob/main/crates/tuf-gui/ui/tabs/cooling.slint">View implementation <svg aria-hidden="true" class="arrow-icon" fill="none" height="16" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" viewBox="0 0 24 24" width="16"><path d="M7 17 17 7M7 7h10v10"></path></svg></a>
+            <a class="plain" href="https://github.com/nishantharkut/zervelith/blob/main/crates/zervelith/ui/tabs/cooling.slint">View implementation <svg aria-hidden="true" class="arrow-icon" fill="none" height="16" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" viewBox="0 0 24 24" width="16"><path d="M7 17 17 7M7 7h10v10"></path></svg></a>
           </div>
         </details>
         <details>
@@ -494,7 +494,7 @@
               <li>Link CPU energy preference</li>
               <li>Disable NVIDIA Powerd on battery where supported</li>
             </ul>
-            <a class="plain" href="https://github.com/nishantharkut/zervelith/blob/main/crates/tuf-gui/ui/tabs/battery.slint">View implementation <svg aria-hidden="true" class="arrow-icon" fill="none" height="16" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" viewBox="0 0 24 24" width="16"><path d="M7 17 17 7M7 7h10v10"></path></svg></a>
+            <a class="plain" href="https://github.com/nishantharkut/zervelith/blob/main/crates/zervelith/ui/tabs/battery.slint">View implementation <svg aria-hidden="true" class="arrow-icon" fill="none" height="16" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" viewBox="0 0 24 24" width="16"><path d="M7 17 17 7M7 7h10v10"></path></svg></a>
           </div>
         </details>
         <details>
@@ -507,7 +507,7 @@
               <li>Preset swatches</li>
               <li>Custom hex colours</li>
             </ul>
-            <a class="plain" href="https://github.com/nishantharkut/zervelith/blob/main/crates/tuf-gui/ui/tabs/lighting.slint">View implementation <svg aria-hidden="true" class="arrow-icon" fill="none" height="16" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" viewBox="0 0 24 24" width="16"><path d="M7 17 17 7M7 7h10v10"></path></svg></a>
+            <a class="plain" href="https://github.com/nishantharkut/zervelith/blob/main/crates/zervelith/ui/tabs/lighting.slint">View implementation <svg aria-hidden="true" class="arrow-icon" fill="none" height="16" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" viewBox="0 0 24 24" width="16"><path d="M7 17 17 7M7 7h10v10"></path></svg></a>
           </div>
         </details>
         <details>
@@ -519,7 +519,7 @@
               <li>System tray and quick panel</li>
               <li>Recover saved preferences</li>
             </ul>
-            <a class="plain" href="https://github.com/nishantharkut/zervelith/blob/main/crates/tuf-gui/src/tray.rs">View implementation <svg aria-hidden="true" class="arrow-icon" fill="none" height="16" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" viewBox="0 0 24 24" width="16"><path d="M7 17 17 7M7 7h10v10"></path></svg></a>
+            <a class="plain" href="https://github.com/nishantharkut/zervelith/blob/main/crates/zervelith/src/tray.rs">View implementation <svg aria-hidden="true" class="arrow-icon" fill="none" height="16" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" viewBox="0 0 24 24" width="16"><path d="M7 17 17 7M7 7h10v10"></path></svg></a>
           </div>
         </details>
         <details>
@@ -532,7 +532,7 @@
               <li>Privacy-redacted diagnostics</li>
               <li>Hardware-free native demo mode</li>
             </ul>
-            <a class="plain" href="https://github.com/nishantharkut/zervelith/blob/main/crates/tuf-gui/src/main.rs">View implementation <svg aria-hidden="true" class="arrow-icon" fill="none" height="16" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" viewBox="0 0 24 24" width="16"><path d="M7 17 17 7M7 7h10v10"></path></svg></a>
+            <a class="plain" href="https://github.com/nishantharkut/zervelith/blob/main/crates/zervelith/src/main.rs">View implementation <svg aria-hidden="true" class="arrow-icon" fill="none" height="16" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" viewBox="0 0 24 24" width="16"><path d="M7 17 17 7M7 7h10v10"></path></svg></a>
           </div>
         </details>
       </div>
@@ -549,8 +549,8 @@
         <div class="copy-card">
           <strong>Verify locally in seconds</strong>
           <ul>
-            <li>Run <code>tuf-gui --diagnose</code> for a privacy-redacted DDC/CI and sensor report.</li>
-            <li>Run <code>tuf-gui --demo</code> to explore the native Slint UI without touching hardware.</li>
+            <li>Run <code>zervelith --diagnose</code> for a privacy-redacted DDC/CI and sensor report.</li>
+            <li>Run <code>zervelith --demo</code> to explore the native Slint UI without touching hardware.</li>
           </ul>
         </div>
       </div>
@@ -600,7 +600,7 @@
           <span>↓</span>
           <div>HardwareQueue</div>
           <span>↓</span>
-          <div>tuf-core</div>
+          <div>zervelith-core</div>
           <span>↓</span>
           <div class="library-node">ddcci-linux <small>MIT OR Apache-2.0</small></div>
           <span>↓</span>
@@ -637,7 +637,7 @@
           <button aria-controls="install-panel" aria-selected="false" data-install="source" id="install-source" role="tab" tabindex="-1">Source</button>
         </div>
         <div aria-labelledby="install-deb" id="install-panel" role="tabpanel">
-          <p id="install-note">Download the .deb and SHA256SUMS from the v0.3.0 release (or update the filename for a newer release).</p>
+          <p id="install-note">Download the v0.3.0 .deb and SHA256SUMS (shipped with legacy tuf-gui filenames; source builds &amp; upcoming releases use zervelith).</p>
           <div class="code-area">
             <div class="code-bar">
               <span class="code-lang">sh</span>
@@ -659,9 +659,10 @@ awk -v file="$artifact" '$2 == file' SHA256SUMS |
   </main>
 
   <footer class="wrap footer">
-    <a class="brand" href="#main"><img alt="" height="28" src="assets/tuf-helper.svg" width="28" />Zervelith</a>
+    <a class="brand" href="#main"><img alt="" height="28" src="assets/zervelith.svg" width="28" />Zervelith</a>
     <p>Built by <a href="https://nishantharkut.tech">Nishant Harkut</a>.</p>
     <div>
+      <a href="https://github.com/nishantharkut/zervelith/blob/main/docs/ROADMAP.md">Roadmap <svg aria-hidden="true" class="arrow-icon" fill="none" height="16" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" viewBox="0 0 24 24" width="16"><path d="M7 17 17 7M7 7h10v10"></path></svg></a>
       <a href="https://github.com/nishantharkut/zervelith/issues">Report a bug <svg aria-hidden="true" class="arrow-icon" fill="none" height="16" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" viewBox="0 0 24 24" width="16"><path d="M7 17 17 7M7 7h10v10"></path></svg></a>
       <a href="https://github.com/nishantharkut/zervelith">Source <svg aria-hidden="true" class="arrow-icon" fill="none" height="16" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" viewBox="0 0 24 24" width="16"><path d="M7 17 17 7M7 7h10v10"></path></svg></a>
     </div>
