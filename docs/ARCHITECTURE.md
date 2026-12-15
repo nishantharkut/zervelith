@@ -4,9 +4,9 @@ Zervelith is organized into three workspace crates isolating Linux DDC/CI hardwa
 
 ```mermaid
 graph TD
-    subgraph tuf-gui ["tuf-gui (GPL-3.0-or-later)"]
+    subgraph zervelith ["zervelith (GPL-3.0-or-later)"]
         SLINT["Slint UI (app.slint · quick-panel.slint · components.slint · tabs/*.slint)"]
-        MAIN["main.rs (io.github.nishantharkut.TufHelper D-Bus · CLI)"]
+        MAIN["main.rs (io.github.nishantharkut.Zervelith D-Bus · CLI)"]
         TRAY["tray.rs (ksni StatusNotifierItem)"]
         DIAG["diagnose.rs (privacy-redacted --diagnose)"]
         CTRL["controls.rs (CLI · config.json · min-floor calibration · validation)"]
@@ -25,7 +25,7 @@ graph TD
         SIG --> SLINT
     end
 
-    subgraph tuf-core ["tuf-core (GPL-3.0-or-later)"]
+    subgraph zervelith-core ["zervelith-core (GPL-3.0-or-later)"]
         ASUS["dbus::asus_client (AsusDbusClient)"]
         PLAT["platform (UPower.PowerProfiles · SystemCapabilities)"]
         DISP["display (Mutter · KScreen · wlroots · X11 · DRM · logind · wpctl)"]
@@ -59,27 +59,27 @@ graph TD
 
 ## Concurrency, `HardwareQueue` & Reactive Signals
 
-`tuf-gui` coordinates UI rendering, hardware writes, sensor polling, and reactive D-Bus listeners across dedicated contexts (`crates/tuf-gui/src/`):
+`zervelith` coordinates UI rendering, hardware writes, sensor polling, and reactive D-Bus listeners across dedicated contexts (`crates/zervelith/src/`):
 
 1. **Main UI Thread (Slint / winit):**
-   - Renders `AppWindow` with modular views (`tabs/{system,cooling,display,lighting,battery}.slint` and `quick-panel.slint`), hosts the `io.github.nishantharkut.TufHelper` session D-Bus service (`/io/github/nishantharkut/TufHelper` exporting `Show`, `Toggle`, `CycleProfile`, `StepMonitorBrightness(i32)`, `StepLaptopBrightness(i32)`, and `SetMonitorInput(u16)`), and manages the `ksni` SNI system tray (`TufTray` with adaptive capability visibility).
+   - Renders `AppWindow` with modular views (`tabs/{system,cooling,display,lighting,battery}.slint` and `quick-panel.slint`), hosts the `io.github.nishantharkut.Zervelith` session D-Bus service (`/io/github/nishantharkut/Zervelith` exporting `Show`, `Toggle`, `CycleProfile`, `StepMonitorBrightness(i32)`, `StepLaptopBrightness(i32)`, and `SetMonitorInput(u16)`), and manages the `ksni` SNI system tray (`ZervelithTray` with adaptive capability visibility).
    - Uses draft properties so slider drags remain smooth while hardware writes commit cleanly on release (`released(v)`).
-   - Runs two visibility-gated `slint::Timer`s: a `1500 ms` sensor sample trigger (`tuf-sensors` via `sync_channel(1)`) and a `5 s` fallback fast poll trigger (`request_poll()`). Both pause automatically when hidden.
+   - Runs two visibility-gated `slint::Timer`s: a `1500 ms` sensor sample trigger (`zervelith-sensors` via `sync_channel(1)`) and a `5 s` fallback fast poll trigger (`request_poll()`). Both pause automatically when hidden.
 
 2. **Hardware Worker & `HardwareQueue` (`hardware.rs`):**
    - `HardwareQueue` (`Arc<(Mutex<QueueState>, Condvar)>`) separates queued commands (`actions: VecDeque<QueuedAction>`, max `16`) from coalesced `Fast` (`Poll`) and `Full` refresh requests.
    - **Slider Coalescing:** Rapid non-blocking slider changes (`BuiltinBrightness`, `LinkedBrightness`, `DisplayBrightness`, `DisplayContrast`, `DisplayRgb`, `DisplayVolume`) coalesce to the latest value per connector target in-place while preserving ordering and blocking `execute_blocking` replies.
    - **`Poll` (`RefreshKind::Fast`) vs `Full` (`RefreshKind::Full`):** `Full` runs `DisplayClient::snapshot(true)` across compositor topology, `/dev/i2c-*` DDC/CI registers, `0xF3` capabilities, `DdcAccessStatus` diagnostics, and PipeWire audio; `Poll` skips slow I2C and preserves cached monitor state only while connector + EDID match.
-   - **Adaptive Hardware Fallback:** When `asusd` is absent, `Snapshot::read_with_fallback`, `Action::Profile`, and `Action::CycleProfile` seamlessly operate via `tuf_core::platform::PowerProfilesClient` (`org.freedesktop.UPower.PowerProfiles` / `net.hadess.PowerProfiles`).
-   - **Linked Brightness & Floor Calibration (`controls.rs`):** Persisted in `${XDG_CONFIG_HOME:-$HOME/.config}/tuf-helper/config.json` (with migration from legacy `auto_refresh`), scaling normalized `0–100%` sliders linearly above per-monitor hardware floor offsets (`0–80%`).
+   - **Adaptive Hardware Fallback:** When `asusd` is absent, `Snapshot::read_with_fallback`, `Action::Profile`, and `Action::CycleProfile` seamlessly operate via `zervelith_core::platform::PowerProfilesClient` (`org.freedesktop.UPower.PowerProfiles` / `net.hadess.PowerProfiles`).
+   - **Linked Brightness & Floor Calibration (`controls.rs`):** Persisted in `${XDG_CONFIG_HOME:-$HOME/.config}/zervelith/config.json` (with automatic migration from legacy `~/.config/tuf-helper/config.json` and `auto_refresh`), scaling normalized `0–100%` sliders linearly above per-monitor hardware floor offsets (`0–80%`).
 
 3. **Reactive D-Bus Signal Listeners (`signals.rs`):**
    - `signals::spawn` starts event listeners with exponential backoff (`500 ms` to `10 s`) and `180 ms` burst debouncing (`500 ms` max cap):
-     - `tuf-sig-asus`: `/xyz/ljones` `PropertiesChanged`
-     - `tuf-sig-upower`: `/org/freedesktop/UPower` `PropertiesChanged` (`power = true`)
-     - `tuf-sig-ppd`: `/org/freedesktop/UPower/PowerProfiles` (or `/net/hadess/PowerProfiles`) `PropertiesChanged`
-     - `tuf-sig-mutter` & `tuf-sig-backlight`: spawned only when `org.gnome.Mutter.DisplayConfig` is active on the session bus
-     - `tuf-sig-portal`: `org.freedesktop.portal.Settings.SettingChanged` for automatic Dark/Light portal sync (preserving in-session manual theme toggles via `ThemeSync`)
+     - `zervelith-sig-asus`: `/xyz/ljones` `PropertiesChanged`
+     - `zervelith-sig-upower`: `/org/freedesktop/UPower` `PropertiesChanged` (`power = true`)
+     - `zervelith-sig-ppd`: `/org/freedesktop/UPower/PowerProfiles` (or `/net/hadess/PowerProfiles`) `PropertiesChanged`
+     - `zervelith-sig-mutter` & `zervelith-sig-backlight`: spawned only when `org.gnome.Mutter.DisplayConfig` is active on the session bus
+     - `zervelith-sig-portal`: `org.freedesktop.portal.Settings.SettingChanged` for automatic Dark/Light portal sync (preserving in-session manual theme toggles via `ThemeSync`)
 
 4. **Sensor Telemetry Worker (`telemetry.rs`):**
    - Reads `hwmon` (`k10temp`, `zenpower`, `coretemp`, `amdgpu`, `asus`, `thinkpad`, `dell_smm`, `nct*`/`it87*`), `power_supply`, and `/sys/class/drm` without waking a D3cold NVIDIA dGPU, hiding desktop battery controls when `BatteryScanner` reports no battery.
@@ -93,8 +93,8 @@ graph TD
 - **Fan Curve Staging and Recovery:** Checks the active profile, CPU tuning, fan layout, and BIOS automatic mode before staging edits. Then verifies daemon readback and the exposed hwmon modes. If staging or enablement fails, it attempts to restore BIOS automatic control where the profile still matches. These readings are software checks. Actual cooling response needs a hardware test.
 - **Testing without hardware mutation:**
   - `crates/ddcci-linux`: mock I2C/VCP frame decoding, quirk parsing, EDID matching, suspended dGPU skipping, and diagnostic classification tests.
-  - `crates/tuf-core`: isolated private `dbus-daemon` tests, synthetic sysfs `hwmon`/`battery`/`backlight` fixtures, and compositor parser tests (Mutter, KScreen, Hyprland, Sway, `xrandr`, DRM).
-  - `crates/tuf-gui`: queue coalescing, CLI parsing, redacted diagnostics, and headless `AppWindow` Slint UI tests across non-ASUS / no-battery / DDC-denied states.
+  - `crates/zervelith-core`: isolated private `dbus-daemon` tests, synthetic sysfs `hwmon`/`battery`/`backlight` fixtures, and compositor parser tests (Mutter, KScreen, Hyprland, Sway, `xrandr`, DRM).
+  - `crates/zervelith`: queue coalescing, CLI parsing, redacted diagnostics, and headless `AppWindow` Slint UI tests across non-ASUS / no-battery / DDC-denied states.
 
 ## Release Identity
 

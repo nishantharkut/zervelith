@@ -1,12 +1,12 @@
 # Multi-Display & VESA DDC/CI Guide
 
-Zervelith separates **compositor display topology & built-in panel control** (`tuf_core::display`) from the standalone **`ddcci-linux`** (`MIT OR Apache-2.0`) monitor I2C/MCCS crate so Linux multi-monitor setups work reliably across desktop environments without proprietary vendor tools.
+Zervelith separates **compositor display topology & built-in panel control** (`zervelith_core::display`) from the standalone **`ddcci-linux`** (`MIT OR Apache-2.0`) monitor I2C/MCCS crate so Linux multi-monitor setups work reliably across desktop environments without proprietary vendor tools.
 
 ---
 
 ## Compositor & Built-In Panel Backends
 
-`DisplayClient` (`crates/tuf-core/src/display/`) selects the active compositor backend cleanly in priority order:
+`DisplayClient` (`crates/zervelith-core/src/display/`) selects the active compositor backend cleanly in priority order:
 
 | Priority | Backend | Mechanisms Used | Refresh / Rotation |
 | --- | --- | --- | --- |
@@ -41,7 +41,7 @@ External monitor controls live in [`crates/ddcci-linux`](../crates/ddcci-linux):
 
 ## Setup for Non-Root DDC/CI Access
 
-1. **Check `tuf-gui --diagnose` or the in-app banner:** If DDC/CI reports `PermissionDenied` or `KernelModuleMissing`, `ddcci-linux` surfaces exact remediation instructions cleanly.
+1. **Check `zervelith --diagnose` or the in-app banner:** If DDC/CI reports `PermissionDenied` or `KernelModuleMissing`, `ddcci-linux` surfaces exact remediation instructions cleanly.
 2. **Enable `i2c-dev` + session `uaccess` rule:**
    - The `v0.3.0` Debian package installs `/usr/lib/udev/rules.d/60-ddcci-linux-i2c.rules` and `/usr/lib/modules-load.d/ddcci-linux.conf` automatically.
    - For Arch (`packaging/aur/PKGBUILD`), portable tarball, or manual source installs:

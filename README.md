@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="assets/tuf-helper.svg" alt="Zervelith emblem" width="72" height="72" />
+  <img src="assets/zervelith.svg" alt="Zervelith emblem" width="72" height="72" />
   <h1>Zervelith</h1>
   <p>
     <strong>Linux Display &amp; Hardware Control Center</strong><br />
@@ -19,7 +19,8 @@
     <a href="#architecture">Architecture</a> &middot;
     <a href="#installation">Install</a> &middot;
     <a href="#standalone-rust-library-ddcci-linux">ddcci-linux</a> &middot;
-    <a href="docs/DISPLAY_AND_DDCCI.md">DDC/CI Guide</a>
+    <a href="docs/DISPLAY_AND_DDCCI.md">DDC/CI Guide</a> &middot;
+    <a href="docs/ROADMAP.md">Roadmap</a>
   </p>
 </div>
 
@@ -101,14 +102,14 @@ If you use [G-Helper](https://github.com/seerge/g-helper) on Windows, the closes
 
 ```mermaid
 flowchart LR
-    CLI["CLI & Shortcuts<br/>io.github.nishantharkut.TufHelper"] --> UI["Slint UI (tuf-gui)<br/>Yaru Dark / Light / System"]
+    CLI["CLI & Shortcuts<br/>io.github.nishantharkut.Zervelith"] --> UI["Slint UI (zervelith)<br/>Yaru Dark / Light / System"]
     SIG["D-Bus Signals<br/>asusd · Mutter · UPower · Portal"] -->|"Debounced"| UI
-    UI -->|"HardwareQueue"| HW["tuf-hardware Worker"]
+    UI -->|"HardwareQueue"| HW["zervelith-hw Worker"]
     CLI -->|"execute_blocking"| HW
-    UI -->|"1.5s visible tick"| SENS["tuf-sensors Worker"]
+    UI -->|"1.5s visible tick"| SENS["zervelith-sensors Worker"]
 
-    HW --> ASUS["tuf-core: asusd / UPower<br/>Profiles · Curves · Aura"]
-    HW --> DISP["tuf-core: Display<br/>Mutter · KScreen · wlroots · X11 · logind"]
+    HW --> ASUS["zervelith-core: asusd / UPower<br/>Profiles · Curves · Aura"]
+    HW --> DISP["zervelith-core: Display<br/>Mutter · KScreen · wlroots · X11 · logind"]
     DISP --> I2C["ddcci-linux (MIT/Apache-2.0)<br/>/dev/i2c-* + EDID + MCCS 0xF3 + ddcutil"]
     SENS --> SYSFS["Linux sysfs<br/>hwmon · power_supply · drm"]
 ```
@@ -128,7 +129,7 @@ Download the `.deb` and `SHA256SUMS` from [GitHub Releases](https://github.com/n
 
 ```sh
 sha256sum -c SHA256SUMS --ignore-missing
-sudo apt install ./tuf-gui_*.deb
+sudo apt install ./zervelith_*.deb   # Note: v0.3.0 release shipped tuf-gui_0.3.0-1_amd64.deb
 ```
 
 ### Arch Linux (AUR `PKGBUILD`)
@@ -146,7 +147,7 @@ The release workflow builds an x86-64 archive on Ubuntu 22.04. Download that arc
 sha256sum -c SHA256SUMS --ignore-missing
 tar -xzf zervelith-VERSION-linux-ARCH.tar.gz
 cd zervelith-VERSION-linux-ARCH
-./tuf-gui
+./zervelith                          # Note: v0.3.0 tarball shipped ./tuf-gui
 ```
 
 The portable binary starts directly from the extracted directory. Use the package or the source installer for an app-grid entry. When provided, `BUILD-INFO` identifies the source commit for those artifacts.
@@ -177,15 +178,15 @@ For a portable archive containing the rule, use `./60-ddcci-linux-i2c.rules` as 
 <summary>CLI shortcuts &amp; diagnostic commands</summary>
 
 ```sh
-tuf-gui --minimized                   # Start hidden in the system tray
-tuf-gui --toggle                      # Toggle main window visibility
-tuf-gui --cycle-profile               # Cycle active performance profile
-tuf-gui --step-monitor-brightness +10 # Adjust external monitor brightness (-100..=100)
-tuf-gui --step-laptop-brightness +10  # Adjust built-in panel brightness (-100..=100)
-tuf-gui --set-monitor-input 0x11      # Switch external monitor input (e.g. HDMI-1)
-tuf-gui --list-displays               # List detected displays and DDC/CI status
-tuf-gui --diagnose                    # Print privacy-redacted diagnostics
-tuf-gui --demo                        # Launch interactive UI preview with simulated displays
+zervelith --minimized                   # Start hidden in the system tray
+zervelith --toggle                      # Toggle main window visibility
+zervelith --cycle-profile               # Cycle active performance profile
+zervelith --step-monitor-brightness +10 # Adjust external monitor brightness (-100..=100)
+zervelith --step-laptop-brightness +10  # Adjust built-in panel brightness (-100..=100)
+zervelith --set-monitor-input 0x11      # Switch external monitor input (e.g. HDMI-1)
+zervelith --list-displays               # List detected displays and DDC/CI status
+zervelith --diagnose                    # Print privacy-redacted diagnostics
+zervelith --demo                        # Launch interactive UI preview with simulated displays
 ```
 
 </details>
@@ -200,6 +201,6 @@ Building your own Linux display utility? The I2C/EDID/MCCS engine lives in [`cra
 
 ## Troubleshooting & Contributing
 
-Run `tuf-gui --diagnose` in a terminal to print a privacy-sanitized system and display compatibility report (`$HOME`, usernames, hostnames, and monitor serials are automatically redacted) before opening an issue or checking [`docs/DISPLAY_AND_DDCCI.md`](docs/DISPLAY_AND_DDCCI.md). Architecture and hardware safety tests are documented in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md).
+Run `zervelith --diagnose` in a terminal to print a privacy-sanitized system and display compatibility report (`$HOME`, usernames, hostnames, and monitor serials are automatically redacted) before opening an issue or checking [`docs/DISPLAY_AND_DDCCI.md`](docs/DISPLAY_AND_DDCCI.md). Architecture, hardware safety tests, and upcoming enhancements are documented in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/ROADMAP.md`](docs/ROADMAP.md), and [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 Licensed under [`GPL-3.0-or-later`](LICENSE) (UI/app workspace) and [`MIT OR Apache-2.0`](crates/ddcci-linux/Cargo.toml) (`crates/ddcci-linux`).
