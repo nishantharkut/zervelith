@@ -3,7 +3,7 @@
 Static single-page site, no runtime dependencies or build step. Serve this directory with a static web server, or use the existing GitHub Pages workflow that uploads `./web-app`.
 
 ## Publishing
-Replace the contents of the repository's `web-app/` directory with the contents of this folder. Keep `.github/workflows/pages.yml` and the existing Pages settings unchanged. All asset URLs are relative and work at a project subpath or custom domain.
+Deployed automatically to GitHub Pages via [`.github/workflows/pages.yml`](../.github/workflows/pages.yml) whenever `web-app/**` changes on `main`. All page asset URLs are relative and work at a project subpath or custom domain, while social OpenGraph metadata targets `https://nishantharkut.github.io/zervelith/`.
 
 ## Interactions
 - Real application screenshot gallery, full-screen viewer and keyboard navigation.
