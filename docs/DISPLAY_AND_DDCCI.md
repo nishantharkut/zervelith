@@ -43,8 +43,8 @@ External monitor controls live in [`crates/ddcci-linux`](../crates/ddcci-linux):
 
 1. **Check `tuf-gui --diagnose` or the in-app banner:** If DDC/CI reports `PermissionDenied` or `KernelModuleMissing`, `ddcci-linux` surfaces exact remediation instructions cleanly.
 2. **Enable `i2c-dev` + session `uaccess` rule:**
-   - The current Debian packaging includes `/usr/lib/udev/rules.d/60-ddcci-linux-i2c.rules` and `/usr/lib/modules-load.d/ddcci-linux.conf`. The tagged 0.2 source used by the Arch recipe predates those files.
-   - For manual source installs:
+   - The `v0.3.0` Debian package installs `/usr/lib/udev/rules.d/60-ddcci-linux-i2c.rules` and `/usr/lib/modules-load.d/ddcci-linux.conf` automatically.
+   - For Arch (`packaging/aur/PKGBUILD`), portable tarball, or manual source installs:
      ```sh
      sudo modprobe i2c-dev
      sudo cp packaging/60-ddcci-linux-i2c.rules /etc/udev/rules.d/
