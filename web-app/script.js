@@ -263,7 +263,7 @@ const install = {
     code: $("#install-code").textContent,
   },
   portable: {
-    note: "Download the v0.3.0 archive and SHA256SUMS from the same release (or update the filename for a newer release).",
+    note: "Download the v0.3.0 archive and SHA256SUMS (v0.3.0 shipped ./tuf-gui; source builds & upcoming releases use ./zervelith).",
     code: `artifact='zervelith-0.3.0-linux-x86_64.tar.gz'
 awk -v file="$artifact" '$2 == file' SHA256SUMS |
   sha256sum --check --strict &&
