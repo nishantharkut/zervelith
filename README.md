@@ -12,6 +12,7 @@
     <img src="https://img.shields.io/badge/Rust%20%2B%20Slint-1.18-2b2b2b?style=flat&amp;labelColor=1c1c1c" alt="Rust and Slint" />
   </p>
   <p>
+    <a href="https://nishantharkut.github.io/zervelith/">Website &amp; Interactive Demo</a> &middot;
     <a href="#interface-overview">Overview</a> &middot;
     <a href="#screenshots">Screenshots</a> &middot;
     <a href="#compatibility">Compatibility</a> &middot;
@@ -112,14 +113,14 @@ flowchart LR
     SENS --> SYSFS["Linux sysfs<br/>hwmon · power_supply · drm"]
 ```
 
-For `HardwareQueue` coalescing, target-pinning invariants, Portal theme sync, and DDC/CI details, see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`docs/DISPLAY_AND_DDCCI.md`](docs/DISPLAY_AND_DDCCI.md).
+For `HardwareQueue` coalescing, target-pinning invariants, Portal theme sync, and DDC/CI details, see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`docs/DISPLAY_AND_DDCCI.md`](docs/DISPLAY_AND_DDCCI.md), or explore the [interactive product site &amp; simulator](https://nishantharkut.github.io/zervelith/).
 
 ---
 
 ## Installation
 
 > [!IMPORTANT]
-> Native DDC/CI needs access to `/dev/i2c-*` through the `i2c-dev` kernel module and your session's udev permissions. The current packaging source includes a udev rule in the Debian package. For source or portable installs, use the manual setup below if the app reports a permission issue. The published 0.2 package and the Arch recipe pinned to 0.2 use `ddcutil`.
+> Native DDC/CI needs access to `/dev/i2c-*` through the `i2c-dev` kernel module and your session's udev permissions. The published `v0.3.0` `.deb` package installs the udev and `modules-load.d` rules automatically; for Arch (`packaging/aur/PKGBUILD`, `0.3.0`), portable tarball, or source installs, run the manual udev setup below if the app reports a permission issue (or install `ddcutil` as fallback).
 
 ### Debian / Ubuntu / Pop!\_OS / Linux Mint (`.deb`)
 
