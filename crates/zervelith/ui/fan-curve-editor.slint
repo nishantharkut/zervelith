@@ -136,7 +136,7 @@ export component FanCurveEditor inherits VerticalLayout {
 
     if root.ppt_enabled : NoteBox {
         text: root.editable
-            ? "Experimental: your power limits stay on while you change these curves. Not tested on real hardware."
+            ? "Experimental: your power limits stay on while you change these curves. Tested only on an FA507NU."
             : ("Restore Default CPU Power Tuning below before editing or applying custom fan curves."
                 + (root.limit_edit_note != "" ? " Still locked: " + root.limit_edit_note + "." : ""));
     }

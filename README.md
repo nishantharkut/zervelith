@@ -45,7 +45,7 @@
   </tr>
 </table>
 
-Fan curves that you edit must reach at least 88% duty by 80°C and 100% duty by 88°C. The laptop's own firmware curve can be used unchanged. The application checks the active profile, fan layout, daemon readback, and exposed kernel modes before reporting a change. These checks do not measure the actual cooling response, which depends on the laptop and firmware.
+Fan curves that you edit must reach at least 88% duty by 80°C and 100% duty by 88°C. The laptop's own firmware curve can be used unchanged if it reaches at least 50%. The application checks the active profile, fan layout, daemon readback, and exposed kernel modes before reporting a change. These checks do not measure the actual cooling response, which depends on the laptop and firmware.
 
 ### Screenshots
 

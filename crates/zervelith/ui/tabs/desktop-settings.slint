@@ -64,7 +64,7 @@ export component DesktopSettingsTab inherits VerticalLayout {
         RowDivider {}
         ActionRow {
             title: "Edit Fans With Power Limits On (Experimental)";
-            subtitle: "Change active fan curves without turning CPU Power Tuning off. Needs asusd 6.3.8 or newer. Not tested on real hardware.";
+            subtitle: "Change active fan curves without turning CPU Power Tuning off. Needs asusd 6.3.8 or newer. Tested only on an FA507NU.";
             ToggleSwitch {
                 label: "Edit fans with power limits on, experimental";
                 checked: root.edit_fans_with_power_limits_enabled;

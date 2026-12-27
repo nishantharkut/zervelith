@@ -873,9 +873,8 @@ impl AsusDbusClient {
     ) -> Result<Vec<FanCurveProfile>> {
         self.reset_fan_curves_to_defaults_with(profile, read_modes)?;
         let curves = self.get_fan_curves(profile)?;
-        validate_fan_curves(&curves)
-            .and_then(|()| check_firmware_curves(&curves))
-            .map_err(|err| failure(&format!("{err}. Cooling is automatic")))?;
+        validate_fan_curves(&curves)?;
+        check_firmware_curves(&curves)?;
         self.stage_and_enable_curves(profile, &curves, read_modes)?;
         self.get_fan_curves(profile)
     }
@@ -2631,7 +2630,17 @@ pub fn validate_fan_curves(curves: &[FanCurveProfile]) -> Result<()> {
 
 /// Rejects a firmware curve that cannot be real. Some models are known to report empty curves.
 /// The last point must reach half of full speed. An FA507NU reports 71% and 79% there.
+///
+/// A custom curve stops at its last point, while automatic cooling may go further. On an FA507NU the
+/// Quiet and Balanced curves end at 32% to 37%, so they are refused.
 pub fn check_firmware_curves(curves: &[FanCurveProfile]) -> Result<()> {
+    let top = curves.iter().map(|curve| curve.pwm[7]).min().unwrap_or(0);
+    if (1..128).contains(&top) {
+        return Err(failure(&format!(
+            "The laptop's own curve for this operating mode stops at {}% fan speed, which is too weak to hold when hot",
+            (u32::from(top) * 100 + 127) / 255
+        )));
+    }
     if curves
         .iter()
         .any(|curve| curve.temp[0] == 0 || curve.pwm[7] < 128 || curve.temp[7] > 100)

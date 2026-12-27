@@ -346,7 +346,7 @@ export component CoolingTab inherits VerticalLayout {
             if root.fan_curves_available && root.fan_reset_available && root.ppt_available && !root.ppt_enabled : RowDivider {}
             if root.fan_curves_available && root.fan_reset_available && root.ppt_available && !root.ppt_enabled : ActionRow {
                 title: "Laptop's Own Curve";
-                subtitle: "Turns the factory fan curve into a custom one. This allows power limits without louder fans.";
+                subtitle: "Turns the factory fan curve into a custom one. This allows power limits without a louder curve. It is refused where that curve is too weak.";
                 SegmentButton {
                     compact: true;
                     text: "Use This Curve";

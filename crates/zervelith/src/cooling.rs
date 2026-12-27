@@ -8,12 +8,12 @@ use std::time::{Duration, Instant};
 use zervelith_core::{
     battery::system_ac_online,
     dbus::asus_client::{FanCurveProfile, FanLayoutSupport},
-    kernel_fan_modes, tested_cool_settings, ActiveMode, AsusDbusClient, BeforeMode, CoolingKeeper,
+    kernel_fan_modes, same_points, tested_cool_settings, ActiveMode, AsusDbusClient, BeforeMode, CoolingKeeper,
     CoolingMode, CoolingObservation, CoolingSettings, CoolingStore, CpuPowerLimits, KeeperDecision,
     RestoreReason,
 };
 
-use crate::hardware::{connect, HardwareQueue, Snapshot};
+use crate::hardware::{connect, HardwareQueue, Snapshot, SETTINGS_RESTORED};
 use crate::AppWindow;
 
 /// `asusd` applies its own settings for a profile right after the switch.
@@ -76,17 +76,39 @@ pub(crate) struct CoolingControl {
 fn mode_in_place(
     mode: CoolingMode,
     custom_fans: Option<bool>,
+    cool_curve: bool,
     limits_enabled: Option<bool>,
     spl: Option<i32>,
 ) -> bool {
     match mode {
         CoolingMode::Cool => {
-            custom_fans == Some(true) && limits_enabled == Some(true) && spl == Some(COOL_WATTS)
+            custom_fans == Some(true)
+                && cool_curve
+                && limits_enabled == Some(true)
+                && spl == Some(COOL_WATTS)
         }
         CoolingMode::Quiet | CoolingMode::Fast => {
             custom_fans != Some(true) && limits_enabled != Some(true)
         }
     }
+}
+
+/// Cool has recorded tests for one board only, so there is one curve to compare with.
+fn has_cool_curve(curves: Option<&[FanCurveProfile]>) -> bool {
+    match (curves, tested_cool_settings(Some("FA507NU"))) {
+        (Some(curves), Some(cool)) => same_points(curves, &cool.curves),
+        _ => false,
+    }
+}
+
+/// Describes a change that failed, and whether undoing it worked.
+fn undone(what: &str, error: &zbus::Error, undo: zbus::Result<()>) -> zbus::Error {
+    failure(match undo {
+        Ok(()) => format!("{what} was not turned on: {error}. {SETTINGS_RESTORED}"),
+        Err(second) => format!(
+            "{what} was not turned on: {error}. Your earlier settings could not be confirmed: {second}"
+        ),
+    })
 }
 
 fn mode_note(mode: CoolingMode, in_place: bool, limit_ignored: bool) -> &'static str {
@@ -196,6 +218,7 @@ impl HardwareQueue {
             mode_in_place(
                 mode,
                 snapshot.custom_fans,
+                has_cool_curve(snapshot.fan_curves.as_deref()),
                 snapshot.ppt_enabled,
                 snapshot.spl,
             )
@@ -489,12 +512,7 @@ fn start_mode(
     if let Err(error) = apply_or_automatic(asus, profile, settings.as_ref()) {
         let returned = apply_or_automatic(asus, profile, chosen.as_ref())
             .and_then(|()| switch_profile(asus, current));
-        return Err(failure(match returned {
-            Ok(()) => format!("{label} was not turned on: {error} Your earlier settings are back."),
-            Err(second) => format!(
-                "{label} was not turned on: {error} Your earlier settings could not be confirmed: {second}"
-            ),
-        }));
+        return Err(undone(label, &error, returned));
     }
     if !before.iter().any(|b: &BeforeMode| b.profile == profile) {
         before.push(BeforeMode {
@@ -553,7 +571,11 @@ fn use_firmware_curve(queue: &HardwareQueue, asus: &AsusDbusClient) -> zbus::Res
     if let Ok(existing) = asus.get_fan_curves(profile) {
         queue.maybe_preserve_user_curve(profile, &existing);
     }
-    let curves: Vec<FanCurveProfile> = asus.use_firmware_curve(profile)?;
+    let chosen = chosen_cooling(queue, asus, profile);
+    let curves: Vec<FanCurveProfile> = asus.use_firmware_curve(profile).map_err(|error| {
+        let undo = apply_or_automatic(asus, profile, chosen.as_ref());
+        undone("The laptop's own curve", &error, undo)
+    })?;
     let mut control = queue.cooling();
     control.store.firmware_curves.insert(profile, curves);
     control.store.mode = None;
@@ -651,22 +673,47 @@ mod tests {
         use CoolingMode::{Cool, Fast, Quiet};
         let on = Some(true);
         let off = Some(false);
-        assert!(mode_in_place(Cool, on, on, Some(COOL_WATTS)));
+        assert!(mode_in_place(Cool, on, true, on, Some(COOL_WATTS)));
         assert_eq!(cool().limits.unwrap().spl, COOL_WATTS);
         // The charger was unplugged and asusd turned the limits off, or something changed them.
-        assert!(!mode_in_place(Cool, on, off, Some(COOL_WATTS)));
-        assert!(!mode_in_place(Cool, off, on, Some(COOL_WATTS)));
-        assert!(!mode_in_place(Cool, on, on, Some(80)));
-        assert!(!mode_in_place(Cool, None, None, None));
+        assert!(!mode_in_place(Cool, on, true, off, Some(COOL_WATTS)));
+        assert!(!mode_in_place(Cool, off, true, on, Some(COOL_WATTS)));
+        assert!(!mode_in_place(Cool, on, false, on, Some(COOL_WATTS)));
+        assert!(!mode_in_place(Cool, on, true, on, Some(80)));
+        assert!(!mode_in_place(Cool, None, false, None, None));
+        let mut curves = cool().curves;
+        assert!(has_cool_curve(Some(&curves)));
+        curves[0].pwm[4] += 10;
+        assert!(!has_cool_curve(Some(&curves)));
+        assert!(!has_cool_curve(None));
         // Another program put a custom curve on.
         for mode in [Quiet, Fast] {
-            assert!(mode_in_place(mode, off, off, Some(COOL_WATTS)));
-            assert!(!mode_in_place(mode, on, off, None));
-            assert!(!mode_in_place(mode, off, on, None));
+            assert!(mode_in_place(mode, off, false, off, Some(COOL_WATTS)));
+            assert!(!mode_in_place(mode, on, false, off, None));
+            assert!(!mode_in_place(mode, off, false, on, None));
         }
         assert!(mode_note(Cool, false, false).contains("not fully active"));
         assert!(mode_note(Cool, true, true).contains("more power than"));
         assert!(!mode_note(Quiet, false, false).starts_with("Uses"));
+    }
+
+    #[test]
+    fn a_change_that_was_undone_is_not_reported_as_unknown() {
+        let refused = failure("The laptop's own curve stops at 32%");
+        let queue = HardwareQueue::new();
+        let state_after = |error: &zbus::Error| {
+            let text = error.to_string();
+            queue.log_fan_operation("test", Some(0), Some(0), None, None, Some(&text));
+            let ctx = queue.thermal_ctx.lock().unwrap();
+            (ctx.last_verification_failed, ctx.recovery_required)
+        };
+        let restored = undone("Cool", &refused, Ok(()));
+        assert!(restored.to_string().contains(SETTINGS_RESTORED));
+        assert_eq!(state_after(&restored), (false, false));
+
+        let lost = undone("Cool", &refused, Err(failure("no reply")));
+        assert!(!lost.to_string().contains(SETTINGS_RESTORED));
+        assert_eq!(state_after(&lost), (true, false));
     }
 
     #[test]
