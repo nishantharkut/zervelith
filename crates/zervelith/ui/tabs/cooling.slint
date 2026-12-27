@@ -34,6 +34,10 @@ export component CoolingTab inherits VerticalLayout {
     in property <string> cpu_freq_text: "—";
     in property <string> cpu_boost_text: "Unavailable";
     in property <string> package_power_text: "Unavailable";
+    in property <string> cpu_limit_state;
+    in property <string> cpu_limit_detail;
+    in property <bool> cpu_limit_ignored;
+    in property <bool> cpu_limit_confirmed;
     in property <string> top_processes_text: "Sampling…";
     in property <string> thermal_incidents_summary: "No >90°C thermal incidents recorded";
     in property <string> fan_ops_history_summary: "No fan control operations logged yet";
@@ -361,6 +365,16 @@ export component CoolingTab inherits VerticalLayout {
                     text: root.ppt_enabled ? "Restore Default" : "Enable Tuning";
                     available: !root.busy && (root.custom_fans || root.ppt_enabled);
                     clicked => { root.set_cpu_tuning(!root.ppt_enabled); }
+                }
+            }
+            if root.ppt_enabled && root.cpu_limit_state != "" : RowDivider {}
+            if root.ppt_enabled && root.cpu_limit_state != "" : ActionRow {
+                title: "CPU Limit Check";
+                subtitle: root.cpu_limit_detail;
+                ValueBadge {
+                    text: root.cpu_limit_state;
+                    highlight: root.cpu_limit_confirmed || root.cpu_limit_ignored;
+                    highlight_color: root.cpu_limit_ignored ? Yaru.red : Yaru.green;
                 }
             }
             if root.ppt_available && root.ppt_enabled && root.cpu_range != "" : RowDivider {}

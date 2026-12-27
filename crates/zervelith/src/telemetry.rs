@@ -11,8 +11,9 @@ use zervelith_core::{
     thermal_diagnostics::{
         read_cpu_boost_enabled, read_cpu_frequencies_mhz, INCIDENT_TRIGGER_TEMP_C,
     },
-    BatteryInfo, BatteryScanner, CpuUsageSampler, HwmonScanner, PackagePowerSampler, Sensors,
-    ThermalHistorySample, ThermalIncidentTracker, TopProcessCpu, TopProcessSampler,
+    BatteryInfo, BatteryScanner, CpuUsageSampler, HwmonScanner, PackagePowerSampler,
+    PowerLimitMonitor, PowerLimitState, PowerSample, Sensors, ThermalHistorySample,
+    ThermalIncidentTracker, TopProcessCpu, TopProcessSampler,
 };
 
 use crate::{hardware::HardwareQueue, AppWindow};
@@ -101,6 +102,7 @@ struct Frame {
     cpu_max_mhz: Option<u32>,
     cpu_boost: Option<bool>,
     package_power_watts: Option<f32>,
+    power_limit_state: Option<PowerLimitState>,
     top_processes: Vec<TopProcessCpu>,
     incidents_summary: Option<String>,
 }
@@ -118,6 +120,7 @@ fn publish_telemetry_sample(
     cpu_max_mhz: Option<u32>,
     cpu_boost: Option<bool>,
     package_power_watts: Option<f32>,
+    power_limit_state: Option<PowerLimitState>,
     top_processes: Vec<TopProcessCpu>,
     incidents_summary: Option<String>,
     push_ui: bool,
@@ -155,6 +158,7 @@ fn publish_telemetry_sample(
         cpu_max_mhz,
         cpu_boost,
         package_power_watts,
+        power_limit_state,
         top_processes,
         incidents_summary,
     };
@@ -176,6 +180,7 @@ pub fn run(
     let mut history = History::default();
     let mut cpu_sampler = CpuUsageSampler::default();
     let mut power_sampler = PackagePowerSampler::default();
+    let mut power_limit_monitor = PowerLimitMonitor::default();
     let mut proc_sampler = TopProcessSampler::default();
     let mut incident_tracker = ThermalIncidentTracker::default();
     let mut tick: u64 = 0;
@@ -225,6 +230,7 @@ pub fn run(
             spl_watts,
             sppt_watts,
             fppt_watts,
+            power_limit_context,
             recent_ops,
         ) = {
             let ctx = queue.thermal_ctx.lock().unwrap_or_else(|e| e.into_inner());
@@ -242,6 +248,7 @@ pub fn run(
                 ctx.spl_watts,
                 ctx.sppt_watts,
                 ctx.fppt_watts,
+                ctx.power_limit_context(cached_ac),
                 ops,
             )
         };
@@ -266,6 +273,15 @@ pub fn run(
             sppt_watts,
             fppt_watts,
         };
+
+        let power_limit_state = power_limit_monitor.observe(
+            power_limit_context,
+            PowerSample {
+                at_ms: sample.timestamp_unix_ms,
+                package_watts: package_power_watts,
+                cpu_usage_pct,
+            },
+        );
 
         let completed_incident = incident_tracker.record_sample(
             sample.clone(),
@@ -319,6 +335,7 @@ pub fn run(
             cpu_max_mhz,
             cpu_boost,
             package_power_watts,
+            power_limit_state,
             cached_top_procs.clone(),
             updated_inc_summary,
             visible,
@@ -388,6 +405,7 @@ pub fn run_demo(requests: Receiver<()>, ui: Weak<AppWindow>, hint: Arc<DemoTelem
             Some(4200),
             Some(true),
             None,
+            Some(PowerLimitState::MeasurementUnavailable),
             vec![TopProcessCpu {
                 name: "demo-workload".into(),
                 cpu_percent: 24.0,
@@ -498,6 +516,7 @@ impl Frame {
             self.package_power_watts
                 .map_or_else(|| "Unavailable".into(), |w| format!("{w:.1} W").into()),
         );
+        show_power_limit_state(app, self.power_limit_state);
         app.set_top_processes_text(if self.top_processes.is_empty() {
             "Sampling…".into()
         } else {
@@ -512,6 +531,14 @@ impl Frame {
             app.set_thermal_incidents_summary(summary.into());
         }
     }
+}
+
+/// Shows whether the CPU power limit is in force, or hides it when no custom limit is in use.
+pub(crate) fn show_power_limit_state(app: &AppWindow, state: Option<PowerLimitState>) {
+    app.set_cpu_limit_state(state.map_or("", |s| s.label()).into());
+    app.set_cpu_limit_detail(state.map_or("", |s| s.description()).into());
+    app.set_cpu_limit_ignored(state == Some(PowerLimitState::NotFollowed));
+    app.set_cpu_limit_confirmed(state == Some(PowerLimitState::ConfirmedByMeasurement));
 }
 
 fn update_battery(app: &AppWindow, data: Option<BatteryInfo>, ac_online: Option<bool>) {

@@ -10,6 +10,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Unified `zervelith` Identity:** Renamed workspace crates (`crates/zervelith`, `crates/zervelith-core`), primary binary (`zervelith`), desktop entry (`zervelith.desktop`), AppStream component (`io.github.nishantharkut.Zervelith`), icon (`zervelith.svg`), session D-Bus service (`io.github.nishantharkut.Zervelith`), AUR `PKGBUILD` (`pkgname=zervelith` with bundled udev/modules-load rules), and Debian packaging (`replaces`/`conflicts` on `tuf-gui`).
 - **Automatic Config & Autostart Migration:** Automatically migrates saved preferences from legacy `~/.config/tuf-helper/config.json` to `~/.config/zervelith/config.json` and replaces managed legacy login autostart entries seamlessly.
 - Added [`docs/ROADMAP.md`](docs/ROADMAP.md) tracking planned `v0.3.1`, `v0.4.0`, and longer-term enhancements.
+- CPU power limits are reported as accepted by `asusd` until measured power confirms them. The Cooling tab now shows whether a limit is confirmed, not being followed, or cannot be measured.
+- Package power is readable without root on AMD APUs.
 
 ## [0.3.0] - 2026-12-07
 

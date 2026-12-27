@@ -20,8 +20,9 @@ use zervelith_core::{
     evaluate_fan_verification_state, format_asusd_layer_status, format_kernel_layer_status,
     kernel_fan_modes, now_unix_ms,
     platform::PowerProfilesClient,
-    AsusDbusClient, AuraStatus, BatteryScanner, DiagnosticsStore, FanOperationRecord,
-    FanPresetKind, FanVerificationState, Profile, ThermalIncident, UserCurveBackupStore,
+    AsusDbusClient, AuraStatus, BatteryScanner, CpuPowerLimits, DiagnosticsStore,
+    FanOperationRecord, FanPresetKind, FanVerificationState, PowerLimitContext, PowerLimitState,
+    Profile, ThermalIncident, UserCurveBackupStore,
 };
 
 use crate::{controls, fan_editor::FanEditorModel, AppWindow};
@@ -67,6 +68,8 @@ pub enum ActionOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutcomeState {
     Confirmed,
+    /// `asusd` stored the value, which does not prove the firmware follows it.
+    Accepted,
     PartiallyApplied,
     RejectedBeforeWrite,
     OutcomeUnknown,
@@ -77,6 +80,7 @@ impl OutcomeState {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Confirmed => "confirmed",
+            Self::Accepted => "accepted",
             Self::PartiallyApplied => "partial",
             Self::RejectedBeforeWrite => "rejected",
             Self::OutcomeUnknown => "unknown",
@@ -252,6 +256,9 @@ pub(crate) struct ThermalRuntimeContext {
     pub(crate) spl_watts: Option<i32>,
     pub(crate) sppt_watts: Option<i32>,
     pub(crate) fppt_watts: Option<i32>,
+    pub(crate) ppt_enabled: bool,
+    pub(crate) power_limit_pending: bool,
+    pub(crate) power_limit_epoch: u64,
     pub(crate) last_logged_snapshot_state:
         Option<(Option<u32>, FanVerificationState, Option<bool>)>,
     pub(crate) last_op_summary: String,
@@ -278,10 +285,32 @@ impl Default for ThermalRuntimeContext {
             spl_watts: None,
             sppt_watts: None,
             fppt_watts: None,
+            ppt_enabled: false,
+            power_limit_pending: false,
+            power_limit_epoch: 0,
             last_logged_snapshot_state: None,
             last_op_summary: "No fan operations logged yet".into(),
             fan_ops_history_summary: "No fan control operations logged yet".into(),
             thermal_incidents_summary: "No >90°C thermal incidents recorded".into(),
+        }
+    }
+}
+
+impl ThermalRuntimeContext {
+    pub(crate) fn power_limit_context(&self, ac_online: Option<bool>) -> PowerLimitContext {
+        PowerLimitContext {
+            limits: self
+                .spl_watts
+                .filter(|spl| self.ppt_enabled && *spl > 0)
+                .map(|spl| CpuPowerLimits {
+                    spl,
+                    sppt: self.sppt_watts,
+                    fppt: self.fppt_watts,
+                }),
+            request_pending: self.power_limit_pending,
+            profile: self.active_profile,
+            ac_online,
+            epoch: self.power_limit_epoch,
         }
     }
 }
@@ -972,6 +1001,33 @@ impl HardwareQueue {
         }
     }
 
+    /// Discards power evidence before a write that can change which limits are in force.
+    fn power_limit_write_started(&self, action: &Action) {
+        if action.sets_cpu_power_limit() || action.changes_profile() {
+            let mut ctx = self.thermal_ctx.lock().unwrap_or_else(|e| e.into_inner());
+            ctx.power_limit_pending = action.sets_cpu_power_limit();
+            ctx.power_limit_epoch += 1;
+        }
+    }
+
+    /// Records the values `asusd` accepted and restarts evidence collection after the write.
+    fn power_limit_write_finished(&self, action: &Action, accepted: bool) {
+        if action.sets_cpu_power_limit() || action.changes_profile() {
+            let mut ctx = self.thermal_ctx.lock().unwrap_or_else(|e| e.into_inner());
+            ctx.power_limit_pending = false;
+            ctx.power_limit_epoch += 1;
+            if accepted {
+                match action {
+                    Action::CpuTuning { enabled, .. } => ctx.ppt_enabled = *enabled,
+                    Action::CpuLimit { watts, .. } => ctx.spl_watts = Some(*watts),
+                    Action::SpptLimit { watts, .. } => ctx.sppt_watts = Some(*watts),
+                    Action::FpptLimit { watts, .. } => ctx.fppt_watts = Some(*watts),
+                    _ => {}
+                }
+            }
+        }
+    }
+
     pub(crate) fn reconcile_snapshot_thermal_context(&self, snapshot: &Snapshot) {
         let kernel_modes = kernel_fan_modes().ok();
         let ac_online = zervelith_core::battery::system_ac_online();
@@ -985,6 +1041,7 @@ impl HardwareQueue {
             ctx.spl_watts = snapshot.spl;
             ctx.sppt_watts = snapshot.sppt;
             ctx.fppt_watts = snapshot.fppt;
+            ctx.ppt_enabled = snapshot.ppt_enabled == Some(true);
             ctx.kernel_modes = kernel_modes;
             ctx.observed_asusd_custom =
                 curves.map(|cs| !cs.is_empty() && cs.iter().all(|c| c.enabled));
@@ -1751,6 +1808,20 @@ impl Action {
             Self::AuraMode(mode) => client.set_aura_mode(*mode),
             Self::AuraColor(color) => client.set_aura_color(*color),
         }
+    }
+
+    fn sets_cpu_power_limit(&self) -> bool {
+        matches!(
+            self,
+            Self::CpuTuning { .. }
+                | Self::CpuLimit { .. }
+                | Self::SpptLimit { .. }
+                | Self::FpptLimit { .. }
+        )
+    }
+
+    fn changes_profile(&self) -> bool {
+        matches!(self, Self::Profile(_) | Self::CycleProfile)
     }
 
     fn target(&self) -> ActionTarget {
@@ -2969,6 +3040,7 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .stale;
+                queue.power_limit_write_started(&action);
                 let result = match &action {
                     _ if stale_target => Err(zbus::Error::Failure("Display target is unavailable until discovery succeeds".into())),
                     Action::BuiltinRefresh(_) | Action::DisplayRefresh { .. } | Action::DisplayOrientation { .. }
@@ -3388,6 +3460,7 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                     }
                     _ => connect(&mut client).and_then(|client| action.apply(client)),
                 };
+                queue.power_limit_write_finished(&action, result.is_ok());
                 complete_action_work(
                     &queue,
                     &ui,
@@ -3687,6 +3760,7 @@ fn build_action_report(
             OutcomeState::OutcomeUnknown => "outcome unknown",
             OutcomeState::PartiallyApplied => "partially applied",
             OutcomeState::Confirmed => "confirmed",
+            OutcomeState::Accepted => "accepted",
             OutcomeState::PendingConfirmation => "pending confirmation",
         };
         return ActionResultReport {
@@ -3725,6 +3799,27 @@ fn build_action_report(
             state: OutcomeState::PendingConfirmation,
             label,
             message: detail.clone(),
+        };
+    }
+
+    // asusd reads these back from its own config, so a match only means it stored them.
+    let accepted = match action {
+        Action::CpuTuning { enabled: false, .. } => Some(format!("{label} turned off in asusd")),
+        _ if action.sets_cpu_power_limit() => Some(format!(
+            "{label} accepted by asusd. Not yet confirmed by measurement."
+        )),
+        Action::GpuTemperature(_) | Action::NvBoost(_) => {
+            Some(format!("{label} accepted by asusd"))
+        }
+        _ => None,
+    };
+    if let Some(message) = accepted {
+        return ActionResultReport {
+            sequence,
+            target,
+            state: OutcomeState::Accepted,
+            label,
+            message,
         };
     }
 
@@ -3768,7 +3863,7 @@ fn apply_action_result_to_ui(
     let allow_ui_value_update = queue.is_latest_for_ui(action, sequence);
     if let Action::DisplayBrightness { target, value } = action {
         match report.state {
-            OutcomeState::Confirmed | OutcomeState::PartiallyApplied => {
+            OutcomeState::Confirmed | OutcomeState::Accepted | OutcomeState::PartiallyApplied => {
                 queue.clear_failed_brightness_if_target(target);
                 if queue.matches_selected_target(app, target) {
                     app.set_display_failed_brightness_draft(-1);
@@ -3784,7 +3879,14 @@ fn apply_action_result_to_ui(
         }
     }
     match report.state {
-        OutcomeState::Confirmed | OutcomeState::PartiallyApplied => {
+        OutcomeState::Confirmed | OutcomeState::Accepted | OutcomeState::PartiallyApplied => {
+            if action.sets_cpu_power_limit() {
+                // Do not leave the verdict on the old limit beside the new value.
+                crate::telemetry::show_power_limit_state(
+                    app,
+                    Some(PowerLimitState::AcceptedByAsusd),
+                );
+            }
             if allow_ui_value_update {
                 if !matches!(
                     (action, outcome),
@@ -4938,6 +5040,102 @@ mod tests {
         assert_eq!(app.get_action_outcome_state().as_str(), "confirmed");
         assert_eq!(app.get_action_outcome_target().as_str(), "monitor:DP-1");
         assert_eq!(app.get_status_summary_label().as_str(), "Mutter · 1/1 DDC");
+    }
+
+    #[test]
+    fn stored_power_limits_are_reported_as_accepted_not_confirmed() {
+        i_slint_backend_testing::init_no_event_loop();
+        let app = AppWindow::new().unwrap();
+        let queue = HardwareQueue::new();
+        let context = TuningContext::default();
+        let writes = [
+            Action::CpuTuning {
+                enabled: true,
+                context,
+            },
+            Action::CpuLimit { watts: 25, context },
+            Action::SpptLimit { watts: 35, context },
+            Action::FpptLimit { watts: 35, context },
+        ];
+        for action in writes {
+            crate::telemetry::show_power_limit_state(
+                &app,
+                Some(PowerLimitState::ConfirmedByMeasurement),
+            );
+            let outcome = ActionOutcome::Done;
+            let report = build_action_report(1, &action, &outcome, None);
+            apply_action_result_to_ui(&app, &queue, &action, 1, &outcome, false, None, &report);
+            assert_eq!(app.get_action_outcome_state().as_str(), "accepted");
+            assert!(app
+                .get_status()
+                .ends_with("accepted by asusd. Not yet confirmed by measurement."));
+            assert!(!app.get_status_error());
+            assert_eq!(
+                app.get_cpu_limit_state().as_str(),
+                PowerLimitState::AcceptedByAsusd.label()
+            );
+        }
+        assert_eq!(app.get_spl().as_str(), "25 W");
+        for action in [Action::GpuTemperature(80), Action::NvBoost(10)] {
+            let report = build_action_report(1, &action, &ActionOutcome::Done, None);
+            assert_eq!(report.state, OutcomeState::Accepted);
+            assert!(!report.message.contains("confirmed"));
+        }
+    }
+
+    #[test]
+    fn power_limit_context_tracks_writes_profiles_and_disabled_tuning() {
+        let queue = HardwareQueue::new();
+        let read = || {
+            let ctx = queue.thermal_ctx.lock().unwrap();
+            ctx.power_limit_context(Some(true))
+        };
+        let context = TuningContext::default();
+        let set_limit = Action::CpuLimit { watts: 25, context };
+        assert_eq!(read().limits, None);
+
+        queue.reconcile_snapshot_thermal_context(&Snapshot {
+            ppt_enabled: Some(true),
+            spl: Some(45),
+            sppt: Some(65),
+            fppt: Some(80),
+            ..Snapshot::default()
+        });
+        let before = read();
+        assert_eq!(before.limits.unwrap().spl, 45);
+
+        queue.power_limit_write_started(&set_limit);
+        assert!(read().request_pending);
+        queue.power_limit_write_finished(&set_limit, false);
+        let rejected = read();
+        assert!(!rejected.request_pending);
+        assert_eq!(rejected.limits, before.limits);
+
+        queue.power_limit_write_started(&set_limit);
+        queue.power_limit_write_finished(&set_limit, true);
+        assert_eq!(read().limits.unwrap().spl, 25);
+
+        // Rewriting the same limit or profile still discards earlier evidence.
+        for action in [set_limit, Action::Profile(0), Action::CycleProfile] {
+            let before = read();
+            queue.power_limit_write_started(&action);
+            assert_eq!(read().request_pending, action.sets_cpu_power_limit());
+            queue.power_limit_write_finished(&action, true);
+            assert_eq!(read().limits, before.limits);
+            assert_ne!(read(), before);
+        }
+
+        let unrelated = read();
+        queue.power_limit_write_started(&Action::ChargeLimit(80));
+        queue.power_limit_write_finished(&Action::ChargeLimit(80), true);
+        assert_eq!(read(), unrelated);
+
+        let disable = Action::CpuTuning {
+            enabled: false,
+            context,
+        };
+        queue.power_limit_write_finished(&disable, true);
+        assert_eq!(read().limits, None);
     }
 
     #[test]
