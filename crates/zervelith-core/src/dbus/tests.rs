@@ -2124,3 +2124,43 @@ fn one_shot_support_responsive_curve_match_and_multi_aura_guard() {
     assert!(client.set_aura_color((255, 0, 0)).is_err());
     assert!(client.set_kbd_brightness(1).is_err());
 }
+
+#[test]
+fn cooling_change_completes_after_a_hung_tool() {
+    use crate::display::tool::run_change;
+
+    let bus = PrivateBus::start();
+    let _server = bus
+        .connection()
+        .name(SERVICE)
+        .unwrap()
+        .serve_at(PLATFORM_PATH, Platform::new(3, 75))
+        .unwrap()
+        .build()
+        .unwrap();
+    let client = AsusDbusClient {
+        conn: bus.connection().build().unwrap(),
+    };
+
+    // One thread does both in order, as the hardware worker does.
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let hung = run_change(
+            Command::new("/bin/sleep").arg("30"),
+            Duration::from_millis(500),
+            |e| e.to_string(),
+        );
+        let cooled = client
+            .set_profile(0)
+            .and_then(|()| client.get_active_profile());
+        let _ = done.send((hung, cooled));
+    });
+    let (hung, cooled) = finished
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the hung tool blocked the cooling change");
+    assert!(hung
+        .unwrap_err()
+        .to_string()
+        .contains("sleep did not respond"));
+    assert_eq!(cooled.unwrap(), Profile::Balanced);
+}

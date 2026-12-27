@@ -3988,7 +3988,12 @@ impl AutoRefresh {
                 Some((OutcomeState::PendingConfirmation, detail))
             }
             Err(err) => {
-                self.next_attempt = Some(now + Duration::from_secs(25));
+                if zervelith_core::display::change_result_is_unknown(&err) {
+                    // The change may still have happened. Read the rate back later, never repeat it.
+                    self.awaiting_confirmation = Some(now + TOPOLOGY_CONFIRM_TIMEOUT);
+                } else {
+                    self.next_attempt = Some(now + Duration::from_secs(25));
+                }
                 Some((
                     OutcomeState::OutcomeUnknown,
                     format!("Auto refresh to {target} Hz could not be verified: {err}"),
@@ -4644,6 +4649,34 @@ mod tests {
             panic!("already applied")
         });
         assert_eq!(report.unwrap().0, OutcomeState::Confirmed);
+    }
+
+    #[test]
+    fn auto_refresh_reads_back_after_a_tool_timeout_and_never_repeats_it() {
+        let now = Instant::now();
+        let request = (0, true, 144);
+        for (rate_later, expected) in [
+            (144, OutcomeState::Confirmed),
+            (60, OutcomeState::OutcomeUnknown),
+        ] {
+            let mut automation = AutoRefresh::default();
+            let stopped = automation.poll(request, 60, now, || {
+                Err(zbus::Error::Failure(
+                    "xrandr did not respond within 10s and was stopped; \
+                     the result of this change is unknown"
+                        .into(),
+                ))
+            });
+            assert_eq!(stopped.unwrap().0, OutcomeState::OutcomeUnknown);
+            let later = now + TOPOLOGY_CONFIRM_TIMEOUT;
+            let report = automation.poll(request, rate_later, later, || panic!("repeated"));
+            assert_eq!(report.unwrap().0, expected);
+            assert!(automation
+                .poll(request, 60, later + Duration::from_secs(60), || panic!(
+                    "repeated"
+                ))
+                .is_none());
+        }
     }
 
     #[test]
