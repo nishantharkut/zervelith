@@ -59,7 +59,7 @@ pub struct FanCurveProfile {
     pub enabled: bool,
 }
 
-/// Named two-fan development presets calibrated for ASUS TUF A15 (FA507NU).
+/// Named two-fan development presets. [`FanPresetKind::tested_boards`] says where they were tried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FanPresetKind {
     BalancedDev,
@@ -68,6 +68,16 @@ pub enum FanPresetKind {
 }
 
 impl FanPresetKind {
+    pub const ALL: [Self; 3] = [Self::BalancedDev, Self::QuietBattery, Self::HeavyDev];
+
+    /// Boards, by DMI `board_name`, that this preset has been tested on.
+    /// See CONTRIBUTING.md before adding one.
+    pub const fn tested_boards(self) -> &'static [&'static str] {
+        match self {
+            Self::BalancedDev | Self::QuietBattery | Self::HeavyDev => &["FA507NU"],
+        }
+    }
+
     pub const fn as_id(self) -> &'static str {
         match self {
             Self::BalancedDev => "balanced_dev",
@@ -127,18 +137,14 @@ impl FanPresetKind {
     }
 }
 
-/// Identifies whether `curves` match one of the calibrated development presets.
+/// Identifies whether `curves` match one of the development presets.
 pub fn match_named_fan_preset(curves: &[FanCurveProfile]) -> Option<FanPresetKind> {
     let cpu = curves.iter().find(|c| c.fan_name == "CPU")?;
     let gpu = curves.iter().find(|c| c.fan_name == "GPU")?;
     if curves.len() != 2 {
         return None;
     }
-    for kind in [
-        FanPresetKind::BalancedDev,
-        FanPresetKind::QuietBattery,
-        FanPresetKind::HeavyDev,
-    ] {
+    for kind in FanPresetKind::ALL {
         let [exp_cpu, exp_gpu] = kind.curves(cpu.enabled);
         if cpu.temp == exp_cpu.temp
             && cpu.pwm == exp_cpu.pwm
@@ -383,7 +389,7 @@ impl AsusDbusClient {
         self.set_responsive_fans_with(profile, enabled, kernel_fan_modes)
     }
 
-    /// Applies and enables a calibrated development fan preset with atomic staging and recovery.
+    /// Applies and enables a development fan preset with atomic staging and recovery.
     pub fn apply_named_fan_preset(
         &self,
         profile: u32,

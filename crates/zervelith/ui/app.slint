@@ -206,6 +206,8 @@ export component AppWindow inherits Window {
     in-out property <string> fan_editor_draft_profile_name;
     in-out property <bool> fan_editor_conflict: false;
     in-out property <bool> fan_editor_reset_armed: false;
+    in-out property <bool> fan_presets_tested: false;
+    in-out property <string> fan_preset_armed;
     in-out property <int> fan_editor_point_temp: 40;
     in-out property <int> fan_editor_point_pwm: 0;
     in-out property <bool> fan_editor_temp_can_dec: true;
@@ -655,6 +657,8 @@ export component AppWindow inherits Window {
                             fan_editor_draft_profile_name: root.fan_editor_draft_profile_name;
                             fan_editor_conflict: root.fan_editor_conflict;
                             fan_editor_reset_armed: root.fan_editor_reset_armed;
+                            fan_presets_tested: root.fan_presets_tested;
+                            fan_preset_armed: root.fan_preset_armed;
                             fan_editor_point_temp: root.fan_editor_point_temp;
                             fan_editor_point_pwm: root.fan_editor_point_pwm;
                             fan_editor_temp_can_dec: root.fan_editor_temp_can_dec;

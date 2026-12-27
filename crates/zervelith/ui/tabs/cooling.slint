@@ -60,6 +60,8 @@ export component CoolingTab inherits VerticalLayout {
     in property <string> fan_editor_draft_profile_name;
     in property <bool> fan_editor_conflict: false;
     in property <bool> fan_editor_reset_armed: false;
+    in property <bool> fan_presets_tested: false;
+    in property <string> fan_preset_armed;
     in property <int> fan_editor_point_temp: 40;
     in property <int> fan_editor_point_pwm: 0;
     in property <bool> fan_editor_temp_can_dec: true;
@@ -211,25 +213,31 @@ export component CoolingTab inherits VerticalLayout {
                 title: "Development Thermal Presets";
                 subtitle: root.ppt_enabled
                     ? "Restore Default CPU Power Tuning before switching presets"
-                    : "Calibrated 2-fan curves (preserves your previous user curve)";
+                    : root.fan_preset_armed != ""
+                        ? "Not tested on this model. Click Confirm within 4 s to apply."
+                        : "Two-fan development curves (preserves your previous user curve)";
+                detail: root.fan_presets_tested ? "Tested on this model" : "Not tested on this model";
                 SegmentButton {
                     compact: true;
                     horizontal-stretch: 1;
-                    text: "Quiet / Battery";
+                    primary: root.fan_preset_armed == "quiet_battery";
+                    text: self.primary ? "Confirm Quiet / Battery" : "Quiet / Battery";
                     available: !root.busy && !root.ppt_enabled;
                     clicked => { root.fan_named_preset_requested("quiet_battery"); }
                 }
                 SegmentButton {
                     compact: true;
                     horizontal-stretch: 1;
-                    text: "Balanced Dev";
+                    primary: root.fan_preset_armed == "balanced_dev";
+                    text: self.primary ? "Confirm Balanced Dev" : "Balanced Dev";
                     available: !root.busy && !root.ppt_enabled;
                     clicked => { root.fan_named_preset_requested("balanced_dev"); }
                 }
                 SegmentButton {
                     compact: true;
                     horizontal-stretch: 1;
-                    text: "Heavy Dev";
+                    primary: root.fan_preset_armed == "heavy_dev";
+                    text: self.primary ? "Confirm Heavy Dev" : "Heavy Dev";
                     available: !root.busy && !root.ppt_enabled;
                     clicked => { root.fan_named_preset_requested("heavy_dev"); }
                 }

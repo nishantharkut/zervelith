@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Added [`docs/ROADMAP.md`](docs/ROADMAP.md) tracking planned `v0.3.1`, `v0.4.0`, and longer-term enhancements.
 - CPU power limits are reported as accepted by `asusd` until measured power confirms them. The Cooling tab now shows whether a limit is confirmed, not being followed, or cannot be measured.
 - Package power is readable without root on AMD APUs.
+- Fan presets are no longer described as calibrated. The Cooling tab says whether they are tested on this board (only `FA507NU` so far), and applying one on any other board needs a confirmation.
 - A hidden window reads only the CPU temperature every 3 seconds while the CPU is cool, and samples fully again from 75 C. Background monitoring can be turned off in Desktop Settings.
 
 ## [0.3.0] - 2026-12-07
