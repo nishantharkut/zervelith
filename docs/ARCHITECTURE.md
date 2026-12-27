@@ -64,7 +64,7 @@ graph TD
 1. **Main UI Thread (Slint / winit):**
    - Renders `AppWindow` with modular views (`tabs/{system,cooling,display,lighting,battery}.slint` and `quick-panel.slint`), hosts the `io.github.nishantharkut.Zervelith` session D-Bus service (`/io/github/nishantharkut/Zervelith` exporting `Show`, `Toggle`, `CycleProfile`, `StepMonitorBrightness(i32)`, `StepLaptopBrightness(i32)`, and `SetMonitorInput(u16)`), and manages the `ksni` SNI system tray (`ZervelithTray` with adaptive capability visibility).
    - Uses draft properties so slider drags remain smooth while hardware writes commit cleanly on release (`released(v)`).
-   - Runs two visibility-gated `slint::Timer`s: a `1500 ms` sensor sample trigger (`zervelith-sensors` via `sync_channel(1)`) and a `5 s` fallback fast poll trigger (`request_poll()`). Both pause automatically when hidden.
+   - Runs two `slint::Timer`s. A `1 s` timer records whether the window is shown (visible and not minimized) and, if it is, requests a sensor sample from `zervelith-sensors` over `sync_channel(1)`. A `5 s` timer requests a fallback fast poll (`request_poll()`) while the window is shown or automatic refresh is enabled.
 
 2. **Hardware Worker & `HardwareQueue` (`hardware.rs`):**
    - `HardwareQueue` (`Arc<(Mutex<QueueState>, Condvar)>`) separates queued commands (`actions: VecDeque<QueuedAction>`, max `16`) from coalesced `Fast` (`Poll`) and `Full` refresh requests.
@@ -83,6 +83,12 @@ graph TD
 
 4. **Sensor Telemetry Worker (`telemetry.rs`):**
    - Reads `hwmon` (`k10temp`, `zenpower`, `coretemp`, `amdgpu`, `asus`, `thinkpad`, `dell_smm`, `nct*`/`it87*`), `power_supply`, and `/sys/class/drm` without waking a D3cold NVIDIA dGPU, hiding desktop battery controls when `BatteryScanner` reports no battery.
+   - **Window shown:** one full sample per request (`1 s`). Battery, AC and NVIDIA state are read every fifth sample. Processes are scanned every fifth sample and when an incident starts.
+   - **Window hidden and cool:** the thread sets its own pace and reads only the CPU temperature every `3 s`. It scans no processes, reads no other sensor and writes no history.
+   - **Window hidden and warm:** a reading of `75 C` or more, or an open incident, brings back full samples every `1 s`. Processes are scanned only while one of those two holds. The slow pace returns after `30 s` below `70 C` with no open incident. The rule is `next_pace` in `zervelith-core/src/monitoring.rs`.
+   - **Limits of the slow pace:** an incident can be noticed up to `3 s` late, and a shorter spike above `90 C` can be missed. Pre-incident samples from a cool stretch hold the temperature and the last known profile and limits only. The fan and iGPU chart lines have gaps for that stretch.
+   - **After a stretch without full samples:** the CPU usage, RAPL power and process samplers start again and get `500 ms` before the first figure, so nothing is averaged over the gap. The power limit monitor is given no samples while the CPU is cool, so after more than `10 s` it discards its earlier verdict and evidence.
+   - **Background Monitoring** (Desktop Settings, on by default): when off, nothing is read while the window is hidden and no new incident is recorded. An incident already open is still followed until it ends.
 
 ---
 

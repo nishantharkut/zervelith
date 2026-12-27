@@ -4,6 +4,7 @@ pub mod display;
 pub mod graphics;
 pub mod hwmon;
 pub mod models;
+pub mod monitoring;
 pub mod platform;
 pub mod power_limits;
 pub mod thermal_diagnostics;
@@ -16,6 +17,7 @@ pub use dbus::{
 pub use ddcci_linux;
 pub use hwmon::HwmonScanner;
 pub use models::*;
+pub use monitoring::{next_pace, scans_processes, Pace};
 pub use platform::{PowerProfilesClient, SystemCapabilities};
 pub use power_limits::{
     CpuPowerLimits, PowerLimitContext, PowerLimitMonitor, PowerLimitState, PowerSample,

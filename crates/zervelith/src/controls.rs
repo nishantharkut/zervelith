@@ -22,15 +22,30 @@ pub enum CliCommand {
     Help,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct AppSettings {
     pub auto_refresh: bool,
+    /// Watch for heat incidents while the window is hidden.
+    pub background_monitoring: bool,
     pub linked_brightness: bool,
     pub ddc_min_floor: HashMap<String, i32>,
     pub theme: ThemePreference,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            auto_refresh: false,
+            background_monitoring: true,
+            linked_brightness: false,
+            ddc_min_floor: HashMap::new(),
+            theme: ThemePreference::default(),
+            extra: HashMap::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -641,6 +656,20 @@ mod tests {
     }
 
     #[test]
+    fn background_monitoring_is_on_until_turned_off() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        assert!(load_settings_from(&path).unwrap().background_monitoring);
+        // A file written before the setting existed keeps the default.
+        fs::write(&path, r#"{"auto_refresh":true}"#).unwrap();
+        let mut settings = load_settings_from(&path).unwrap();
+        assert!(settings.background_monitoring);
+        settings.background_monitoring = false;
+        save_settings_to(&path, &settings).unwrap();
+        assert!(!load_settings_from(&path).unwrap().background_monitoring);
+    }
+
+    #[test]
     fn settings_save_preserves_a_malformed_file() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.json");
@@ -674,6 +703,7 @@ mod tests {
         let legacy_json = legacy.join("config.json");
         let legacy_cfg = AppSettings {
             auto_refresh: true,
+            background_monitoring: false,
             linked_brightness: true,
             ddc_min_floor: HashMap::from([("LG:27GL850:123".into(), 25)]),
             theme: ThemePreference::Dark,

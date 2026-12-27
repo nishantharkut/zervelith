@@ -149,6 +149,7 @@ export component AppWindow inherits Window {
     in-out property <bool> static_color_available;
     in-out property <string> active_color;
     in-out property <bool> autostart_enabled;
+    in-out property <bool> background_monitoring_enabled: true;
     in-out property <bool> dark_mode <=> Yaru.dark-mode;
     in-out property <int> theme_preference;
     in-out property <bool> system_dark_mode: true;
@@ -301,6 +302,7 @@ export component AppWindow inherits Window {
     callback aura_mode_changed(int);
     callback aura_color_selected(string);
     callback autostart_toggled(bool);
+    callback background_monitoring_toggled(bool);
     callback theme_preference_changed(int);
     callback recover_settings_requested();
     callback display_contrast_changed(int);
@@ -847,11 +849,13 @@ export component AppWindow inherits Window {
                         if root.tab == 6 : DesktopSettingsTab {
                             theme_preference: root.theme_preference;
                             autostart_enabled: root.autostart_enabled;
+                            background_monitoring_enabled: root.background_monitoring_enabled;
                             settings_load_error: root.settings_load_error;
                             settings_can_recover: root.settings_can_recover;
                             status: root.desktop_settings_status;
                             desktop_notice: root.desktop_notice;
                             autostart_toggled(e) => { root.autostart_toggled(e); }
+                            background_monitoring_toggled(e) => { root.background_monitoring_toggled(e); }
                             theme_changed(theme) => { root.theme_preference_changed(theme); }
                             recover_requested => { root.recover_settings_requested(); }
                         }

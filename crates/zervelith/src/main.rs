@@ -434,6 +434,28 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
     });
     let ui = app.as_weak();
     let sender = queue.clone();
+    app.on_background_monitoring_toggled(move |enabled| {
+        if let Some(app) = ui.upgrade() {
+            match sender.update_settings(|s| s.background_monitoring = enabled) {
+                Ok(()) => {
+                    app.set_background_monitoring_enabled(enabled);
+                    app.set_desktop_settings_status(
+                        if enabled {
+                            "Background monitoring enabled"
+                        } else {
+                            "Background monitoring disabled"
+                        }
+                        .into(),
+                    );
+                }
+                Err(error) => app.set_desktop_settings_status(
+                    format!("Could not save background monitoring: {error}").into(),
+                ),
+            }
+        }
+    });
+    let ui = app.as_weak();
+    let sender = queue.clone();
     app.on_sppt_limit_requested(move |watts| {
         if let Some(app) = ui.upgrade() {
             if watts < 0 {
@@ -1409,6 +1431,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     app.set_auto_refresh_enabled(settings.auto_refresh);
+    app.set_background_monitoring_enabled(settings.background_monitoring);
     app.set_linked_brightness(settings.linked_brightness);
     apply_theme_preference(&app, settings.theme);
     let queue = if demo_mode {
@@ -1556,8 +1579,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if visible {
                     request_sample(&app, &samples);
                 } else {
+                    // The telemetry thread sets its own pace while hidden.
                     app.set_sensor_pending(false);
-                    let _ = samples.try_send(());
                 }
             }
         },
@@ -1708,6 +1731,20 @@ mod tests {
         assert!(!app.get_dark_mode());
         assert_eq!(app.get_theme_preference(), ThemePreference::Light as i32);
         assert_eq!(queue.settings_snapshot().theme, ThemePreference::Light);
+    }
+
+    #[test]
+    fn the_background_monitoring_switch_updates_the_setting() {
+        i_slint_backend_testing::init_no_event_loop();
+        let app = AppWindow::new().unwrap();
+        // Demo mode keeps the change in memory.
+        let queue = HardwareQueue::new_demo(controls::AppSettings::default());
+        wire_controls(&app, &queue);
+
+        assert!(app.get_background_monitoring_enabled());
+        app.invoke_background_monitoring_toggled(false);
+        assert!(!app.get_background_monitoring_enabled());
+        assert!(!queue.settings_snapshot().background_monitoring);
     }
 
     #[test]
