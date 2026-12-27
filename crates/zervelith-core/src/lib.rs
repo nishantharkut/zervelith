@@ -5,6 +5,7 @@ pub mod graphics;
 pub mod hwmon;
 pub mod models;
 pub mod platform;
+pub mod power_limits;
 pub mod thermal_diagnostics;
 
 pub use battery::BatteryScanner;
@@ -16,6 +17,9 @@ pub use ddcci_linux;
 pub use hwmon::HwmonScanner;
 pub use models::*;
 pub use platform::{PowerProfilesClient, SystemCapabilities};
+pub use power_limits::{
+    CpuPowerLimits, PowerLimitContext, PowerLimitMonitor, PowerLimitState, PowerSample,
+};
 pub use thermal_diagnostics::{
     evaluate_fan_verification_state, format_asusd_layer_status, format_kernel_layer_status,
     now_unix_ms, CpuUsageSampler, DiagnosticsStore, FanOperationRecord, FanVerificationState,

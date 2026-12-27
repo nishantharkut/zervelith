@@ -501,15 +501,39 @@ pub fn read_cpu_boost_enabled() -> Option<bool> {
     }
 }
 
-/// Samples RAPL package power in watts when `energy_uj` is readable without elevated privileges.
-#[derive(Debug, Default)]
+/// Samples package power in watts without elevated privileges: the AMD APU sensor when there is
+/// one, otherwise RAPL when `energy_uj` is readable.
+#[derive(Debug)]
 pub struct PackagePowerSampler {
+    hwmon_root: PathBuf,
+    rapl_energy: PathBuf,
     prev: Option<(Instant, u64)>,
 }
 
+impl Default for PackagePowerSampler {
+    fn default() -> Self {
+        Self::at(
+            "/sys/class/hwmon",
+            "/sys/class/powercap/intel-rapl:0/energy_uj",
+        )
+    }
+}
+
 impl PackagePowerSampler {
+    pub fn at(hwmon_root: impl Into<PathBuf>, rapl_energy: impl Into<PathBuf>) -> Self {
+        Self {
+            hwmon_root: hwmon_root.into(),
+            rapl_energy: rapl_energy.into(),
+            prev: None,
+        }
+    }
+
     pub fn sample(&mut self) -> Option<f32> {
-        let uj = fs::read_to_string("/sys/class/powercap/intel-rapl:0/energy_uj")
+        if let Some(watts) = read_apu_power_watts(&self.hwmon_root) {
+            self.prev = None;
+            return Some(watts);
+        }
+        let uj = fs::read_to_string(&self.rapl_energy)
             .ok()?
             .trim()
             .parse::<u64>()
@@ -522,6 +546,32 @@ impl PackagePowerSampler {
         self.prev = Some((now, uj));
         watts
     }
+}
+
+/// Reads `power1_input` of the one AMD APU, which the kernel documents as including CPU power.
+///
+/// `amdgpu` shows the `vddnb` voltage label only when the kernel itself flags the chip as an APU,
+/// so a discrete GPU never has it. No label, or more than one match, means unavailable.
+fn read_apu_power_watts(hwmon_root: &Path) -> Option<f32> {
+    let read = |path: PathBuf| fs::read_to_string(path).ok();
+    let mut apus = fs::read_dir(hwmon_root)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|dir| {
+            read(dir.join("name")).is_some_and(|name| name.trim() == "amdgpu")
+                // Checked before any other file so a sleeping discrete GPU is never touched.
+                && read(dir.join("device/power/runtime_status"))
+                    .is_some_and(|status| status.trim() == "active")
+                && read(dir.join("in1_label")).is_some_and(|label| label.trim() == "vddnb")
+        });
+    let apu = apus.next()?;
+    if apus.next().is_some() {
+        return None;
+    }
+    let microwatts: u64 = read(apu.join("power1_input"))?.trim().parse().ok()?;
+    // A running package never draws 0 W, so zero means the firmware does not report it.
+    (microwatts > 0).then_some(microwatts as f32 / 1_000_000.0)
 }
 
 /// Samples top CPU-consuming processes using `/proc/<pid>/comm` only (no command arguments).
@@ -1026,5 +1076,84 @@ mod tests {
         let recent = store.recent_fan_ops(10);
         assert!(recent.len() <= 6);
         assert_eq!(recent.last().unwrap().op_id, "op-9");
+    }
+
+    /// Adds one synthetic amdgpu hwmon entry with the files the kernel shows for its kind.
+    fn amdgpu_hwmon(root: &Path, entry: &str, apu: bool, runtime: Option<&str>, microwatts: &str) {
+        let dir = root.join(entry);
+        fs::create_dir_all(dir.join("device/power")).unwrap();
+        fs::write(dir.join("name"), "amdgpu\n").unwrap();
+        fs::write(dir.join("power1_input"), microwatts).unwrap();
+        if let Some(status) = runtime {
+            fs::write(dir.join("device/power/runtime_status"), status).unwrap();
+        }
+        if apu {
+            fs::write(dir.join("in1_label"), "vddnb\n").unwrap();
+        } else {
+            fs::write(dir.join("fan1_input"), "0\n").unwrap();
+            fs::write(dir.join("freq2_label"), "mclk\n").unwrap();
+        }
+    }
+
+    fn apu_sampler(dir: &TempDir) -> PackagePowerSampler {
+        PackagePowerSampler::at(dir.path(), dir.path().join("no-rapl"))
+    }
+
+    #[test]
+    fn package_power_reads_the_apu_and_never_a_discrete_gpu() {
+        let dir = TempDir::new().unwrap();
+        assert_eq!(apu_sampler(&dir).sample(), None);
+
+        amdgpu_hwmon(dir.path(), "hwmon1", false, Some("active\n"), "95000000\n");
+        assert_eq!(apu_sampler(&dir).sample(), None);
+
+        amdgpu_hwmon(dir.path(), "hwmon2", true, Some("active\n"), "8910000\n");
+        assert_eq!(apu_sampler(&dir).sample(), Some(8.91));
+
+        // The order the kernel numbers the devices in must not matter.
+        amdgpu_hwmon(dir.path(), "hwmon3", false, Some("active\n"), "95000000\n");
+        fs::remove_dir_all(dir.path().join("hwmon1")).unwrap();
+        assert_eq!(apu_sampler(&dir).sample(), Some(8.91));
+    }
+
+    #[test]
+    fn package_power_skips_devices_that_are_not_known_to_be_awake() {
+        for status in [Some("suspended\n"), Some("resuming\n"), None] {
+            let dir = TempDir::new().unwrap();
+            amdgpu_hwmon(dir.path(), "hwmon1", true, status, "8910000\n");
+            assert_eq!(apu_sampler(&dir).sample(), None, "{status:?}");
+        }
+        let dir = TempDir::new().unwrap();
+        amdgpu_hwmon(dir.path(), "hwmon1", false, Some("suspended\n"), "0\n");
+        amdgpu_hwmon(dir.path(), "hwmon2", true, Some("active\n"), "8910000\n");
+        assert_eq!(apu_sampler(&dir).sample(), Some(8.91));
+    }
+
+    #[test]
+    fn package_power_is_unavailable_when_ambiguous_or_unusable() {
+        let dir = TempDir::new().unwrap();
+        amdgpu_hwmon(dir.path(), "hwmon1", true, Some("active\n"), "8910000\n");
+        amdgpu_hwmon(dir.path(), "hwmon2", true, Some("active\n"), "9000000\n");
+        assert_eq!(apu_sampler(&dir).sample(), None);
+
+        for raw in ["0\n", "garbage\n"] {
+            let dir = TempDir::new().unwrap();
+            amdgpu_hwmon(dir.path(), "hwmon1", true, Some("active\n"), raw);
+            assert_eq!(apu_sampler(&dir).sample(), None);
+        }
+    }
+
+    #[test]
+    fn package_power_falls_back_to_rapl_without_an_apu_sensor() {
+        let dir = TempDir::new().unwrap();
+        amdgpu_hwmon(dir.path(), "hwmon1", false, Some("active\n"), "95000000\n");
+        let rapl = dir.path().join("energy_uj");
+        fs::write(&rapl, "1000000\n").unwrap();
+        let mut sampler = PackagePowerSampler::at(dir.path(), &rapl);
+        assert_eq!(sampler.sample(), None);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        fs::write(&rapl, "4000000\n").unwrap();
+        let watts = sampler.sample().unwrap();
+        assert!(watts > 0.0 && watts <= 20.0, "{watts}");
     }
 }
