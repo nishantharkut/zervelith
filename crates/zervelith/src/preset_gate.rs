@@ -16,11 +16,21 @@ enum GatedChange {
     AutomaticWithoutLimits,
 }
 
-#[derive(Default)]
 pub struct PresetGate {
     board_name: Option<String>,
+    is_tested: fn(FanPresetKind, Option<&str>) -> bool,
     /// The change and profile awaiting confirmation, and until when.
     armed: Option<(GatedChange, u32, Instant)>,
+}
+
+impl Default for PresetGate {
+    fn default() -> Self {
+        Self {
+            board_name: None,
+            is_tested: preset_tested_on,
+            armed: None,
+        }
+    }
 }
 
 impl PresetGate {
@@ -32,7 +42,7 @@ impl PresetGate {
     /// Returns whether to apply `preset` now. On an untested board the first request only
     /// opens the confirmation, and a second one for the same preset and profile applies it.
     pub fn request(&mut self, preset: FanPresetKind, profile: u32, now: Instant) -> bool {
-        if preset_tested_on(preset, self.board_name.as_deref()) {
+        if (self.is_tested)(preset, self.board_name.as_deref()) {
             self.armed = None;
             return true;
         }
@@ -67,7 +77,7 @@ impl PresetGate {
         app.set_fan_presets_tested(
             FanPresetKind::ALL
                 .iter()
-                .all(|&preset| preset_tested_on(preset, board)),
+                .all(|&preset| (self.is_tested)(preset, board)),
         );
         let armed = self.armed.filter(|&(_, _, deadline)| now <= deadline);
         let armed_preset = match armed {
@@ -95,14 +105,22 @@ mod tests {
         gate
     }
 
+    /// No preset lists a tested board yet, so this stands in for one.
+    fn tested_gate() -> PresetGate {
+        PresetGate {
+            is_tested: |_, _| true,
+            ..PresetGate::default()
+        }
+    }
+
     #[test]
     fn a_tested_board_applies_at_once() {
-        assert!(gate(Some("FA507NU")).request(HEAVY, 0, Instant::now()));
+        assert!(tested_gate().request(HEAVY, 0, Instant::now()));
     }
 
     #[test]
     fn a_different_or_unnamed_board_needs_a_second_request() {
-        for board in [Some("FA506IU"), None] {
+        for board in [Some("FA507NU"), Some("FA506IU"), None] {
             let mut gate = gate(board);
             let start = Instant::now();
             assert!(!gate.request(HEAVY, 0, start));
@@ -127,7 +145,7 @@ mod tests {
 
     #[test]
     fn removing_the_limits_needs_a_second_request_even_on_a_tested_board() {
-        let mut gate = gate(Some("FA507NU"));
+        let mut gate = tested_gate();
         let start = Instant::now();
         assert!(!gate.request_automatic_without_limits(0, start));
         assert!(!gate.request_automatic_without_limits(1, start));
