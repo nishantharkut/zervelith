@@ -532,6 +532,9 @@ impl DemoState {
                 }
                 None => Err(demo_err("Profile does not expose customizable fan curves")),
             },
+            Action::RepairCooling { .. } => Err(demo_err(
+                "Demo fans never disagree, so there is nothing to repair",
+            )),
             Action::ResetFanCurves(profile) => match self.curves_slot(*profile) {
                 Some(slot) => {
                     self.curves_by_profile[slot] = default_curves_for_profile(*profile);

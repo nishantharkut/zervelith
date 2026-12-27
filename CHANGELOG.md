@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Package power is readable without root on AMD APUs.
 - Fan presets are no longer described as calibrated. The Cooling tab says whether they are tested on this board (only `FA507NU` so far), and applying one on any other board needs a confirmation.
 - A hidden window reads only the CPU temperature every 3 seconds while the CPU is cool, and samples fully again from 75 C. Background monitoring can be turned off in Desktop Settings.
+- The Cooling tab offers **Repair Cooling** when `asusd` and the kernel disagree about the fans, or when only one fan has a custom curve on. It returns to automatic cooling or restores the saved curve, and removes custom power limits if needed.
 
 ## [0.3.0] - 2026-12-07
 

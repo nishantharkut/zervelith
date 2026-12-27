@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use zbus::blocking::{connection::Builder, Connection, Proxy};
@@ -13,6 +13,14 @@ const PLATFORM: &str = "xyz.ljones.Platform";
 const FAN_CURVES: &str = "xyz.ljones.FanCurves";
 const AURA: &str = "xyz.ljones.Aura";
 const ARMOURY: &str = "xyz.ljones.AsusArmoury";
+
+/// How long one repair attempt waits for `asusd` and the kernel to settle.
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
+const SETTLE_INTERVAL: Duration = Duration::from_millis(100);
+/// Matching reads needed in a row. After a profile write, the profile watcher in `asusd` writes
+/// the stored curves again a moment later, so a single match can still change.
+const SETTLED_READS: u32 = 5;
+const AUTOMATIC_ATTEMPTS: u32 = 3;
 
 type FanCurveRaw = (
     String,
@@ -181,6 +189,8 @@ pub enum FanLayoutSupport {
     },
     ReadOnly {
         reason: String,
+        /// The layout is known and only the fan states disagree, so cooling can be repaired.
+        repairable: bool,
     },
 }
 
@@ -436,41 +446,280 @@ impl AsusDbusClient {
         self.reset_fan_curves_to_defaults_with(profile, kernel_fan_modes)
     }
 
+    /// Turns custom cooling off in `asusd` and the kernel when the two disagree, then applies
+    /// `restore` if given. Returns whether custom power limits had to be removed.
+    pub fn repair_cooling(
+        &self,
+        profile: u32,
+        restore: Option<&[FanCurveProfile]>,
+    ) -> Result<bool> {
+        self.repair_cooling_with(profile, restore, &kernel_fan_modes)
+    }
+
+    fn repair_cooling_with(
+        &self,
+        profile: u32,
+        restore: Option<&[FanCurveProfile]>,
+        read_modes: &impl Fn() -> Result<[u8; 2]>,
+    ) -> Result<bool> {
+        self.ensure_active_profile(profile)
+            .map_err(|err| failure(&format!("{err}; nothing was changed")))?;
+        match self.fan_layout_support_with(profile, read_modes) {
+            FanLayoutSupport::Supported2Fan { .. } => {
+                return Err(failure(
+                    "asusd and the kernel agree about cooling; nothing was changed",
+                ));
+            }
+            FanLayoutSupport::ReadOnly {
+                reason,
+                repairable: false,
+            } => return Err(failure(&format!("{reason}; nothing was changed"))),
+            FanLayoutSupport::ReadOnly { .. } => {}
+        }
+        if let Some(curves) = restore {
+            // Reject a bad saved curve here, before the power limit and the fans are touched.
+            validate_fan_curves(curves)
+                .and_then(|()| validate_hot_fan_duty(curves))
+                .and_then(|()| {
+                    let raw: Vec<_> = curves.iter().map(|c| raw_from_curve(c, false)).collect();
+                    verify_supported_two_fan_raw(&raw).map(|_| ())
+                })
+                .map_err(|err| {
+                    failure(&format!(
+                        "The saved curve cannot be used: {err}; nothing was changed"
+                    ))
+                })?;
+        }
+
+        let limit_removed = self.return_to_automatic(profile, read_modes)?;
+        if let Some(curves) = restore {
+            self.set_custom_fan_curves_with(profile, curves, read_modes)
+                .and_then(|()| {
+                    if self.fans_settle(profile, true, read_modes)? {
+                        Ok(())
+                    } else {
+                        Err(failure("the curve did not stay active"))
+                    }
+                })
+                .map_err(|err| {
+                    self.cooling_failure(
+                        "Automatic cooling returned, but your curve could not be confirmed",
+                        &err,
+                        profile,
+                        limit_removed,
+                        read_modes,
+                    )
+                })?;
+        }
+        Ok(limit_removed)
+    }
+
+    /// Turns CPU Power Tuning off if it is on, disables custom curves, and waits for both
+    /// layers to report automatic cooling. Callers must check the fan layout first.
+    fn return_to_automatic(
+        &self,
+        profile: u32,
+        read_modes: &impl Fn() -> Result<[u8; 2]>,
+    ) -> Result<bool> {
+        let platform = self.platform()?;
+        let proxy = self.fan_curves_proxy()?;
+        let limit_was_on = self.ppt_enabled()?;
+        let mut limit_removed = false;
+        let result = (|| -> Result<()> {
+            if limit_was_on {
+                // Power limits need manual fan mode, so the limit has to go before the curves.
+                self.ensure_active_profile(profile)?;
+                platform.set_property("EnablePptGroup", false)?;
+                limit_removed = true;
+                self.ensure_active_profile(profile)?;
+                if self.ppt_enabled()? {
+                    limit_removed = false;
+                    return Err(failure("CPU Power Tuning did not turn off"));
+                }
+            }
+            for _ in 0..AUTOMATIC_ATTEMPTS {
+                self.ensure_active_profile(profile)?;
+                if self.ppt_enabled()? {
+                    return Err(failure("CPU Power Tuning turned on again"));
+                }
+                proxy.call::<_, _, ()>("SetFanCurvesEnabled", &(profile, false))?;
+                if self.fans_settle(profile, false, read_modes)? {
+                    return Ok(());
+                }
+            }
+            Err(failure(
+                "asusd and the kernel did not both report automatic cooling in time",
+            ))
+        })();
+        result.map(|()| limit_removed).map_err(|err| {
+            // A write that failed or timed out may still have turned the limits off.
+            let limit_removed = limit_removed
+                || (limit_was_on
+                    && self.ensure_active_profile(profile).is_ok()
+                    && self.ppt_enabled().is_ok_and(|enabled| !enabled));
+            self.cooling_failure(
+                "Automatic cooling could not be confirmed",
+                &err,
+                profile,
+                limit_removed,
+                read_modes,
+            )
+        })
+    }
+
+    /// Waits until both layers report the wanted cooling mode with no power limit, several reads
+    /// in a row. Fails at once if the profile changes.
+    fn fans_settle(
+        &self,
+        profile: u32,
+        custom: bool,
+        read_modes: &impl Fn() -> Result<[u8; 2]>,
+    ) -> Result<bool> {
+        let expected = if custom { [1, 1] } else { [2, 2] };
+        let deadline = Instant::now() + SETTLE_TIMEOUT;
+        let mut matches = 0;
+        loop {
+            self.ensure_active_profile(profile)?;
+            let settled = self
+                .fan_curves(profile)
+                .is_ok_and(|curves| curves.iter().all(|curve| curve.3 == custom))
+                && read_modes().is_ok_and(|modes| modes == expected)
+                && self.ppt_enabled().is_ok_and(|enabled| !enabled);
+            matches = if settled { matches + 1 } else { 0 };
+            if matches == SETTLED_READS {
+                return Ok(true);
+            }
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            std::thread::sleep(SETTLE_INTERVAL);
+        }
+    }
+
+    fn ensure_active_profile(&self, profile: u32) -> Result<()> {
+        let active: u32 = self.platform()?.get_property("PlatformProfile")?;
+        if active == profile {
+            Ok(())
+        } else {
+            Err(failure(&format!(
+                "The operating mode changed to {}",
+                profile_label(active)
+            )))
+        }
+    }
+
+    /// Adds what can still be read about cooling and the power limit to a failure.
+    fn cooling_failure(
+        &self,
+        summary: &str,
+        err: &Error,
+        profile: u32,
+        limit_removed: bool,
+        read_modes: &impl Fn() -> Result<[u8; 2]>,
+    ) -> Error {
+        let limit_note = if limit_removed {
+            " The custom power limits were removed."
+        } else {
+            ""
+        };
+        failure(&format!(
+            "{summary} ({err}). Last readings: {}.{limit_note}",
+            self.observed_cooling(profile, read_modes)
+        ))
+    }
+
+    fn observed_cooling(&self, profile: u32, read_modes: &impl Fn() -> Result<[u8; 2]>) -> String {
+        let active = match self
+            .platform()
+            .and_then(|p| p.get_property::<u32>("PlatformProfile"))
+        {
+            Ok(active) => format!("operating mode {}", profile_label(active)),
+            Err(_) => "operating mode unknown".into(),
+        };
+        let daemon = match self.fan_curves(profile) {
+            Ok(curves) => format!(
+                "asusd has custom curves on for {} of {} fans in {}",
+                curves.iter().filter(|curve| curve.3).count(),
+                curves.len(),
+                profile_label(profile)
+            ),
+            Err(_) => "asusd curve state unknown".into(),
+        };
+        let kernel = match read_modes() {
+            Ok(modes) => {
+                let meaning = match modes {
+                    [1, 1] => "custom",
+                    [2, 2] => "automatic",
+                    _ => "mixed",
+                };
+                format!("kernel fan modes {modes:?} ({meaning})")
+            }
+            Err(_) => "kernel fan modes unknown".into(),
+        };
+        let limit = match self.ppt_enabled() {
+            Ok(true) => "CPU Power Tuning on",
+            Ok(false) => "CPU Power Tuning off",
+            Err(_) => "CPU Power Tuning state unknown",
+        };
+        format!("{active}, {daemon}, {kernel}, {limit}")
+    }
+
     fn fan_layout_support_with(
         &self,
         profile: u32,
         read_modes: impl Fn() -> Result<[u8; 2]>,
     ) -> FanLayoutSupport {
+        let read_only =
+            |reason: String, repairable| FanLayoutSupport::ReadOnly { reason, repairable };
         if !matches!(profile, 0..=3) {
-            return FanLayoutSupport::ReadOnly {
-                reason: "Platform profile does not expose customizable fan curves".into(),
-            };
+            return read_only(
+                "Platform profile does not expose customizable fan curves".into(),
+                false,
+            );
         }
         let Ok(saved) = self.fan_curves(profile) else {
-            return FanLayoutSupport::ReadOnly {
-                reason: "Custom fan curves are unavailable on this device".into(),
-            };
+            return read_only(
+                "Custom fan curves are unavailable on this device".into(),
+                false,
+            );
         };
         let all_enabled = match verify_supported_two_fan_raw(&saved) {
-            Ok(all_enabled) => all_enabled,
+            Ok(all_enabled) => Some(all_enabled),
+            // The pair is known, so the only fault left is one enabled fan.
+            Err(_) if is_supported_two_fan_pair(&saved) => None,
             Err(err) => {
-                return FanLayoutSupport::ReadOnly {
-                    reason: format!("Custom fan control is read-only: {err}"),
-                };
+                return read_only(
+                    format!(
+                        "Custom fan control is read-only: {err}. Cooling repair needs exactly one CPU and one GPU fan"
+                    ),
+                    false,
+                );
             }
         };
-        let Ok(modes) = read_modes() else {
-            return FanLayoutSupport::ReadOnly {
-                reason: "Custom fan control is read-only: ASUS hwmon fan mode is unavailable"
+        let modes = match read_modes() {
+            Ok(modes) => modes,
+            Err(err) => {
+                return read_only(
+                    format!(
+                        "Custom fan control is read-only: the kernel fan mode is unavailable, so cooling cannot be checked or repaired ({err})"
+                    ),
+                    false,
+                );
+            }
+        };
+        let Some(all_enabled) = all_enabled else {
+            return read_only(
+                "Custom fan control is read-only: asusd has a custom curve on for only one fan"
                     .into(),
-            };
+                true,
+            );
         };
         let expected = if all_enabled { [1, 1] } else { [2, 2] };
         if modes != expected {
-            return FanLayoutSupport::ReadOnly {
-                reason: "Custom fan control is read-only: kernel fan mode disagrees with asusd"
-                    .into(),
-            };
+            return read_only(
+                "Custom fan control is read-only: kernel fan mode disagrees with asusd".into(),
+                true,
+            );
         }
         FanLayoutSupport::Supported2Fan {
             active_custom: all_enabled,

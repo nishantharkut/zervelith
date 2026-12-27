@@ -199,6 +199,7 @@ fn submit(app: &AppWindow, queue: &HardwareQueue, action: Action) {
                 Action::FanPreset(_, _)
                     | Action::NamedFanPreset(_, _)
                     | Action::RestoreSavedUserCurves(_)
+                    | Action::RepairCooling { .. }
                     | Action::ApplyFanCurves { .. }
                     | Action::ResetFanCurves(_)
             );
@@ -698,6 +699,22 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
         if let Some(app) = ui.upgrade() {
             if let Ok(profile) = u32::try_from(app.get_profile_id()) {
                 submit(&app, &sender, Action::RestoreSavedUserCurves(profile));
+            }
+        }
+    });
+    let ui = app.as_weak();
+    let sender = queue.clone();
+    app.on_fan_repair_requested(move |restore_curve| {
+        if let Some(app) = ui.upgrade() {
+            if let Ok(profile) = u32::try_from(app.get_profile_id()) {
+                submit(
+                    &app,
+                    &sender,
+                    Action::RepairCooling {
+                        profile,
+                        restore_curve,
+                    },
+                );
             }
         }
     });
@@ -2121,6 +2138,16 @@ mod tests {
         let (actions, _) = queue.drain_test_state();
         assert_eq!(actions.len(), 1);
         assert!(matches!(actions[0], Action::RestoreSavedUserCurves(0)));
+
+        for restore in [false, true] {
+            app.set_busy(false);
+            app.invoke_fan_repair_requested(restore);
+            let (actions, _) = queue.drain_test_state();
+            assert!(matches!(
+                actions.as_slice(),
+                [Action::RepairCooling { profile: 0, restore_curve }] if *restore_curve == restore
+            ));
+        }
     }
 
     #[test]

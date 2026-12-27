@@ -46,6 +46,7 @@ export component CoolingTab inherits VerticalLayout {
     in property <bool> fan_curves_available;
     in property <bool> fan_reset_available: false;
     in property <string> fan_read_only_reason;
+    in property <bool> fan_repair_available: false;
     in property <int> fan_editor_selected_fan: 0;
     in property <int> fan_editor_selected_point: 0;
     in property <[int]> fan_editor_temps;
@@ -101,6 +102,7 @@ export component CoolingTab inherits VerticalLayout {
     callback fan_editor_reset_firmware_clicked();
     callback fan_named_preset_requested(string);
     callback fan_restore_user_curve_requested();
+    callback fan_repair_requested(bool);
     callback set_cpu_tuning(bool);
     callback set_cpu_limit(int);
     callback sppt_limit_requested(int);
@@ -257,6 +259,26 @@ export component CoolingTab inherits VerticalLayout {
             if !root.fan_curves_available && root.fan_read_only_reason != "" : ActionRow {
                 title: "Custom Curves Read-Only";
                 subtitle: root.fan_read_only_reason;
+            }
+            if root.fan_repair_available : RowDivider {}
+            if root.fan_repair_available : ControlBlock {
+                title: "Repair Cooling";
+                subtitle: "Turns custom curves off, then checks asusd and the kernel."
+                    + (root.ppt_enabled ? " This also removes your custom CPU and NVIDIA power limits." : "");
+                SegmentButton {
+                    compact: true;
+                    horizontal-stretch: 1;
+                    text: "Return to Automatic";
+                    available: !root.busy;
+                    clicked => { root.fan_repair_requested(false); }
+                }
+                if root.fan_has_user_backup : SegmentButton {
+                    compact: true;
+                    horizontal-stretch: 1;
+                    text: "Restore My Curve";
+                    available: !root.busy;
+                    clicked => { root.fan_repair_requested(true); }
+                }
             }
         }
     }
