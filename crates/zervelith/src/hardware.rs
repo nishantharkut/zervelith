@@ -259,6 +259,8 @@ pub(crate) struct ThermalRuntimeContext {
     pub(crate) recovery_required: bool,
     pub(crate) last_verification_failed: bool,
     pub(crate) applying_fans: bool,
+    /// Shown again if a fan change ends without a reading of its own.
+    state_before_applying: FanVerificationState,
     pub(crate) spl_watts: Option<i32>,
     pub(crate) sppt_watts: Option<i32>,
     pub(crate) fppt_watts: Option<i32>,
@@ -288,6 +290,7 @@ impl Default for ThermalRuntimeContext {
             recovery_required: false,
             last_verification_failed: false,
             applying_fans: false,
+            state_before_applying: FanVerificationState::Automatic,
             spl_watts: None,
             sppt_watts: None,
             fppt_watts: None,
@@ -904,12 +907,24 @@ impl HardwareQueue {
         }
     }
 
-    pub(crate) fn set_fans_applying(&self, applying: bool) {
-        if let Ok(mut ctx) = self.thermal_ctx.lock() {
-            ctx.applying_fans = applying;
-            if applying {
-                ctx.fan_state = FanVerificationState::Applying;
-            }
+    /// Call before queueing a fan change, so the worker cannot finish it first.
+    pub(crate) fn fan_change_started(&self) {
+        let mut ctx = self.thermal_ctx.lock().unwrap_or_else(|e| e.into_inner());
+        if !ctx.applying_fans {
+            ctx.applying_fans = true;
+            ctx.state_before_applying = ctx.fan_state;
+            ctx.fan_state = FanVerificationState::Applying;
+        }
+    }
+
+    /// Clears "Applying" if the change ended without `log_fan_operation`, for example because
+    /// `asusd` could not be reached.
+    pub(crate) fn fan_change_finished(&self) {
+        let mut ctx = self.thermal_ctx.lock().unwrap_or_else(|e| e.into_inner());
+        if ctx.applying_fans {
+            ctx.applying_fans = false;
+            ctx.fan_state = ctx.state_before_applying;
+            ctx.requested_fan_mode = ctx.fan_state.label().into();
         }
     }
 
@@ -1849,6 +1864,19 @@ impl Action {
                 | Self::CpuLimit { .. }
                 | Self::SpptLimit { .. }
                 | Self::FpptLimit { .. }
+        )
+    }
+
+    pub(crate) fn changes_fans(&self) -> bool {
+        matches!(
+            self,
+            Self::FanPreset(_, _)
+                | Self::NamedFanPreset(_, _)
+                | Self::RestoreSavedUserCurves(_)
+                | Self::RepairCooling { .. }
+                | Self::AutomaticWithoutLimits(_)
+                | Self::ApplyFanCurves { .. }
+                | Self::ResetFanCurves(_)
         )
     }
 
@@ -2874,6 +2902,9 @@ pub(crate) fn complete_action_work(
         Err(error) => Err(format!("{label} could not be confirmed. {error}")),
     };
     queue.finish_action(request_id, reply_payload);
+    if action.changes_fans() {
+        queue.fan_change_finished();
+    }
     let queue_for_ui = queue.clone();
     ui.upgrade_in_event_loop(move |app| {
         if report.state == OutcomeState::PendingConfirmation {
@@ -2942,17 +2973,7 @@ pub(crate) fn complete_action_work(
                 _ => {}
             }
             editor.push_to_ui(&app, now);
-        } else if matches!(
-            action,
-            Action::ApplyFanCurves { .. }
-                | Action::ResetFanCurves(_)
-                | Action::FanPreset(_, _)
-                | Action::NamedFanPreset(_, _)
-                | Action::RestoreSavedUserCurves(_)
-                | Action::RepairCooling { .. }
-                | Action::AutomaticWithoutLimits(_)
-        ) && !succeeded
-        {
+        } else if action.changes_fans() && !succeeded {
             let now = Instant::now();
             let mut editor = queue_for_ui
                 .fan_editor
@@ -4932,6 +4953,27 @@ mod tests {
             panic!("already applied")
         });
         assert_eq!(report.unwrap().0, OutcomeState::Confirmed);
+    }
+
+    #[test]
+    fn applying_ends_with_the_fan_change_even_without_a_logged_result() {
+        let state = |queue: &HardwareQueue| queue.thermal_ctx.lock().unwrap().fan_state;
+        let queue = HardwareQueue::new();
+        let before = state(&queue);
+        queue.fan_change_started();
+        queue.fan_change_started();
+        assert_eq!(state(&queue), FanVerificationState::Applying);
+        queue.fan_change_finished();
+        assert_eq!(state(&queue), before);
+
+        // A logged result is newer than the state from before the change.
+        queue.fan_change_started();
+        queue.log_fan_operation("test", None, None, None, None, Some("result unknown"));
+        let logged = state(&queue);
+        assert_ne!(logged, FanVerificationState::Applying);
+        assert_ne!(logged, before);
+        queue.fan_change_finished();
+        assert_eq!(state(&queue), logged);
     }
 
     #[test]

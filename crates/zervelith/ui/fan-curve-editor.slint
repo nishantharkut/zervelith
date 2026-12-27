@@ -1,6 +1,28 @@
 import { LineEdit } from "std-widgets.slint";
 import { SegmentButton, StepMiniButton, Yaru } from "components.slint";
 
+// Takes its height from the wrapped text. Without that, a longer note pushes the buttons out of the card.
+component NoteBox inherits Rectangle {
+    in property <string> text;
+    in property <bool> warning: false;
+    min-height: note.preferred-height;
+    preferred-height: note.preferred-height;
+    border-radius: 8px;
+    background: root.warning ? Yaru.error-bg : Yaru.surface-2;
+    border-width: 1px;
+    border-color: root.warning ? Yaru.error-border : Yaru.border;
+
+    note := HorizontalLayout {
+        padding: 10px;
+        Text {
+            text: root.text;
+            color: root.warning ? Yaru.error-text : Yaru.text-dim;
+            font-size: 11.5px;
+            wrap: word-wrap;
+        }
+    }
+}
+
 export component FanCurveEditor inherits VerticalLayout {
     in property <int> selected_fan: 0;
     in property <int> selected_point: 0;
@@ -112,55 +134,21 @@ export component FanCurveEditor inherits VerticalLayout {
         }
     }
 
-    if root.ppt_enabled : Rectangle {
-        border-radius: 8px;
-        background: Yaru.surface-2;
-        border-width: 1px;
-        border-color: Yaru.border;
-        HorizontalLayout {
-            padding: 10px;
-            Text {
-                text: root.editable
-                    ? "Experimental: your power limits stay on while you change these curves. Not tested on real hardware."
-                    : ("Restore Default CPU Power Tuning below before editing or applying custom fan curves."
-                        + (root.limit_edit_note != "" ? " Still locked: " + root.limit_edit_note + "." : ""));
-                color: Yaru.text-dim;
-                font-size: 11.5px;
-                wrap: word-wrap;
-            }
-        }
+    if root.ppt_enabled : NoteBox {
+        text: root.editable
+            ? "Experimental: your power limits stay on while you change these curves. Not tested on real hardware."
+            : ("Restore Default CPU Power Tuning below before editing or applying custom fan curves."
+                + (root.limit_edit_note != "" ? " Still locked: " + root.limit_edit_note + "." : ""));
     }
 
-    if root.profile_mismatch : Rectangle {
-        border-radius: 8px;
-        background: Yaru.error-bg;
-        border-width: 1px;
-        border-color: Yaru.error-border;
-        HorizontalLayout {
-            padding: 10px;
-            Text {
-                text: "Unsaved draft belongs to '" + root.draft_profile_name + "'. Switch back to that profile to Apply, or Discard edits.";
-                color: Yaru.error-text;
-                font-size: 11.5px;
-                wrap: word-wrap;
-            }
-        }
+    if root.profile_mismatch : NoteBox {
+        warning: true;
+        text: "Unsaved draft belongs to '" + root.draft_profile_name + "'. Switch back to that profile to Apply, or Discard edits.";
     }
 
-    if root.conflict && !root.profile_mismatch : Rectangle {
-        border-radius: 8px;
-        background: Yaru.error-bg;
-        border-width: 1px;
-        border-color: Yaru.error-border;
-        HorizontalLayout {
-            padding: 10px;
-            Text {
-                text: "Firmware curves changed externally since editing began (dashed line updated). Apply to overwrite or Discard to reload.";
-                color: Yaru.error-text;
-                font-size: 11.5px;
-                wrap: word-wrap;
-            }
-        }
+    if root.conflict && !root.profile_mismatch : NoteBox {
+        warning: true;
+        text: "Firmware curves changed externally since editing began (dashed line updated). Apply to overwrite or Discard to reload.";
     }
 
     // Legend row
@@ -420,36 +408,14 @@ export component FanCurveEditor inherits VerticalLayout {
         }
     }
 
-    if root.automatic_armed : Rectangle {
-        border-radius: 8px;
-        background: Yaru.error-bg;
-        border-width: 1px;
-        border-color: Yaru.error-border;
-        HorizontalLayout {
-            padding: 8px;
-            Text {
-                text: "Automatic cooling also removes your custom CPU and NVIDIA power limits. Click 'Confirm, Remove Limits' within 4s to continue.";
-                color: Yaru.error-text;
-                font-size: 11px;
-                wrap: word-wrap;
-            }
-        }
+    if root.automatic_armed : NoteBox {
+        warning: true;
+        text: "Automatic cooling also removes your custom CPU and NVIDIA power limits. Click 'Confirm, Remove Limits' within 4s to continue.";
     }
 
-    if root.reset_armed : Rectangle {
-        border-radius: 8px;
-        background: Yaru.error-bg;
-        border-width: 1px;
-        border-color: Yaru.error-border;
-        HorizontalLayout {
-            padding: 8px;
-            Text {
-                text: "Confirm Firmware Restore: click 'Confirm Reset' within 4s to restore BIOS default curve table and switch off custom curves.";
-                color: Yaru.error-text;
-                font-size: 11px;
-                wrap: word-wrap;
-            }
-        }
+    if root.reset_armed : NoteBox {
+        warning: true;
+        text: "Confirm Firmware Restore: click 'Confirm Reset' within 4s to restore BIOS default curve table and switch off custom curves.";
     }
 
     // Explicit Apply, Discard, BIOS Automatic, and Gated Firmware Restore buttons

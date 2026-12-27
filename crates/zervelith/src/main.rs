@@ -194,22 +194,15 @@ fn submit(app: &AppWindow, queue: &HardwareQueue, action: Action) {
             if app.get_busy() && !other.is_coalescable() {
                 return;
             }
-            let is_fan_action = matches!(
-                other,
-                Action::FanPreset(_, _)
-                    | Action::NamedFanPreset(_, _)
-                    | Action::RestoreSavedUserCurves(_)
-                    | Action::RepairCooling { .. }
-                    | Action::AutomaticWithoutLimits(_)
-                    | Action::ApplyFanCurves { .. }
-                    | Action::ResetFanCurves(_)
-            );
+            let is_fan_action = other.changes_fans();
             let label = other.label();
+            if is_fan_action {
+                queue.fan_change_started();
+            }
             match queue.enqueue_action(other) {
                 Ok(()) => {
                     app.set_busy(true);
                     if is_fan_action {
-                        queue.set_fans_applying(true);
                         app.set_fan_sync_state("Applying".into());
                         app.set_fan_sync_is_error(false);
                     }
@@ -220,6 +213,9 @@ fn submit(app: &AppWindow, queue: &HardwareQueue, action: Action) {
                     }
                 }
                 Err(error) => {
+                    if is_fan_action {
+                        queue.fan_change_finished();
+                    }
                     app.set_status_error(true);
                     app.set_action_outcome_state("rejected".into());
                     app.set_status(format!("Hardware worker unavailable: {error}").into());
