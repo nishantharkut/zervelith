@@ -5,6 +5,8 @@
 
 use std::collections::VecDeque;
 
+use serde::{Deserialize, Serialize};
+
 /// Share of samples in a window that must agree. The amdgpu reading is spiky (44.7 W then 6.9 W
 /// one second apart near idle), so a single sample, or a few, must never decide anything.
 const AGREEING_SHARE: f32 = 0.8;
@@ -46,7 +48,7 @@ const MAX_SAMPLE_GAP_MS: u64 = 10_000;
 const MISSING_READING_GRACE_MS: u64 = 5_000;
 
 /// CPU power limits as stored by `asusd`, in watts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CpuPowerLimits {
     /// Sustained limit (SPL, PL1).
     pub spl: i32,

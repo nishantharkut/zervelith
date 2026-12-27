@@ -5,7 +5,9 @@ use zbus::blocking::{connection::Builder, Connection, Proxy};
 use zbus::proxy::CacheProperties;
 use zbus::{Error, Result};
 
+use crate::cooling_keeper::{same_points, CoolingSettings};
 use crate::models::Profile;
+use crate::power_limits::CpuPowerLimits;
 
 const SERVICE: &str = "xyz.ljones.Asusd";
 const PLATFORM_PATH: &str = "/xyz/ljones";
@@ -723,6 +725,161 @@ impl AsusDbusClient {
         Ok(limit_removed)
     }
 
+    /// Makes `wanted` active and confirms it: the fan curves first, then the power limits. Curves
+    /// that are already active are left as they are, and the limits are always written again.
+    pub fn apply_cooling(&self, wanted: &CoolingSettings) -> Result<Vec<FanCurveProfile>> {
+        self.apply_cooling_with(wanted, &kernel_fan_modes)
+    }
+
+    fn apply_cooling_with(
+        &self,
+        wanted: &CoolingSettings,
+        read_modes: &impl Fn() -> Result<[u8; 2]>,
+    ) -> Result<Vec<FanCurveProfile>> {
+        let profile = wanted.profile;
+        self.check_cooling_settings(wanted, read_modes)
+            .map_err(|err| failure(&format!("{err}; nothing was changed")))?;
+        (|| -> Result<()> {
+            if !self.cooling_is_active(wanted, read_modes)? {
+                let layers_agree = matches!(
+                    self.fan_layout_support_with(profile, read_modes),
+                    FanLayoutSupport::Supported2Fan { .. }
+                );
+                if self.ppt_enabled()? || !layers_agree {
+                    self.return_to_automatic(profile, read_modes)?;
+                }
+                self.stage_and_enable_curves(profile, &wanted.curves, read_modes)?;
+                if !self.fans_settle(profile, true, read_modes)? {
+                    return Err(failure("the curve did not stay active"));
+                }
+            }
+            if let Some(limits) = wanted.limits {
+                self.write_cpu_limits(profile, limits, read_modes)?;
+            }
+            self.ensure_active_profile(profile)?;
+            ensure_kernel_custom(read_modes)
+        })()
+        .map_err(|err| {
+            self.cooling_failure(
+                "The cooling settings could not be confirmed",
+                &err,
+                profile,
+                false,
+                read_modes,
+            )
+        })?;
+        self.get_fan_curves(profile)
+    }
+
+    /// Whether the wanted curves are on in `asusd` and the kernel. Unwanted power limits count as
+    /// a difference, because removing them takes the fans out of custom mode.
+    fn cooling_is_active(
+        &self,
+        wanted: &CoolingSettings,
+        read_modes: &impl Fn() -> Result<[u8; 2]>,
+    ) -> Result<bool> {
+        let curves = self.get_fan_curves(wanted.profile)?;
+        Ok(same_points(&wanted.curves, &curves)
+            && curves.iter().all(|curve| curve.enabled)
+            && read_modes()? == [1, 1]
+            && (wanted.limits.is_some() || !self.ppt_enabled()?))
+    }
+
+    /// Checks everything that can be checked without writing.
+    fn check_cooling_settings(
+        &self,
+        wanted: &CoolingSettings,
+        read_modes: &impl Fn() -> Result<[u8; 2]>,
+    ) -> Result<()> {
+        validate_fan_curves(&wanted.curves)?;
+        if wanted.firmware_curve {
+            check_firmware_curves(&wanted.curves)?;
+        } else {
+            validate_hot_fan_duty(&wanted.curves)?;
+        }
+        let raw: Vec<_> = wanted
+            .curves
+            .iter()
+            .map(|curve| raw_from_curve(curve, false))
+            .collect();
+        verify_supported_two_fan_raw(&raw)?;
+        self.ensure_active_profile(wanted.profile)?;
+        if let FanLayoutSupport::ReadOnly {
+            reason,
+            repairable: false,
+        } = self.fan_layout_support_with(wanted.profile, read_modes)
+        {
+            return Err(failure(&reason));
+        }
+        let Some(limits) = wanted.limits else {
+            return Ok(());
+        };
+        let boosts = [limits.sppt, limits.fppt];
+        if boosts.into_iter().flatten().any(|watts| watts < limits.spl)
+            || matches!(boosts, [Some(sppt), Some(fppt)] if fppt < sppt)
+        {
+            return Err(failure(
+                "A boost limit is below the sustained CPU power limit",
+            ));
+        }
+        for (attribute, watts) in cpu_limit_writes(limits) {
+            let (min, max, step) = self.tuning_spec(attribute)?;
+            if !(min..=max).contains(&watts) || (watts - min) % step != 0 {
+                return Err(failure(&format!(
+                    "{watts} W is outside the range the firmware allows now ({min} to {max} W)"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Turns CPU Power Tuning on if needed and writes every limit, in an order that never puts
+    /// the sustained limit above a boost limit.
+    fn write_cpu_limits(
+        &self,
+        profile: u32,
+        limits: CpuPowerLimits,
+        read_modes: &impl Fn() -> Result<[u8; 2]>,
+    ) -> Result<()> {
+        if !self.ppt_enabled()? {
+            self.ensure_active_profile(profile)?;
+            ensure_kernel_custom(read_modes)?;
+            let platform = self.platform()?;
+            platform.set_property("EnablePptGroup", true)?;
+            confirmed(platform.get_property("EnablePptGroup")?, true)?;
+        }
+        let mut writes = cpu_limit_writes(limits);
+        if limits.spl > self.get_spl_limit()? {
+            writes.reverse();
+        }
+        for (attribute, watts) in writes {
+            self.ensure_active_profile(profile)?;
+            self.verify_ppt_and_fans(read_modes)?;
+            self.set_bounded_armoury(attribute, watts)?;
+        }
+        self.verify_ppt_and_fans(read_modes)
+    }
+
+    /// Resets `profile` to the laptop's own fan curve and turns that curve on as a custom one.
+    /// `asusd` needs a custom curve before it allows power limits, and this one stays quiet.
+    pub fn use_firmware_curve(&self, profile: u32) -> Result<Vec<FanCurveProfile>> {
+        self.use_firmware_curve_with(profile, &kernel_fan_modes)
+    }
+
+    fn use_firmware_curve_with(
+        &self,
+        profile: u32,
+        read_modes: &impl Fn() -> Result<[u8; 2]>,
+    ) -> Result<Vec<FanCurveProfile>> {
+        self.reset_fan_curves_to_defaults_with(profile, read_modes)?;
+        let curves = self.get_fan_curves(profile)?;
+        validate_fan_curves(&curves)
+            .and_then(|()| check_firmware_curves(&curves))
+            .map_err(|err| failure(&format!("{err}. Cooling is automatic")))?;
+        self.stage_and_enable_curves(profile, &curves, read_modes)?;
+        self.get_fan_curves(profile)
+    }
+
     /// Turns CPU Power Tuning off if it is on, disables custom curves, and waits for both
     /// layers to report automatic cooling. Callers must check the fan layout first.
     fn return_to_automatic(
@@ -1065,6 +1222,16 @@ impl AsusDbusClient {
         }
         validate_fan_curves(curves)?;
         validate_hot_fan_duty(curves)?;
+        self.stage_and_enable_curves(profile, curves, read_modes)
+    }
+
+    /// Callers must have validated `curves`.
+    fn stage_and_enable_curves(
+        &self,
+        profile: u32,
+        curves: &[FanCurveProfile],
+        read_modes: impl Fn() -> Result<[u8; 2]>,
+    ) -> Result<()> {
         self.ensure_fan_write_context(profile)?;
         let saved = self.fan_curves(profile)?;
         let all_enabled = verify_supported_two_fan_raw(&saved)?;
@@ -2460,6 +2627,32 @@ pub fn validate_fan_curves(curves: &[FanCurveProfile]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Rejects a firmware curve that cannot be real. Some models are known to report empty curves.
+/// The last point must reach half of full speed. An FA507NU reports 71% and 79% there.
+pub fn check_firmware_curves(curves: &[FanCurveProfile]) -> Result<()> {
+    if curves
+        .iter()
+        .any(|curve| curve.temp[0] == 0 || curve.pwm[7] < 128 || curve.temp[7] > 100)
+    {
+        return Err(failure(
+            "The laptop did not report a usable fan curve of its own",
+        ));
+    }
+    Ok(())
+}
+
+/// The limits to write, lowest first.
+fn cpu_limit_writes(limits: CpuPowerLimits) -> Vec<(&'static str, i32)> {
+    [
+        ("ppt_pl1_spl", Some(limits.spl)),
+        ("ppt_pl2_sppt", limits.sppt),
+        ("ppt_pl3_fppt", limits.fppt),
+    ]
+    .into_iter()
+    .filter_map(|(attribute, watts)| Some((attribute, watts?)))
+    .collect()
 }
 
 /// Enforces hot-end duty safety floors (`>= 88%` at `80°C` and `100%` at `88°C`).

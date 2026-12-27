@@ -30,6 +30,8 @@ pub struct AppSettings {
     pub background_monitoring: bool,
     /// Experimental: change active fan curves while CPU Power Tuning stays on.
     pub edit_fans_with_power_limits: bool,
+    /// Put the user's fan curve and power limits back after sleep, profile and charger changes.
+    pub keep_cooling: bool,
     pub linked_brightness: bool,
     pub ddc_min_floor: HashMap<String, i32>,
     pub theme: ThemePreference,
@@ -43,6 +45,7 @@ impl Default for AppSettings {
             auto_refresh: false,
             background_monitoring: true,
             edit_fans_with_power_limits: false,
+            keep_cooling: false,
             linked_brightness: false,
             ddc_min_floor: HashMap::new(),
             theme: ThemePreference::default(),
@@ -679,6 +682,7 @@ mod tests {
         fs::write(&path, r#"{"auto_refresh":true}"#).unwrap();
         let mut settings = load_settings_from(&path).unwrap();
         assert!(!settings.edit_fans_with_power_limits);
+        assert!(!settings.keep_cooling);
         settings.edit_fans_with_power_limits = true;
         save_settings_to(&path, &settings).unwrap();
         assert!(
@@ -724,6 +728,7 @@ mod tests {
             auto_refresh: true,
             background_monitoring: false,
             edit_fans_with_power_limits: true,
+            keep_cooling: true,
             linked_brightness: true,
             ddc_min_floor: HashMap::from([("LG:27GL850:123".into(), 25)]),
             theme: ThemePreference::Dark,

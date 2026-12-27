@@ -152,6 +152,15 @@ export component AppWindow inherits Window {
     in-out property <bool> autostart_enabled;
     in-out property <bool> background_monitoring_enabled: true;
     in-out property <bool> edit_fans_with_power_limits_enabled: false;
+    in-out property <bool> keep_cooling_enabled: false;
+    in-out property <string> cooling_keep_note;
+    in-out property <bool> cooling_conflict: false;
+    in-out property <string> cooling_mode;
+    in-out property <bool> cooling_mode_in_place;
+    in-out property <string> cooling_mode_note;
+    in-out property <bool> cooling_cool_available: false;
+    in-out property <bool> cooling_quiet_available: false;
+    in-out property <bool> cooling_fast_available: false;
     in-out property <bool> dark_mode <=> Yaru.dark-mode;
     in-out property <int> theme_preference;
     in-out property <bool> system_dark_mode: true;
@@ -311,6 +320,10 @@ export component AppWindow inherits Window {
     callback autostart_toggled(bool);
     callback background_monitoring_toggled(bool);
     callback edit_fans_with_power_limits_toggled(bool);
+    callback keep_cooling_toggled(bool);
+    callback cooling_mode_requested(string);
+    callback cooling_conflict_resolved(bool);
+    callback fan_firmware_curve_requested();
     callback theme_preference_changed(int);
     callback recover_settings_requested();
     callback display_contrast_changed(int);
@@ -709,6 +722,19 @@ export component AppWindow inherits Window {
                             fan_named_preset_requested(preset) => { root.fan_named_preset_requested(preset); }
                             fan_restore_user_curve_requested() => { root.fan_restore_user_curve_requested(); }
                             fan_repair_requested(restore) => { root.fan_repair_requested(restore); }
+                            keep_cooling_enabled: root.keep_cooling_enabled;
+                            cooling_keep_note: root.cooling_keep_note;
+                            cooling_conflict: root.cooling_conflict;
+                            cooling_mode: root.cooling_mode;
+                            cooling_mode_in_place: root.cooling_mode_in_place;
+                            cooling_mode_note: root.cooling_mode_note;
+                            cooling_cool_available: root.cooling_cool_available;
+                            cooling_quiet_available: root.cooling_quiet_available;
+                            cooling_fast_available: root.cooling_fast_available;
+                            keep_cooling_toggled(enabled) => { root.keep_cooling_toggled(enabled); }
+                            cooling_mode_requested(mode) => { root.cooling_mode_requested(mode); }
+                            cooling_conflict_resolved(put_back) => { root.cooling_conflict_resolved(put_back); }
+                            fan_firmware_curve_requested() => { root.fan_firmware_curve_requested(); }
                             set_cpu_tuning(en) => { root.tuning_requested(TuningAction.cpu-tuning, en ? 1 : 0); }
                             set_cpu_limit(w) => { root.tuning_requested(TuningAction.cpu-limit, w); }
                             sppt_limit_requested(w) => { root.sppt_limit_requested(w); }

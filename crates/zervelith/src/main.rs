@@ -1,5 +1,6 @@
 mod autostart;
 mod controls;
+mod cooling;
 mod demo;
 mod diagnose;
 mod fan_editor;
@@ -22,9 +23,10 @@ use zbus::blocking::{connection::Builder, Proxy};
 use zbus::fdo::{RequestNameFlags, RequestNameReply};
 
 use controls::{CliCommand, ThemePreference};
+use cooling::CoolingRequest;
 use hardware::{Action, ActionOutcome, DisplayRefreshSelection, HardwareQueue, PropKey};
 use tray::{load_tray_icon, ZervelithTray};
-use zervelith_core::{read_board_name, BOARD_NAME_PATH};
+use zervelith_core::{read_board_name, CoolingMode, BOARD_NAME_PATH};
 
 slint::include_modules!();
 
@@ -493,6 +495,56 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
                 Err(error) => app.set_desktop_settings_status(
                     format!("Could not save the fan editing setting: {error}").into(),
                 ),
+            }
+        }
+    });
+    let ui = app.as_weak();
+    let sender = queue.clone();
+    app.on_cooling_mode_requested(move |id| {
+        if let Some(app) = ui.upgrade() {
+            let request =
+                CoolingMode::from_id(&id).map_or(CoolingRequest::EndMode, CoolingRequest::Mode);
+            submit(&app, &sender, Action::Cooling(request));
+        }
+    });
+    let ui = app.as_weak();
+    let sender = queue.clone();
+    app.on_fan_firmware_curve_requested(move || {
+        if let Some(app) = ui.upgrade() {
+            submit(
+                &app,
+                &sender,
+                Action::Cooling(CoolingRequest::FirmwareCurve),
+            );
+        }
+    });
+    let ui = app.as_weak();
+    let sender = queue.clone();
+    app.on_cooling_conflict_resolved(move |put_back| {
+        if let Some(app) = ui.upgrade() {
+            if put_back {
+                submit(&app, &sender, Action::Cooling(CoolingRequest::PutBack));
+            } else {
+                sender.keep_current_cooling();
+            }
+        }
+    });
+    let ui = app.as_weak();
+    let sender = queue.clone();
+    app.on_keep_cooling_toggled(move |enabled| {
+        if let Some(app) = ui.upgrade() {
+            match sender.update_settings(|s| s.keep_cooling = enabled) {
+                Ok(()) => {
+                    app.set_keep_cooling_enabled(enabled);
+                    if enabled {
+                        sender.keep_current_cooling();
+                    }
+                    sender.push_cooling_to_ui(&app);
+                }
+                Err(error) => {
+                    app.set_status_error(true);
+                    app.set_status(format!("Could not save this setting: {error}").into());
+                }
             }
         }
     });
@@ -1501,6 +1553,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     app.set_auto_refresh_enabled(settings.auto_refresh);
     app.set_background_monitoring_enabled(settings.background_monitoring);
     app.set_edit_fans_with_power_limits_enabled(settings.edit_fans_with_power_limits);
+    app.set_keep_cooling_enabled(settings.keep_cooling);
     app.set_linked_brightness(settings.linked_brightness);
     apply_theme_preference(&app, settings.theme);
     let queue = if demo_mode {
@@ -1803,6 +1856,52 @@ mod tests {
         assert!(!app.get_dark_mode());
         assert_eq!(app.get_theme_preference(), ThemePreference::Light as i32);
         assert_eq!(queue.settings_snapshot().theme, ThemePreference::Light);
+    }
+
+    #[test]
+    fn cooling_mode_controls_request_modes_and_resolve_conflicts() {
+        i_slint_backend_testing::init_no_event_loop();
+        let app = AppWindow::new().unwrap();
+        let queue = HardwareQueue::new_demo(controls::AppSettings::default());
+        wire_controls(&app, &queue);
+        let last_request = |invoke: &dyn Fn()| {
+            app.set_busy(false);
+            invoke();
+            match queue.drain_test_state().0.as_slice() {
+                [Action::Cooling(request)] => Some(*request),
+                [] => None,
+                _ => panic!("expected one cooling request"),
+            }
+        };
+        for (id, expected) in [
+            ("cool", CoolingRequest::Mode(CoolingMode::Cool)),
+            ("quiet", CoolingRequest::Mode(CoolingMode::Quiet)),
+            ("fast", CoolingRequest::Mode(CoolingMode::Fast)),
+            ("off", CoolingRequest::EndMode),
+        ] {
+            assert_eq!(
+                last_request(&|| app.invoke_cooling_mode_requested(id.into())),
+                Some(expected)
+            );
+        }
+        assert_eq!(
+            last_request(&|| app.invoke_cooling_conflict_resolved(true)),
+            Some(CoolingRequest::PutBack)
+        );
+        // Keeping the new settings writes nothing to the hardware.
+        assert_eq!(
+            last_request(&|| app.invoke_cooling_conflict_resolved(false)),
+            None
+        );
+        assert_eq!(
+            last_request(&|| app.invoke_fan_firmware_curve_requested()),
+            Some(CoolingRequest::FirmwareCurve)
+        );
+
+        assert!(!app.get_keep_cooling_enabled());
+        app.invoke_keep_cooling_toggled(true);
+        assert!(app.get_keep_cooling_enabled());
+        assert!(queue.settings_snapshot().keep_cooling);
     }
 
     #[test]

@@ -25,6 +25,7 @@ use zervelith_core::{
     Profile, ThermalIncident, UserCurveBackupStore,
 };
 
+use crate::cooling::{self, CoolingControl, CoolingRequest};
 use crate::{controls, fan_editor::FanEditorModel, preset_gate::PresetGate, AppWindow};
 
 /// Part of the error for an edit that was undone, see `edit_fan_curves_keeping_limits`.
@@ -267,6 +268,8 @@ pub(crate) struct ThermalRuntimeContext {
     pub(crate) ppt_enabled: bool,
     pub(crate) power_limit_pending: bool,
     pub(crate) power_limit_epoch: u64,
+    /// Measured power stayed above the limit since the last write.
+    pub(crate) power_limit_ignored: bool,
     pub(crate) last_logged_snapshot_state:
         Option<(Option<u32>, FanVerificationState, Option<bool>)>,
     pub(crate) last_op_summary: String,
@@ -297,6 +300,7 @@ impl Default for ThermalRuntimeContext {
             ppt_enabled: false,
             power_limit_pending: false,
             power_limit_epoch: 0,
+            power_limit_ignored: false,
             last_logged_snapshot_state: None,
             last_op_summary: "No fan operations logged yet".into(),
             fan_ops_history_summary: "No fan control operations logged yet".into(),
@@ -338,6 +342,7 @@ pub struct HardwareQueue {
     pub(crate) fan_editor: Arc<Mutex<FanEditorModel>>,
     pub(crate) thermal_ctx: Arc<Mutex<ThermalRuntimeContext>>,
     preset_gate: Arc<Mutex<PresetGate>>,
+    pub(crate) cooling: Arc<Mutex<CoolingControl>>,
     pending_confirmation: Arc<Mutex<Option<PendingConfirmation>>>,
     failed_brightness_draft: Arc<Mutex<Option<(DisplayTarget, i32)>>>,
 }
@@ -352,6 +357,7 @@ impl HardwareQueue {
         let auto_refresh = settings.auto_refresh;
         let store = DiagnosticsStore::default();
         let backups = UserCurveBackupStore::load(&store.user_curves_path());
+        let cooling = CoolingControl::load(store.cooling_path());
         let recent_ops = store.recent_fan_ops(5);
         let recent_inc = store.recent_incidents(5);
         let mut ctx = ThermalRuntimeContext {
@@ -373,6 +379,7 @@ impl HardwareQueue {
             auto_refresh: Arc::new(AtomicBool::new(auto_refresh)),
             settings: Arc::new(Mutex::new(settings)),
             thermal_ctx: Arc::new(Mutex::new(ctx)),
+            cooling: Arc::new(Mutex::new(cooling)),
             ..Self::default()
         }
     }
@@ -962,6 +969,35 @@ impl HardwareQueue {
         app.set_fan_has_user_backup(has_backup);
         app.set_fan_ops_history_summary(ops_hist.into());
         app.set_thermal_incidents_summary(inc_hist.into());
+        self.push_cooling_to_ui(app);
+    }
+
+    pub(crate) fn power_limit_ignored(&self) -> bool {
+        let ctx = self.thermal_ctx.lock().unwrap_or_else(|e| e.into_inner());
+        ctx.power_limit_ignored
+    }
+
+    /// Takes the latest verdict from the power measurement. A new "ignored" is acted on at once.
+    pub(crate) fn report_power_limit(&self, state: Option<PowerLimitState>, epoch: u64) {
+        let ignored = state == Some(PowerLimitState::NotFollowed);
+        let newly_ignored = {
+            let mut ctx = self.thermal_ctx.lock().unwrap_or_else(|e| e.into_inner());
+            // A verdict about limits from before the last write says nothing about the new ones.
+            let ignored = ignored && ctx.power_limit_epoch == epoch;
+            let newly = ignored && !ctx.power_limit_ignored;
+            ctx.power_limit_ignored = ignored;
+            newly
+        };
+        if newly_ignored && self.settings_snapshot().keep_cooling {
+            self.request_reconcile();
+        }
+    }
+
+    /// Starts measuring again after limits were written outside an action.
+    pub(crate) fn power_limits_rewritten(&self) {
+        let mut ctx = self.thermal_ctx.lock().unwrap_or_else(|e| e.into_inner());
+        ctx.power_limit_epoch += 1;
+        ctx.power_limit_ignored = false;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1663,6 +1699,7 @@ pub enum Action {
     },
     /// Automatic cooling while custom power limits are on, which removes them.
     AutomaticWithoutLimits(u32),
+    Cooling(CoolingRequest),
     ApplyFanCurves {
         profile: u32,
         baseline: Vec<FanCurveProfile>,
@@ -1807,6 +1844,7 @@ impl Action {
             | Self::RestoreSavedUserCurves(_)
             | Self::RepairCooling { .. }
             | Self::AutomaticWithoutLimits(_)
+            | Self::Cooling(_)
             | Self::ApplyFanCurves { .. }
             | Self::ResetFanCurves(_) => {
                 unreachable!("handled directly by hardware worker")
@@ -1875,6 +1913,7 @@ impl Action {
                 | Self::RestoreSavedUserCurves(_)
                 | Self::RepairCooling { .. }
                 | Self::AutomaticWithoutLimits(_)
+                | Self::Cooling(_)
                 | Self::ApplyFanCurves { .. }
                 | Self::ResetFanCurves(_)
         )
@@ -1889,13 +1928,16 @@ impl Action {
                     | Self::CycleProfile
                     | Self::RepairCooling { .. }
                     | Self::AutomaticWithoutLimits(_)
+                    | Self::Cooling(_)
                     | Self::ApplyFanCurves { .. }
             )
     }
 
     fn target(&self) -> ActionTarget {
         match self {
-            Self::Refresh | Self::CycleProfile | Self::Profile(_) => ActionTarget::Global,
+            Self::Refresh | Self::CycleProfile | Self::Profile(_) | Self::Cooling(_) => {
+                ActionTarget::Global
+            }
             Self::FanPreset(p, _)
             | Self::NamedFanPreset(p, _)
             | Self::RestoreSavedUserCurves(p)
@@ -2057,7 +2099,7 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
-    fn read(client: &AsusDbusClient) -> Self {
+    pub(crate) fn read(client: &AsusDbusClient) -> Self {
         let active_result = client.get_active_profile();
         let profile = active_result.as_ref().ok().copied();
         let asus_present = match &active_result {
@@ -2792,6 +2834,7 @@ impl Action {
             Self::RestoreSavedUserCurves(_) => Some("Restored user fan curves"),
             Self::RepairCooling { .. } => Some("Cooling repair"),
             Self::AutomaticWithoutLimits(_) => Some("Automatic cooling"),
+            Self::Cooling(request) => Some(request.label()),
             Self::ApplyFanCurves { .. } => Some("Custom fan curves"),
             Self::ResetFanCurves(_) => Some("Default fan curves"),
             Self::GpuMode(_) => Some("GPU mode"),
@@ -2902,6 +2945,12 @@ pub(crate) fn complete_action_work(
         Err(error) => Err(format!("{label} could not be confirmed. {error}")),
     };
     queue.finish_action(request_id, reply_payload);
+    if result.is_ok()
+        && !matches!(action, Action::Cooling(_))
+        && (action.changes_fans() || action.affects_power_limits())
+    {
+        queue.cooling_changed_by_user();
+    }
     if action.changes_fans() {
         queue.fan_change_finished();
     }
@@ -2993,7 +3042,9 @@ pub(crate) fn complete_action_work(
             // These can fail after changing the fans or the power limits.
             if matches!(
                 action,
-                Action::RepairCooling { .. } | Action::AutomaticWithoutLimits(_)
+                Action::RepairCooling { .. }
+                    | Action::AutomaticWithoutLimits(_)
+                    | Action::Cooling(_)
             ) {
                 queue_for_ui.request_poll();
             }
@@ -3014,6 +3065,7 @@ pub(crate) fn complete_action_work(
                 | Action::RestoreSavedUserCurves(_)
                 | Action::RepairCooling { .. }
                 | Action::AutomaticWithoutLimits(_)
+                | Action::Cooling(_)
                 | Action::ApplyFanCurves { .. }
                 | Action::ResetFanCurves(_)
                 | Action::GpuMode(_)
@@ -3054,6 +3106,7 @@ pub(crate) fn complete_refresh_work(
         snapshot.limit.is_some(),
     );
     queue.finish_refresh();
+    queue.set_cooling_reading(&snapshot);
     let queue_for_ui = queue.clone();
     ui.upgrade_in_event_loop(move |app| {
         {
@@ -3360,6 +3413,11 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                             Ok(())
                         })
                     }
+                    Action::Cooling(request) => connect(&mut client).and_then(|c| {
+                        outcome =
+                            ActionOutcome::Completed(cooling::run_request(&queue, c, *request)?);
+                        Ok(())
+                    }),
                     Action::ResetFanCurves(profile) => connect(&mut client).and_then(|c| {
                         let profile_before = c.get_active_profile().ok().map(|p| p as u32);
                         let res = c.reset_fan_curves_to_defaults(*profile);
@@ -3655,6 +3713,19 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                 let disp_result = display_client(&mut display).and_then(|d| d.snapshot(force_ddc));
                 let mut snapshot = Snapshot::read_with_fallback(&mut client, &mut ppd);
                 queue.reconcile_snapshot_thermal_context(&snapshot);
+                if cooling::keep_cooling(&queue, &mut client, &mut snapshot) {
+                    let _ = ui.upgrade_in_event_loop(|app| {
+                        app.set_status_error(true);
+                        app.set_action_outcome_state("unknown".into());
+                        app.set_status(
+                            "Your cooling settings could not be put back. Check the Cooling page."
+                                .into(),
+                        );
+                        if !app.window().is_visible() {
+                            let _ = app.show();
+                        }
+                    });
+                }
                 if let (Some(profile), Some(curves)) =
                     (snapshot.profile, snapshot.fan_curves.as_ref())
                 {
@@ -4491,7 +4562,7 @@ fn display_client(display: &mut Option<DisplayClient>) -> zbus::Result<&DisplayC
     }
 }
 
-fn connect(client: &mut Option<AsusDbusClient>) -> zbus::Result<&AsusDbusClient> {
+pub(crate) fn connect(client: &mut Option<AsusDbusClient>) -> zbus::Result<&AsusDbusClient> {
     match client {
         Some(existing) => Ok(existing),
         None => Ok(client.insert(AsusDbusClient::new()?)),
@@ -4543,6 +4614,8 @@ impl Action {
             Self::RepairCooling { .. } | Self::AutomaticWithoutLimits(_) => {
                 app.set_ppt_enabled(false);
             }
+            // A mode can change several values, so the reading that follows shows them.
+            Self::Cooling(_) => {}
             Self::CpuLimit { watts, .. } => app.set_spl(value_with_unit(Some(*watts), " W")),
             Self::SpptLimit { watts, .. } => {
                 app.set_sppt_watts(value_with_unit(Some(*watts), " W"))

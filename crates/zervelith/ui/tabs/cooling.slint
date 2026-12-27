@@ -1,7 +1,8 @@
 import { LineEdit } from "std-widgets.slint";
 import {
     ActionRow, ControlBlock, HistoryChart, PreferencesCard,
-    PreferencesGroupTitle, Reading, RowDivider, SegmentButton, StatTile, ValueBadge, Yaru
+    PreferencesGroupTitle, Reading, RowDivider, SegmentButton, StatTile, ToggleSwitch,
+    ValueBadge, Yaru
 } from "../components.slint";
 import { FanCurveEditor } from "../fan-curve-editor.slint";
 
@@ -89,6 +90,15 @@ export component CoolingTab inherits VerticalLayout {
     in property <string> nv_boost_range;
     in property <string> nv_boost_watts;
     in property <bool> busy;
+    in property <bool> keep_cooling_enabled;
+    in property <string> cooling_keep_note;
+    in property <bool> cooling_conflict;
+    in property <string> cooling_mode;
+    in property <bool> cooling_mode_in_place;
+    in property <string> cooling_mode_note;
+    in property <bool> cooling_cool_available;
+    in property <bool> cooling_quiet_available;
+    in property <bool> cooling_fast_available;
 
     callback fan_preset(bool);
     callback fan_editor_fan_selected(int);
@@ -106,6 +116,10 @@ export component CoolingTab inherits VerticalLayout {
     callback fan_named_preset_requested(string);
     callback fan_restore_user_curve_requested();
     callback fan_repair_requested(bool);
+    callback keep_cooling_toggled(bool);
+    callback cooling_mode_requested(string);
+    callback cooling_conflict_resolved(bool);
+    callback fan_firmware_curve_requested();
     callback set_cpu_tuning(bool);
     callback set_cpu_limit(int);
     callback sppt_limit_requested(int);
@@ -160,6 +174,81 @@ export component CoolingTab inherits VerticalLayout {
             ActionRow {
                 title: "Top CPU Processes (Names Only)";
                 subtitle: root.top_processes_text;
+            }
+        }
+    }
+
+    if root.cooling_quiet_available || root.cooling_fast_available : VerticalLayout {
+        spacing: 4px;
+        PreferencesGroupTitle {
+            text: "Cooling Mode";
+            description: "The simple way to set fans and power together";
+        }
+        PreferencesCard {
+            ControlBlock {
+                title: "Mode";
+                subtitle: root.cooling_mode_note;
+                SegmentButton {
+                    horizontal-stretch: 1;
+                    text: "Cool";
+                    active: root.cooling_mode == "cool" && root.cooling_mode_in_place;
+                    available: !root.busy && root.cooling_cool_available && !self.active;
+                    clicked => { root.cooling_mode_requested("cool"); }
+                }
+                SegmentButton {
+                    horizontal-stretch: 1;
+                    text: "Quiet";
+                    active: root.cooling_mode == "quiet" && root.cooling_mode_in_place;
+                    available: !root.busy && root.cooling_quiet_available && !self.active;
+                    clicked => { root.cooling_mode_requested("quiet"); }
+                }
+                SegmentButton {
+                    horizontal-stretch: 1;
+                    text: "Fast";
+                    active: root.cooling_mode == "fast" && root.cooling_mode_in_place;
+                    available: !root.busy && root.cooling_fast_available && !self.active;
+                    clicked => { root.cooling_mode_requested("fast"); }
+                }
+            }
+            if root.cooling_mode != "" : RowDivider {}
+            if root.cooling_mode != "" : ActionRow {
+                title: "Turn This Mode Off";
+                subtitle: "Returns to the operating mode, fans and limits you had before.";
+                SegmentButton {
+                    compact: true;
+                    text: "Turn Off";
+                    available: !root.busy;
+                    clicked => { root.cooling_mode_requested("off"); }
+                }
+            }
+            if root.fan_curves_available : RowDivider {}
+            if root.fan_curves_available : ActionRow {
+                title: "Keep My Cooling Settings";
+                subtitle: root.cooling_keep_note;
+                ToggleSwitch {
+                    label: "Keep my cooling settings";
+                    checked: root.keep_cooling_enabled;
+                    toggled => { root.keep_cooling_toggled(!root.keep_cooling_enabled); }
+                }
+            }
+            if root.cooling_conflict : RowDivider {}
+            if root.cooling_conflict : ControlBlock {
+                title: "Something Else Changed Your Cooling";
+                subtitle: "Another app or script set different fans or limits. Choose which ones to keep.";
+                SegmentButton {
+                    compact: true;
+                    horizontal-stretch: 1;
+                    text: "Put Mine Back";
+                    available: !root.busy;
+                    clicked => { root.cooling_conflict_resolved(true); }
+                }
+                SegmentButton {
+                    compact: true;
+                    horizontal-stretch: 1;
+                    text: "Keep the New Ones";
+                    available: !root.busy;
+                    clicked => { root.cooling_conflict_resolved(false); }
+                }
             }
         }
     }
@@ -254,6 +343,17 @@ export component CoolingTab inherits VerticalLayout {
                     clicked => { root.fan_named_preset_requested("heavy_dev"); }
                 }
             }
+            if root.fan_curves_available && root.fan_reset_available && root.ppt_available && !root.ppt_enabled : RowDivider {}
+            if root.fan_curves_available && root.fan_reset_available && root.ppt_available && !root.ppt_enabled : ActionRow {
+                title: "Laptop's Own Curve";
+                subtitle: "Turns the factory fan curve into a custom one. This allows power limits without louder fans.";
+                SegmentButton {
+                    compact: true;
+                    text: "Use This Curve";
+                    available: !root.busy;
+                    clicked => { root.fan_firmware_curve_requested(); }
+                }
+            }
             if root.fan_curves_available && root.fan_has_user_backup : RowDivider {}
             if root.fan_curves_available && root.fan_has_user_backup : ActionRow {
                 title: "Preserved User Curve";
@@ -299,7 +399,7 @@ export component CoolingTab inherits VerticalLayout {
             text: "Custom 8-Point Fan Curves";
             description: root.fans_locked
                 ? "Restore Default CPU Power Tuning below before editing custom fan curves"
-                : "Custom curves must reach 88% fan duty by 80°C and full duty by 88°C.";
+                : "Curves you edit must reach 88% fan duty by 80°C and full duty by 88°C.";
         }
         PreferencesCard {
             FanCurveEditor {

@@ -387,6 +387,8 @@ pub fn run(
             },
         );
 
+        queue.report_power_limit(power_limit_state, power_limit_context.epoch);
+
         let completed_incident = incident_tracker.record_sample(
             sample.clone(),
             &cached_top_procs,

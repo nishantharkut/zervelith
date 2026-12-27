@@ -1,5 +1,6 @@
 pub mod battery;
 pub mod board;
+pub mod cooling_keeper;
 pub mod dbus;
 pub mod display;
 pub mod graphics;
@@ -12,6 +13,10 @@ pub mod thermal_diagnostics;
 
 pub use battery::BatteryScanner;
 pub use board::{preset_tested_on, read_board_name, BOARD_NAME_PATH};
+pub use cooling_keeper::{
+    tested_cool_settings, ActiveMode, BeforeMode, CoolingKeeper, CoolingMode, CoolingObservation,
+    CoolingSettings, CoolingStore, KeeperDecision, RestoreReason,
+};
 pub use dbus::{
     is_responsive_fan_curve, kernel_fan_modes, match_named_fan_preset, AsusDbusClient, AuraStatus,
     FanPresetKind, KeyboardState,

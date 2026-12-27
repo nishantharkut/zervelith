@@ -232,6 +232,9 @@ fn debounce_loop(rx: Receiver<BurstEvent>, queue: HardwareQueue, stop: SignalSto
         if stop.is_stopped() || queue.is_shutdown() {
             return;
         }
+        if pending.power {
+            queue.note_cooling_event();
+        }
         match pending.refresh {
             Some(RefreshKind::Full) => {
                 queue.request_full_refresh();
@@ -255,7 +258,7 @@ fn listen_system_service_changes(tx: &Sender<BurstEvent>, stop: &SignalStop) {
                 .map(|b| b.build())
         },
         tx,
-        BurstEvent::from_refresh(RefreshKind::Fast),
+        BurstEvent::power_event(),
         |message| {
             message
                 .body()
