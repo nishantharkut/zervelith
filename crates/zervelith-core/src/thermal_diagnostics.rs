@@ -7,7 +7,9 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-use crate::dbus::asus_client::{is_responsive_fan_curve, match_named_fan_preset, FanCurveProfile};
+use crate::dbus::asus_client::{
+    is_responsive_fan_curve, match_named_fan_preset, validate_hot_fan_duty, FanCurveProfile,
+};
 
 pub const INCIDENT_TRIGGER_TEMP_C: f32 = 90.0;
 pub const INCIDENT_RECOVERY_TEMP_C: f32 = 75.0;
@@ -271,8 +273,22 @@ impl UserCurveBackupStore {
     }
 
     /// Preserves `curves` if they represent a user-defined curve rather than a built-in preset.
+    ///
+    /// `asusd` does not say whether a curve is the user's or the factory one. After a firmware
+    /// reset the factory curve is stored but switched off, so a switched-off curve never replaces
+    /// a usable backup. A curve that the hot-end check would refuse to restore is not stored.
     pub fn preserve_if_user_defined(&mut self, profile: u32, curves: &[FanCurveProfile]) -> bool {
-        if curves.len() != 2 || is_builtin_preset_curves(curves) {
+        if curves.len() != 2
+            || is_builtin_preset_curves(curves)
+            || validate_hot_fan_duty(curves).is_err()
+        {
+            return false;
+        }
+        let active = curves.iter().all(|curve| curve.enabled);
+        let has_usable_backup = self
+            .get(profile)
+            .is_some_and(|saved| validate_hot_fan_duty(saved).is_ok());
+        if !active && has_usable_backup {
             return false;
         }
         self.profiles.insert(profile, curves.to_vec());
@@ -955,6 +971,33 @@ mod tests {
         store.save(&path).unwrap();
         let loaded = UserCurveBackupStore::load(&path);
         assert_eq!(loaded.get(0), Some(custom.as_slice()));
+    }
+
+    #[test]
+    fn a_firmware_reset_does_not_replace_the_users_backup() {
+        let mine = sample_curve(true, 18);
+        let factory = sample_curve(false, 10);
+        let mut too_weak = sample_curve(true, 18);
+        for curve in &mut too_weak {
+            curve.pwm = [5, 22, 38, 45, 56, 63, 81, 94];
+        }
+
+        let mut store = UserCurveBackupStore::default();
+        assert!(!store.preserve_if_user_defined(0, &too_weak));
+        assert!(store.preserve_if_user_defined(0, &mine));
+        assert!(!store.preserve_if_user_defined(0, &factory));
+        assert!(!store.preserve_if_user_defined(0, &too_weak));
+        assert_eq!(store.get(0), Some(mine.as_slice()));
+
+        // A newer active curve still replaces it, and other profiles are separate.
+        let newer = sample_curve(true, 24);
+        assert!(store.preserve_if_user_defined(0, &newer));
+        assert_eq!(store.get(0), Some(newer.as_slice()));
+        assert!(store.preserve_if_user_defined(1, &factory));
+
+        // An older version may have stored a curve that cannot be restored.
+        store.profiles.insert(2, too_weak);
+        assert!(store.preserve_if_user_defined(2, &factory));
     }
 
     #[test]
