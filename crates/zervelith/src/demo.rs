@@ -513,6 +513,25 @@ impl DemoState {
                 }
                 None => Err(demo_err("Profile does not expose customizable fan curves")),
             },
+            Action::NamedFanPreset(profile, preset) => match self.curves_slot(*profile) {
+                Some(slot) => {
+                    let next = preset.curves(true).to_vec();
+                    self.curves_by_profile[slot] = next.clone();
+                    queue.set_fan_baseline(Some((*profile, next.clone())));
+                    fan_readback = Some(next);
+                    Ok(())
+                }
+                None => Err(demo_err("Profile does not expose customizable fan curves")),
+            },
+            Action::RestoreSavedUserCurves(profile) => match self.curves_slot(*profile) {
+                Some(slot) => {
+                    let updated = self.curves_by_profile[slot].clone();
+                    queue.set_fan_baseline(Some((*profile, updated.clone())));
+                    fan_readback = Some(updated);
+                    Ok(())
+                }
+                None => Err(demo_err("Profile does not expose customizable fan curves")),
+            },
             Action::ResetFanCurves(profile) => match self.curves_slot(*profile) {
                 Some(slot) => {
                     self.curves_by_profile[slot] = default_curves_for_profile(*profile);

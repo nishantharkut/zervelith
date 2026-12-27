@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use slint::{Model, ModelRc, SharedString, VecModel};
 use zervelith_core::dbus::asus_client::{FanCurveEdit, FanCurveProfile};
-use zervelith_core::{is_responsive_fan_curve, Profile};
+use zervelith_core::{is_responsive_fan_curve, match_named_fan_preset, Profile};
 
 use crate::{controls, AppWindow};
 
@@ -542,6 +542,11 @@ impl FanEditorModel {
             Some(false) => FanModeStatus::BiosAutomatic,
             Some(true) => match &self.confirmed_curves {
                 Some((cpu, gpu))
+                    if match_named_fan_preset(&[cpu.clone(), gpu.clone()]).is_some() =>
+                {
+                    FanModeStatus::CustomCurves
+                }
+                Some((cpu, gpu))
                     if is_responsive_fan_curve(cpu) && is_responsive_fan_curve(gpu) =>
                 {
                     FanModeStatus::ResponsivePreset
@@ -906,5 +911,21 @@ mod tests {
         // Second click within deadline confirms!
         assert!(model.arm_or_confirm_reset(expired + Duration::from_secs(1)));
         assert!(!model.is_reset_armed(expired + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn named_heavy_dev_preset_is_classified_as_custom_not_responsive_preset() {
+        let mut model = FanEditorModel::default();
+        let curves = zervelith_core::FanPresetKind::HeavyDev.curves(true);
+        model.sync_hardware(
+            Some(0),
+            Some(true),
+            Some(&curves),
+            true,
+            true,
+            false,
+            Instant::now(),
+        );
+        assert_eq!(model.confirmed_mode_status(), FanModeStatus::CustomCurves);
     }
 }

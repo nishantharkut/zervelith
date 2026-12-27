@@ -5,7 +5,9 @@ use zervelith_core::display::backlight::discover_backlight;
 use zervelith_core::display::{DdcAccessStatus, DisplayClient};
 use zervelith_core::graphics::NvidiaRuntime;
 use zervelith_core::{
-    AsusDbusClient, BatteryScanner, HwmonScanner, PowerProfilesClient, SystemCapabilities,
+    evaluate_fan_verification_state, format_asusd_layer_status, format_kernel_layer_status,
+    kernel_fan_modes, thermal_diagnostics::read_cpu_boost_enabled, AsusDbusClient, BatteryScanner,
+    DiagnosticsStore, HwmonScanner, PowerProfilesClient, SystemCapabilities, UserCurveBackupStore,
 };
 
 /// Builds a privacy-sanitized Markdown hardware and compositor compatibility report for bug reports.
@@ -75,6 +77,63 @@ pub fn build_diagnostic_report() -> String {
         "- **Sensors:** cpu_temp={:?}, amd_gpu_temp={:?}, fans={:?}/{:?}",
         sensors.cpu_temp, sensors.amd_gpu_temp, sensors.cpu_fan_rpm, sensors.gpu_fan_rpm
     ));
+
+    let kernel_modes = kernel_fan_modes().ok();
+    let active_profile = asus.as_ref().and_then(|c| c.get_active_profile().ok());
+    let fan_curves = asus
+        .as_ref()
+        .zip(active_profile)
+        .and_then(|(c, p)| c.get_fan_curves(p as u32).ok());
+    let store = DiagnosticsStore::default();
+    let user_backups = UserCurveBackupStore::load(&store.user_curves_path());
+    let has_backup = active_profile
+        .and_then(|p| user_backups.get(p as u32))
+        .is_some();
+    let fan_state = evaluate_fan_verification_state(
+        false,
+        false,
+        false,
+        fan_curves.as_deref(),
+        kernel_modes,
+        has_backup,
+    );
+    lines.push(format!(
+        "- **Cooling Verification:** `{}` (profile={:?}, asusd={}, kernel={})",
+        fan_state.label(),
+        active_profile.map(|p| p.as_str()),
+        format_asusd_layer_status(fan_curves.as_deref()),
+        format_kernel_layer_status(kernel_modes)
+    ));
+    if let Some(ref c) = asus {
+        lines.push(format!(
+            "- **CPU Power & Boost:** ppt_enabled={:?}, spl={:?}W, sppt={:?}W, fppt={:?}W, boost={:?}",
+            c.ppt_enabled().ok(),
+            c.get_spl_limit().ok(),
+            c.get_sppt_limit().ok(),
+            c.get_fppt_limit().ok(),
+            read_cpu_boost_enabled()
+        ));
+    }
+    let recent_ops = store.recent_fan_ops(5);
+    let recent_inc = store.recent_incidents(5);
+    lines.push(format!(
+        "- **Thermal Logs:** {} recent fan ops, {} recorded >90°C incidents",
+        recent_ops.len(),
+        recent_inc.len()
+    ));
+    if let Some(last) = recent_inc.last() {
+        let top = last
+            .top_processes
+            .iter()
+            .take(3)
+            .map(|p| format!("{} ({:.0}%)", p.name, p.cpu_percent))
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!(
+            "- **Latest >90°C Incident:** `{}` peak={:.1}°C recovery_to_<75C={:?}s top_procs=[{}]",
+            last.incident_id, last.peak_temp_c, last.recovery_seconds_to_below_75c, top
+        ));
+    }
 
     if let Some(bat) = BatteryScanner::new().read_battery() {
         lines.push(format!(

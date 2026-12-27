@@ -5,10 +5,20 @@ pub mod graphics;
 pub mod hwmon;
 pub mod models;
 pub mod platform;
+pub mod thermal_diagnostics;
 
 pub use battery::BatteryScanner;
-pub use dbus::{is_responsive_fan_curve, AsusDbusClient, AuraStatus, KeyboardState};
+pub use dbus::{
+    is_responsive_fan_curve, kernel_fan_modes, match_named_fan_preset, AsusDbusClient, AuraStatus,
+    FanPresetKind, KeyboardState,
+};
 pub use ddcci_linux;
 pub use hwmon::HwmonScanner;
 pub use models::*;
 pub use platform::{PowerProfilesClient, SystemCapabilities};
+pub use thermal_diagnostics::{
+    evaluate_fan_verification_state, format_asusd_layer_status, format_kernel_layer_status,
+    now_unix_ms, CpuUsageSampler, DiagnosticsStore, FanOperationRecord, FanVerificationState,
+    PackagePowerSampler, ThermalHistorySample, ThermalIncident, ThermalIncidentTracker,
+    TopProcessCpu, TopProcessSampler, UserCurveBackupStore,
+};

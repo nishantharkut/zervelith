@@ -191,10 +191,23 @@ fn submit(app: &AppWindow, queue: &HardwareQueue, action: Action) {
             if app.get_busy() && !other.is_coalescable() {
                 return;
             }
+            let is_fan_action = matches!(
+                other,
+                Action::FanPreset(_, _)
+                    | Action::NamedFanPreset(_, _)
+                    | Action::RestoreSavedUserCurves(_)
+                    | Action::ApplyFanCurves { .. }
+                    | Action::ResetFanCurves(_)
+            );
             let label = other.label();
             match queue.enqueue_action(other) {
                 Ok(()) => {
                     app.set_busy(true);
+                    if is_fan_action {
+                        queue.set_fans_applying(true);
+                        app.set_fan_sync_state("Applying".into());
+                        app.set_fan_sync_is_error(false);
+                    }
                     if let Some(label) = label {
                         app.set_status_error(false);
                         app.set_action_outcome_state("".into());
@@ -617,6 +630,32 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
         }
     });
     queue.sync_fan_editor_to_ui(app);
+    queue.push_fan_verification_to_ui(app);
+    let ui = app.as_weak();
+    let sender = queue.clone();
+    app.on_fan_named_preset_requested(move |preset_id| {
+        if let Some(app) = ui.upgrade() {
+            let Ok(profile) = u32::try_from(app.get_profile_id()) else {
+                app.set_status_error(true);
+                app.set_action_outcome_state("rejected".into());
+                app.set_status("Platform profile is unavailable".into());
+                return;
+            };
+            let Some(preset) = zervelith_core::FanPresetKind::from_id(&preset_id) else {
+                return;
+            };
+            submit(&app, &sender, Action::NamedFanPreset(profile, preset));
+        }
+    });
+    let ui = app.as_weak();
+    let sender = queue.clone();
+    app.on_fan_restore_user_curve_requested(move || {
+        if let Some(app) = ui.upgrade() {
+            if let Ok(profile) = u32::try_from(app.get_profile_id()) {
+                submit(&app, &sender, Action::RestoreSavedUserCurves(profile));
+            }
+        }
+    });
     let ui = app.as_weak();
     let sender = queue.clone();
     app.on_external_display_selected(move |idx| {
@@ -1448,8 +1487,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         Some(tray::spawn(tray)?)
     };
+    let (sample_sender, sample_requests) = sync_channel(1);
+    let window_visible = Arc::new(AtomicBool::new(!start_minimized));
     let availability = tray_available.clone();
+    let close_ui = app.as_weak();
+    let close_visible = Arc::clone(&window_visible);
     app.window().on_close_requested(move || {
+        close_visible.store(false, Ordering::Relaxed);
+        if let Some(app) = close_ui.upgrade() {
+            app.set_sensor_pending(false);
+        }
         if demo_mode || !availability.load(Ordering::Relaxed) {
             let _ = slint::quit_event_loop();
         }
@@ -1482,27 +1529,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     wire_controls(&app, &queue);
     let signal_handle = (!demo_mode).then(|| signals::spawn(queue.clone(), app.as_weak()));
 
-    let (sample_sender, sample_requests) = sync_channel(1);
     let ui = app.as_weak();
+    let telemetry_queue = queue.clone();
+    let telemetry_visible = Arc::clone(&window_visible);
     std::thread::Builder::new()
         .name("zervelith-sensors".into())
         .spawn(move || {
             if let Some(hint) = demo_hint {
                 telemetry::run_demo(sample_requests, ui, hint);
             } else {
-                telemetry::run(sample_requests, ui);
+                telemetry::run(sample_requests, ui, telemetry_queue, telemetry_visible);
             }
         })?;
 
     let telemetry = slint::Timer::default();
     let ui = app.as_weak();
     let samples = sample_sender.clone();
+    let timer_visible = Arc::clone(&window_visible);
     telemetry.start(
         slint::TimerMode::Repeated,
-        Duration::from_millis(1500),
+        Duration::from_secs(1),
         move || {
-            if let Some(app) = ui.upgrade().filter(sampling_visible) {
-                request_sample(&app, &samples);
+            if let Some(app) = ui.upgrade() {
+                let visible = sampling_visible(&app);
+                timer_visible.store(visible, Ordering::Relaxed);
+                if visible {
+                    request_sample(&app, &samples);
+                } else {
+                    app.set_sensor_pending(false);
+                    let _ = samples.try_send(());
+                }
             }
         },
     );
@@ -1973,5 +2029,29 @@ mod tests {
         );
         assert!(!app.get_aura_available());
         assert!(app.get_aura_ambiguous());
+    }
+
+    #[test]
+    fn named_fan_preset_and_user_curve_restore_queue_expected_actions() {
+        i_slint_backend_testing::init_no_event_loop();
+        let app = AppWindow::new().unwrap();
+        let queue = HardwareQueue::new();
+        wire_controls(&app, &queue);
+        app.set_profile_id(0);
+
+        app.invoke_fan_named_preset_requested("balanced_dev".into());
+        assert_eq!(app.get_fan_sync_state().as_str(), "Applying");
+        let (actions, _) = queue.drain_test_state();
+        assert_eq!(actions.len(), 1);
+        assert!(matches!(
+            actions[0],
+            Action::NamedFanPreset(0, zervelith_core::FanPresetKind::BalancedDev)
+        ));
+
+        app.set_busy(false);
+        app.invoke_fan_restore_user_curve_requested();
+        let (actions, _) = queue.drain_test_state();
+        assert_eq!(actions.len(), 1);
+        assert!(matches!(actions[0], Action::RestoreSavedUserCurves(0)));
     }
 }
