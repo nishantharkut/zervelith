@@ -477,9 +477,12 @@ impl Frame {
                 .map_or_else(|| "—".into(), |u| format!("{u:.0}%").into()),
         );
         app.set_cpu_freq_text(match (self.cpu_avg_mhz, self.cpu_max_mhz) {
-            (Some(avg), Some(peak)) => {
-                format!("{:.2} GHz (peak {:.2} GHz)", avg as f32 / 1000.0, peak as f32 / 1000.0).into()
-            }
+            (Some(avg), Some(peak)) => format!(
+                "{:.2} GHz (peak {:.2} GHz)",
+                avg as f32 / 1000.0,
+                peak as f32 / 1000.0
+            )
+            .into(),
             (Some(avg), None) => format!("{:.2} GHz", avg as f32 / 1000.0).into(),
             _ => "—".into(),
         });

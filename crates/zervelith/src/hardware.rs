@@ -18,9 +18,10 @@ use zervelith_core::{
         VCP_CONTRAST, VCP_GAIN_B, VCP_GAIN_G, VCP_GAIN_R, VCP_INPUT_SOURCE, VCP_POWER_MODE,
     },
     evaluate_fan_verification_state, format_asusd_layer_status, format_kernel_layer_status,
-    kernel_fan_modes, now_unix_ms, platform::PowerProfilesClient, AsusDbusClient, AuraStatus,
-    BatteryScanner, DiagnosticsStore, FanOperationRecord, FanPresetKind, FanVerificationState,
-    Profile, ThermalIncident, UserCurveBackupStore,
+    kernel_fan_modes, now_unix_ms,
+    platform::PowerProfilesClient,
+    AsusDbusClient, AuraStatus, BatteryScanner, DiagnosticsStore, FanOperationRecord,
+    FanPresetKind, FanVerificationState, Profile, ThermalIncident, UserCurveBackupStore,
 };
 
 use crate::{controls, fan_editor::FanEditorModel, AppWindow};
@@ -251,7 +252,8 @@ pub(crate) struct ThermalRuntimeContext {
     pub(crate) spl_watts: Option<i32>,
     pub(crate) sppt_watts: Option<i32>,
     pub(crate) fppt_watts: Option<i32>,
-    pub(crate) last_logged_snapshot_state: Option<(Option<u32>, FanVerificationState, Option<bool>)>,
+    pub(crate) last_logged_snapshot_state:
+        Option<(Option<u32>, FanVerificationState, Option<bool>)>,
     pub(crate) last_op_summary: String,
     pub(crate) fan_ops_history_summary: String,
     pub(crate) thermal_incidents_summary: String,
@@ -1029,7 +1031,10 @@ impl HardwareQueue {
 
     pub(crate) fn maybe_preserve_user_curve(&self, profile: u32, curves: &[FanCurveProfile]) {
         let mut ctx = self.thermal_ctx.lock().unwrap_or_else(|e| e.into_inner());
-        if ctx.user_curve_backups.preserve_if_user_defined(profile, curves) {
+        if ctx
+            .user_curve_backups
+            .preserve_if_user_defined(profile, curves)
+        {
             if let Some(ref store) = ctx.diagnostics {
                 let _ = ctx.user_curve_backups.save(&store.user_curves_path());
             }

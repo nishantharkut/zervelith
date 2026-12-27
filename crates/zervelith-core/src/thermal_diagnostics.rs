@@ -483,10 +483,9 @@ pub fn read_cpu_frequencies_mhz() -> (Option<u32>, Option<u32>) {
         count += 1;
         peak = peak.max(mhz);
     }
-    if count == 0 {
-        (None, None)
-    } else {
-        (Some((sum / count) as u32), Some(peak))
+    match sum.checked_div(count) {
+        Some(average) => (Some(average as u32), Some(peak)),
+        None => (None, None),
     }
 }
 
@@ -675,7 +674,8 @@ impl ThermalIncidentTracker {
                 pending.peak_temp_c = pending.peak_temp_c.max(temp);
                 if temp < INCIDENT_RECOVERY_TEMP_C {
                     let finished = self.active.take().unwrap();
-                    let recovery = Some((now_ms.saturating_sub(finished.started_unix_ms)) as f32 / 1000.0);
+                    let recovery =
+                        Some((now_ms.saturating_sub(finished.started_unix_ms)) as f32 / 1000.0);
                     return Some(ThermalIncident {
                         incident_id: finished.incident_id,
                         started_unix_ms: finished.started_unix_ms,
@@ -707,7 +707,10 @@ impl ThermalIncidentTracker {
             return None;
         }
 
-        if sample.cpu_temp_c.is_some_and(|t| t > INCIDENT_TRIGGER_TEMP_C) {
+        if sample
+            .cpu_temp_c
+            .is_some_and(|t| t > INCIDENT_TRIGGER_TEMP_C)
+        {
             self.next_seq += 1;
             let cutoff = now_ms.saturating_sub(PRE_INCIDENT_WINDOW_MS);
             let pre_samples: Vec<ThermalHistorySample> = self
@@ -751,7 +754,9 @@ impl ThermalIncidentTracker {
     }
 
     fn push_ring(&mut self, sample: ThermalHistorySample) {
-        let cutoff = sample.timestamp_unix_ms.saturating_sub(PRE_INCIDENT_WINDOW_MS);
+        let cutoff = sample
+            .timestamp_unix_ms
+            .saturating_sub(PRE_INCIDENT_WINDOW_MS);
         while self
             .ring
             .front()
@@ -806,35 +811,84 @@ mod tests {
             },
         ];
         assert_eq!(
-            evaluate_fan_verification_state(true, false, false, Some(&factory), Some([2, 2]), false),
+            evaluate_fan_verification_state(
+                true,
+                false,
+                false,
+                Some(&factory),
+                Some([2, 2]),
+                false
+            ),
             FanVerificationState::Applying
         );
         assert_eq!(
-            evaluate_fan_verification_state(false, true, false, Some(&factory), Some([2, 2]), false),
+            evaluate_fan_verification_state(
+                false,
+                true,
+                false,
+                Some(&factory),
+                Some([2, 2]),
+                false
+            ),
             FanVerificationState::RecoveryRequired
         );
         assert_eq!(
-            evaluate_fan_verification_state(false, false, false, Some(&factory), Some([2, 2]), false),
+            evaluate_fan_verification_state(
+                false,
+                false,
+                false,
+                Some(&factory),
+                Some([2, 2]),
+                false
+            ),
             FanVerificationState::Automatic
         );
         let preset = FanPresetKind::BalancedDev.curves(false);
         assert_eq!(
-            evaluate_fan_verification_state(false, false, false, Some(&preset), Some([2, 2]), false),
+            evaluate_fan_verification_state(
+                false,
+                false,
+                false,
+                Some(&preset),
+                Some([2, 2]),
+                false
+            ),
             FanVerificationState::CustomInactive
         );
         let active = FanPresetKind::BalancedDev.curves(true);
         assert_eq!(
-            evaluate_fan_verification_state(false, false, false, Some(&active), Some([1, 1]), false),
+            evaluate_fan_verification_state(
+                false,
+                false,
+                false,
+                Some(&active),
+                Some([1, 1]),
+                false
+            ),
             FanVerificationState::CustomActive
         );
         // Saved custom enabled in asusd, but kernel still at [2, 2] -> Verification failed!
         assert_eq!(
-            evaluate_fan_verification_state(false, false, false, Some(&active), Some([2, 2]), false),
+            evaluate_fan_verification_state(
+                false,
+                false,
+                false,
+                Some(&active),
+                Some([2, 2]),
+                false
+            ),
             FanVerificationState::VerificationFailed
         );
         // Mixed kernel modes [1, 2] -> Verification failed!
         assert_eq!(
-            evaluate_fan_verification_state(false, false, false, Some(&active), Some([1, 2]), false),
+            evaluate_fan_verification_state(
+                false,
+                false,
+                false,
+                Some(&active),
+                Some([1, 2]),
+                false
+            ),
             FanVerificationState::VerificationFailed
         );
     }
@@ -937,7 +991,7 @@ mod tests {
                 Some("Discharging"),
                 "Custom active",
                 Some(true),
-                &[]
+                &[],
             )
             .expect("incident should finalize below 75C");
         assert!(!tracker.active_incident());
