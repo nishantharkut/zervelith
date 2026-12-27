@@ -94,6 +94,7 @@ export component CoolingTab inherits VerticalLayout {
     in property <string> cooling_keep_note;
     in property <bool> cooling_conflict;
     in property <string> cooling_mode;
+    in property <bool> cooling_mode_in_place;
     in property <string> cooling_mode_note;
     in property <bool> cooling_cool_available;
     in property <bool> cooling_quiet_available;
@@ -190,21 +191,21 @@ export component CoolingTab inherits VerticalLayout {
                 SegmentButton {
                     horizontal-stretch: 1;
                     text: "Cool";
-                    active: root.cooling_mode == "cool";
+                    active: root.cooling_mode == "cool" && root.cooling_mode_in_place;
                     available: !root.busy && root.cooling_cool_available && !self.active;
                     clicked => { root.cooling_mode_requested("cool"); }
                 }
                 SegmentButton {
                     horizontal-stretch: 1;
                     text: "Quiet";
-                    active: root.cooling_mode == "quiet";
+                    active: root.cooling_mode == "quiet" && root.cooling_mode_in_place;
                     available: !root.busy && root.cooling_quiet_available && !self.active;
                     clicked => { root.cooling_mode_requested("quiet"); }
                 }
                 SegmentButton {
                     horizontal-stretch: 1;
                     text: "Fast";
-                    active: root.cooling_mode == "fast";
+                    active: root.cooling_mode == "fast" && root.cooling_mode_in_place;
                     available: !root.busy && root.cooling_fast_available && !self.active;
                     clicked => { root.cooling_mode_requested("fast"); }
                 }

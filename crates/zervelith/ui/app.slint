@@ -156,6 +156,7 @@ export component AppWindow inherits Window {
     in-out property <string> cooling_keep_note;
     in-out property <bool> cooling_conflict: false;
     in-out property <string> cooling_mode;
+    in-out property <bool> cooling_mode_in_place;
     in-out property <string> cooling_mode_note;
     in-out property <bool> cooling_cool_available: false;
     in-out property <bool> cooling_quiet_available: false;
@@ -725,6 +726,7 @@ export component AppWindow inherits Window {
                             cooling_keep_note: root.cooling_keep_note;
                             cooling_conflict: root.cooling_conflict;
                             cooling_mode: root.cooling_mode;
+                            cooling_mode_in_place: root.cooling_mode_in_place;
                             cooling_mode_note: root.cooling_mode_note;
                             cooling_cool_available: root.cooling_cool_available;
                             cooling_quiet_available: root.cooling_quiet_available;

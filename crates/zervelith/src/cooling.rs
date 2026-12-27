@@ -19,6 +19,9 @@ use crate::AppWindow;
 /// `asusd` applies its own settings for a profile right after the switch.
 const PROFILE_SETTLE: Duration = Duration::from_secs(2);
 
+/// The sustained limit that Cool sets. Checked against the tested settings in the tests.
+const COOL_WATTS: i32 = 25;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoolingRequest {
     Mode(CoolingMode),
@@ -64,6 +67,50 @@ pub(crate) struct CoolingControl {
     recheck_pending: bool,
     profile_choices: Vec<u32>,
     active_profile: Option<u32>,
+    /// Whether the last reading shows the fans and limits that the shown mode stands for.
+    mode_in_place: bool,
+}
+
+/// Whether a reading matches what a mode sets. Stored values only, so this does not say that the
+/// hardware obeys a limit.
+fn mode_in_place(
+    mode: CoolingMode,
+    custom_fans: Option<bool>,
+    limits_enabled: Option<bool>,
+    spl: Option<i32>,
+) -> bool {
+    match mode {
+        CoolingMode::Cool => {
+            custom_fans == Some(true) && limits_enabled == Some(true) && spl == Some(COOL_WATTS)
+        }
+        CoolingMode::Quiet | CoolingMode::Fast => {
+            custom_fans != Some(true) && limits_enabled != Some(true)
+        }
+    }
+}
+
+fn mode_note(mode: CoolingMode, in_place: bool, limit_ignored: bool) -> &'static str {
+    match mode {
+        CoolingMode::Cool if !in_place => {
+            "Cool is not fully active now. Its power limit or fan curve changed. Choose Cool to set it again."
+        }
+        CoolingMode::Cool if limit_ignored => {
+            "The processor is using more power than the 25 W limit, so it can run hotter than in the tests."
+        }
+        CoolingMode::Cool => {
+            "Limits the processor to 25 W with a strong fan curve. In a full-load test on this model it stayed at or below 61°C."
+        }
+        CoolingMode::Quiet if !in_place => {
+            "Custom fans or power limits are on, so this is not the laptop's own quiet cooling. Choose Quiet to set it again."
+        }
+        CoolingMode::Quiet => "Uses the laptop's own quiet mode and fan curve.",
+        CoolingMode::Fast if !in_place => {
+            "Custom fans or power limits are on, so this is not the laptop's own fast cooling. Choose Fast to set it again."
+        }
+        CoolingMode::Fast => {
+            "Uses the laptop's own performance mode without custom limits. Expect more heat and noise."
+        }
+    }
 }
 
 impl CoolingControl {
@@ -137,10 +184,22 @@ impl HardwareQueue {
         self.cooling().keeper.note_event(Instant::now());
     }
 
-    pub(crate) fn set_cooling_profiles(&self, active: Option<u32>, choices: Vec<u32>) {
+    pub(crate) fn set_cooling_reading(&self, snapshot: &Snapshot) {
         let mut control = self.cooling();
-        control.active_profile = active;
-        control.profile_choices = choices;
+        control.active_profile = snapshot.profile.map(|p| p as u32);
+        control.profile_choices = if snapshot.asus_present {
+            snapshot.choices.clone()
+        } else {
+            Vec::new()
+        };
+        control.mode_in_place = control.shown_mode().is_some_and(|mode| {
+            mode_in_place(
+                mode,
+                snapshot.custom_fans,
+                snapshot.ppt_enabled,
+                snapshot.spl,
+            )
+        });
     }
 
     /// Keeps whatever the next reading shows.
@@ -193,6 +252,7 @@ impl HardwareQueue {
         let keep = self.settings_snapshot().keep_cooling;
         let board = self.preset_gate().board_name().map(String::from);
         let cool_tested = self.is_demo_mode() || tested_cool_settings(board.as_deref()).is_some();
+        let limit_ignored = self.power_limit_ignored();
         let control = self.cooling();
         let mode = control.shown_mode();
         let has = |mode: CoolingMode| mode.profile(&control.profile_choices).is_some();
@@ -200,15 +260,10 @@ impl HardwareQueue {
         app.set_cooling_quiet_available(has(CoolingMode::Quiet));
         app.set_cooling_fast_available(has(CoolingMode::Fast));
         app.set_cooling_mode(mode.map_or("", CoolingMode::as_id).into());
+        app.set_cooling_mode_in_place(control.mode_in_place);
         app.set_cooling_mode_note(
             match mode {
-                Some(CoolingMode::Cool) => {
-                    "Holds the processor at 25 W with a strong fan curve. In a full-load test on this model it stayed at or below 61°C."
-                }
-                Some(CoolingMode::Quiet) => "Uses the laptop's own quiet mode and fan curve.",
-                Some(CoolingMode::Fast) => {
-                    "Uses the laptop's own performance mode without custom limits. Expect more heat and noise."
-                }
+                Some(mode) => mode_note(mode, control.mode_in_place, limit_ignored),
                 None if cool_tested => "One choice for the operating mode, fans and power limits.",
                 None => {
                     "One choice for the operating mode, fans and power limits. Cool is not tested on this model yet."
@@ -226,7 +281,7 @@ impl HardwareQueue {
                     "On. The demo changes nothing on this laptop."
                 }
                 KeepState::NothingToKeep => {
-                    "On. Cooling is automatic here, so there is nothing to put back."
+                    "On, but nothing is saved for this operating mode and power source. Set your cooling here to save it. Charger and battery are saved separately."
                 }
                 KeepState::Holding => "On. Your settings are in place.",
                 KeepState::Checking => "On. Checking your settings after a change…",
@@ -589,6 +644,29 @@ mod tests {
         assert_eq!(control.shown_mode(), Some(CoolingMode::Cool));
         control.active_profile = Some(2);
         assert_eq!(control.shown_mode(), None);
+    }
+
+    #[test]
+    fn a_mode_is_described_by_what_is_active_now() {
+        use CoolingMode::{Cool, Fast, Quiet};
+        let on = Some(true);
+        let off = Some(false);
+        assert!(mode_in_place(Cool, on, on, Some(COOL_WATTS)));
+        assert_eq!(cool().limits.unwrap().spl, COOL_WATTS);
+        // The charger was unplugged and asusd turned the limits off, or something changed them.
+        assert!(!mode_in_place(Cool, on, off, Some(COOL_WATTS)));
+        assert!(!mode_in_place(Cool, off, on, Some(COOL_WATTS)));
+        assert!(!mode_in_place(Cool, on, on, Some(80)));
+        assert!(!mode_in_place(Cool, None, None, None));
+        // Another program put a custom curve on.
+        for mode in [Quiet, Fast] {
+            assert!(mode_in_place(mode, off, off, Some(COOL_WATTS)));
+            assert!(!mode_in_place(mode, on, off, None));
+            assert!(!mode_in_place(mode, off, on, None));
+        }
+        assert!(mode_note(Cool, false, false).contains("not fully active"));
+        assert!(mode_note(Cool, true, true).contains("more power than"));
+        assert!(!mode_note(Quiet, false, false).starts_with("Uses"));
     }
 
     #[test]

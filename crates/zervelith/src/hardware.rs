@@ -3106,14 +3106,7 @@ pub(crate) fn complete_refresh_work(
         snapshot.limit.is_some(),
     );
     queue.finish_refresh();
-    queue.set_cooling_profiles(
-        snapshot.profile.map(|p| p as u32),
-        if snapshot.asus_present {
-            snapshot.choices.clone()
-        } else {
-            Vec::new()
-        },
-    );
+    queue.set_cooling_reading(&snapshot);
     let queue_for_ui = queue.clone();
     ui.upgrade_in_event_loop(move |app| {
         {

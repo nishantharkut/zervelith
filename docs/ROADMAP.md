@@ -26,4 +26,7 @@ This roadmap captures planned improvements for upcoming **Zervelith** patch and 
 
 - **Per-application / game profiles:** Optional rule engine to switch refresh rate, performance profile, or monitor color preset cleanly when specific applications or fullscreen games launch.
 - **Extended ASUS ROG hardware:** Evaluate AniMe Matrix and Slash Lighting controls on compatible laptops (outside current `v0.3.x` scope).
+- **Three-fan ASUS laptops and models without custom fan curves:** Write and verify all three fans as one set, and allow power limits where the model has no custom curves at all. Needs an owner of such a laptop to confirm it.
+- **Cooling modes on more models:** Cool needs recorded load tests for each model. A guided tuning test must be started by the user, be easy to cancel, and stop at a safe temperature.
+- **Quieter hand-edited fan curves:** Needs recorded temperature, power and fan-speed tests first. Until then, edited curves keep the 88% rule, and the laptop's own curve is the quiet choice.
 - **Non-ASUS fan & platform tuning:** Explore safe opt-in fan/EC integration beyond `asusd` (`thinkpad`, Legion, generic `hwmon` PWM hubs, or `supergfxctl` coordination) while keeping Zervelith's rootless design and safety invariants intact.
