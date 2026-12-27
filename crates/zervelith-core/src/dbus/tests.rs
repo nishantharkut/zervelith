@@ -531,7 +531,10 @@ fn responsive_preset_is_idempotent() {
     for _ in 0..100 {
         current = responsive_curve(&current).unwrap();
     }
-    assert_eq!(current, once, "reapplying the preset must not ratchet duty up");
+    assert_eq!(
+        current, once,
+        "reapplying the preset must not ratchet duty up"
+    );
     assert_eq!(points(once.1), [26, 38, 52, 72, 115, 155, 224, 255]);
 }
 
@@ -674,7 +677,10 @@ fn named_development_fan_presets_pass_validation_and_apply_atomically() {
     let applied = client
         .apply_named_fan_preset_with(0, FanPresetKind::BalancedDev, mode)
         .unwrap();
-    assert_eq!(match_named_fan_preset(&applied), Some(FanPresetKind::BalancedDev));
+    assert_eq!(
+        match_named_fan_preset(&applied),
+        Some(FanPresetKind::BalancedDev)
+    );
     assert!(applied.iter().all(|c| c.enabled));
 }
 
