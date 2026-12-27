@@ -1,6 +1,6 @@
 # Maintainer: Nishant Harkut <156298209+nishantharkut@users.noreply.github.com>
 pkgname=zervelith
-pkgver=0.3.0
+pkgver=0.3.1
 pkgrel=1
 pkgdesc="Linux display brightness, DDC/CI monitor control, and adaptive hardware tuning GUI"
 arch=('x86_64' 'aarch64')
@@ -14,9 +14,9 @@ optdepends=(
   'asusd: ASUS laptop fan curves, GPU MUX switching, battery limits, and Aura RGB'
   'ddcutil: external monitor DDC/CI control'
 )
-# Update pkgver and sha256sums when cutting the next zervelith release tag (v0.3.0 shipped legacy tuf-gui paths).
+# Update pkgver and sha256sums after publishing each release tag.
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('8754a1108d03625aa14cead319af1de5f134df957b7b8b5c1e1672e93b556444')
+sha256sums=('a47b3b77ee1622010cfc9b62891a9885a3da60676c2b38e1f22c200cf583ea51')
 
 prepare() {
   cd "$srcdir/zervelith-$pkgver"
