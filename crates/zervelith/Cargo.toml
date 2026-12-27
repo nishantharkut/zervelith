@@ -26,8 +26,8 @@ slint-build = "=1.18.1"
 i-slint-backend-testing = "=1.18.1"
 
 [package.metadata.deb]
-maintainer = "Nishant Harkut <nhnishantharkut@gmail.com>"
-copyright = "2026, Nishant Harkut <nhnishantharkut@gmail.com>"
+maintainer = "Nishant Harkut <156298209+nishantharkut@users.noreply.github.com>"
+copyright = "2026, Nishant Harkut <156298209+nishantharkut@users.noreply.github.com>"
 license-file = ["../../LICENSE", "4"]
 conflicts = "tuf-gui"
 replaces = "tuf-gui"
