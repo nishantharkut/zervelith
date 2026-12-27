@@ -16,10 +16,11 @@ use zervelith_core::{
         VCP_AUDIO_MUTE, VCP_AUDIO_VOLUME, VCP_BRIGHTNESS, VCP_COLOR_PRESET, VCP_CONTRAST,
         VCP_GAIN_B, VCP_GAIN_G, VCP_GAIN_R, VCP_INPUT_SOURCE, VCP_POWER_MODE, VCP_SCALING_MODE,
     },
-    AuraStatus, KeyboardState, Profile,
+    tested_cool_settings, AuraStatus, CoolingMode, KeyboardState, Profile,
 };
 
 use crate::controls;
+use crate::cooling::CoolingRequest;
 use crate::hardware::{
     complete_action_work, complete_refresh_work, merge_display_snapshot, ui_preset_to_vcp, Action,
     ActionExecution, ActionOutcome, DisplayRefreshSelection, HardwareQueue, PendingTopologyChange,
@@ -445,6 +446,53 @@ impl DemoState {
         self.fppt = fppt;
     }
 
+    fn apply_cooling_request(
+        &mut self,
+        request: CoolingRequest,
+        queue: &HardwareQueue,
+    ) -> zbus::Result<()> {
+        let set_enabled = |curves: &mut Vec<FanCurveProfile>, enabled| {
+            curves.iter_mut().for_each(|curve| curve.enabled = enabled);
+        };
+        let mode = match request {
+            CoolingRequest::Mode(mode) => mode,
+            CoolingRequest::EndMode => {
+                self.set_profile(Profile::Balanced);
+                self.ppt_enabled = false;
+                set_enabled(&mut self.curves_by_profile[0], false);
+                queue.set_demo_mode_shown(None);
+                return Ok(());
+            }
+            CoolingRequest::FirmwareCurve => {
+                let slot = self.profile as usize;
+                self.curves_by_profile[slot] = default_curves_for_profile(self.profile as u32);
+                set_enabled(&mut self.curves_by_profile[slot], true);
+                queue.set_demo_mode_shown(None);
+                return Ok(());
+            }
+            CoolingRequest::PutBack => {
+                return Err(demo_err("Nothing else changes the cooling in demo mode"))
+            }
+        };
+        self.set_profile(match mode {
+            CoolingMode::Cool => Profile::Balanced,
+            CoolingMode::Quiet => Profile::Quiet,
+            CoolingMode::Fast => Profile::Performance,
+        });
+        let slot = self.profile as usize;
+        self.ppt_enabled = false;
+        set_enabled(&mut self.curves_by_profile[slot], false);
+        if mode == CoolingMode::Cool {
+            if let Some(cool) = tested_cool_settings(Some("FA507NU")) {
+                self.curves_by_profile[slot] = cool.curves;
+                self.ppt_enabled = true;
+                (self.spl, self.sppt, self.fppt) = (25, 35, 35);
+            }
+        }
+        queue.set_demo_mode_shown(Some((mode, self.profile as u32)));
+        Ok(())
+    }
+
     pub(crate) fn apply_action(
         &mut self,
         action: &Action,
@@ -546,6 +594,7 @@ impl DemoState {
                 }
                 None => Err(demo_err("Profile does not expose customizable fan curves")),
             },
+            Action::Cooling(request) => self.apply_cooling_request(*request, queue),
             Action::RepairCooling { .. } => Err(demo_err(
                 "Demo fans never disagree, so there is nothing to repair",
             )),

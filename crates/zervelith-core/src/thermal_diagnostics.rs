@@ -341,6 +341,10 @@ impl DiagnosticsStore {
         self.dir.join("user_fan_curves.json")
     }
 
+    pub fn cooling_path(&self) -> PathBuf {
+        self.dir.join("cooling.json")
+    }
+
     pub fn append_fan_op(&self, record: &FanOperationRecord) {
         let _ = append_jsonl_bounded(&self.fan_ops_path(), record, MAX_FAN_OPERATIONS);
     }

@@ -39,6 +39,10 @@ impl PresetGate {
         self.armed = None;
     }
 
+    pub fn board_name(&self) -> Option<&str> {
+        self.board_name.as_deref()
+    }
+
     /// Returns whether to apply `preset` now. On an untested board the first request only
     /// opens the confirmation, and a second one for the same preset and profile applies it.
     pub fn request(&mut self, preset: FanPresetKind, profile: u32, now: Instant) -> bool {

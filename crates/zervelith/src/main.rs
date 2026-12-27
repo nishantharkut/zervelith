@@ -1,5 +1,6 @@
 mod autostart;
 mod controls;
+mod cooling;
 mod demo;
 mod diagnose;
 mod fan_editor;
@@ -22,9 +23,10 @@ use zbus::blocking::{connection::Builder, Proxy};
 use zbus::fdo::{RequestNameFlags, RequestNameReply};
 
 use controls::{CliCommand, ThemePreference};
+use cooling::CoolingRequest;
 use hardware::{Action, ActionOutcome, DisplayRefreshSelection, HardwareQueue, PropKey};
 use tray::{load_tray_icon, ZervelithTray};
-use zervelith_core::{read_board_name, BOARD_NAME_PATH};
+use zervelith_core::{read_board_name, CoolingMode, BOARD_NAME_PATH};
 
 slint::include_modules!();
 
@@ -493,6 +495,56 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
                 Err(error) => app.set_desktop_settings_status(
                     format!("Could not save the fan editing setting: {error}").into(),
                 ),
+            }
+        }
+    });
+    let ui = app.as_weak();
+    let sender = queue.clone();
+    app.on_cooling_mode_requested(move |id| {
+        if let Some(app) = ui.upgrade() {
+            let request =
+                CoolingMode::from_id(&id).map_or(CoolingRequest::EndMode, CoolingRequest::Mode);
+            submit(&app, &sender, Action::Cooling(request));
+        }
+    });
+    let ui = app.as_weak();
+    let sender = queue.clone();
+    app.on_fan_firmware_curve_requested(move || {
+        if let Some(app) = ui.upgrade() {
+            submit(
+                &app,
+                &sender,
+                Action::Cooling(CoolingRequest::FirmwareCurve),
+            );
+        }
+    });
+    let ui = app.as_weak();
+    let sender = queue.clone();
+    app.on_cooling_conflict_resolved(move |put_back| {
+        if let Some(app) = ui.upgrade() {
+            if put_back {
+                submit(&app, &sender, Action::Cooling(CoolingRequest::PutBack));
+            } else {
+                sender.keep_current_cooling();
+            }
+        }
+    });
+    let ui = app.as_weak();
+    let sender = queue.clone();
+    app.on_keep_cooling_toggled(move |enabled| {
+        if let Some(app) = ui.upgrade() {
+            match sender.update_settings(|s| s.keep_cooling = enabled) {
+                Ok(()) => {
+                    app.set_keep_cooling_enabled(enabled);
+                    if enabled {
+                        sender.keep_current_cooling();
+                    }
+                    sender.push_cooling_to_ui(&app);
+                }
+                Err(error) => {
+                    app.set_status_error(true);
+                    app.set_status(format!("Could not save this setting: {error}").into());
+                }
             }
         }
     });
@@ -1501,6 +1553,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     app.set_auto_refresh_enabled(settings.auto_refresh);
     app.set_background_monitoring_enabled(settings.background_monitoring);
     app.set_edit_fans_with_power_limits_enabled(settings.edit_fans_with_power_limits);
+    app.set_keep_cooling_enabled(settings.keep_cooling);
     app.set_linked_brightness(settings.linked_brightness);
     apply_theme_preference(&app, settings.theme);
     let queue = if demo_mode {

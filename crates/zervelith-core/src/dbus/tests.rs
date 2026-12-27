@@ -2151,6 +2151,9 @@ struct Machine {
     limit_drifts: bool,
     /// How often a curve write took the fans out of custom mode.
     automatic_passes: usize,
+    reject_limit_writes: bool,
+    /// Last duty of the curves that `SetCurvesToDefaults` stores.
+    firmware_top_duty: u8,
 }
 
 type SharedMachine = std::sync::Arc<std::sync::Mutex<Machine>>;
@@ -2181,6 +2184,8 @@ impl Machine {
             failing_fan_writes: vec![],
             limit_drifts: false,
             automatic_passes: 0,
+            reject_limit_writes: false,
+            firmware_top_duty: 181,
         }
     }
 
@@ -2308,6 +2313,20 @@ impl MachineFans {
         }
         machine.finish_call(format!("SetFanCurvesEnabled({profile},{enabled})"));
     }
+
+    fn set_curves_to_defaults(&mut self, profile: u32) {
+        let mut machine = self.0.lock().unwrap();
+        let top = machine.firmware_top_duty;
+        for curve in &mut machine.curves {
+            curve.1 = (28, 45, 63, 81, 94, 109, top.min(147), top);
+            curve.2 = (52, 57, 62, 67, 72, 76, 81, 86);
+            curve.3 = false;
+        }
+        if machine.profile == profile {
+            machine.write_curves_and_limits();
+        }
+        machine.finish_call(format!("SetCurvesToDefaults({profile})"));
+    }
 }
 
 struct MachineLimit(SharedMachine, usize);
@@ -2317,6 +2336,35 @@ impl MachineLimit {
     #[zbus(property)]
     fn current_value(&self) -> i32 {
         self.0.lock().unwrap().limits[self.1]
+    }
+
+    #[zbus(property)]
+    fn set_current_value(&mut self, watts: i32) -> zbus::fdo::Result<()> {
+        let mut machine = self.0.lock().unwrap();
+        if machine.reject_limit_writes {
+            return Err(zbus::fdo::Error::Failed("limit write rejected".into()));
+        }
+        if machine.ppt && machine.kernel != [1, 1] {
+            machine.unsafe_limit_writes += 1;
+        }
+        machine.limits[self.1] = watts;
+        machine.finish_call(format!("Limit({},{watts})", self.1));
+        Ok(())
+    }
+
+    #[zbus(property)]
+    fn min_value(&self) -> i32 {
+        [15, 35, 35][self.1]
+    }
+
+    #[zbus(property)]
+    fn max_value(&self) -> i32 {
+        80
+    }
+
+    #[zbus(property)]
+    fn default_value(&self) -> i32 {
+        [45, 54, 65][self.1]
     }
 }
 
@@ -2364,6 +2412,11 @@ impl MachineBus {
             _server: server,
             _bus: bus,
         }
+    }
+
+    fn apply(&self, wanted: &CoolingSettings) -> Result<Vec<FanCurveProfile>> {
+        self.client
+            .apply_cooling_with(wanted, &|| Ok(self.machine.lock().unwrap().kernel))
     }
 
     fn repair(&self, restore: Option<&[FanCurveProfile]>) -> Result<bool> {
@@ -2799,4 +2852,145 @@ fn cooling_change_completes_after_a_hung_tool() {
         .to_string()
         .contains("sleep did not respond"));
     assert_eq!(cooled.unwrap(), Profile::Balanced);
+}
+
+fn cool() -> CoolingSettings {
+    crate::tested_cool_settings(Some("FA507NU")).unwrap()
+}
+
+fn assert_cool(machine: &Machine) {
+    let curves: Vec<_> = machine.curves.iter().cloned().map(curve_from_raw).collect();
+    assert_eq!(curves, cool().curves);
+    assert_eq!(machine.kernel, [1, 1]);
+    assert_eq!(machine.limits, [25, 35, 35]);
+    assert!(machine.ppt);
+    assert_eq!(machine.unsafe_limit_writes, 0);
+}
+
+#[test]
+fn cooling_settings_apply_from_every_starting_state() {
+    let mut starts = vec![([false, false], [2, 2]), ([true, true], [1, 1])];
+    starts.extend(MISMATCHES);
+    std::thread::scope(|scope| {
+        for (enabled, kernel) in starts {
+            for ppt in [false, true] {
+                scope.spawn(move || {
+                    let mut machine = Machine::new(enabled, kernel, ppt);
+                    machine.limits = [45, 54, 65];
+                    let bus = MachineBus::start(machine);
+                    assert_eq!(bus.apply(&cool()).unwrap(), cool().curves);
+                    assert_cool(&bus.machine.lock().unwrap());
+                });
+            }
+        }
+    });
+}
+
+#[test]
+fn restoring_settings_that_are_still_active_only_rewrites_the_limits() {
+    let bus = MachineBus::start(Machine::new([false, false], [2, 2], false));
+    bus.apply(&cool()).unwrap();
+    bus.machine.lock().unwrap().log.clear();
+    bus.apply(&cool()).unwrap();
+    let machine = bus.machine.lock().unwrap();
+    assert_cool(&machine);
+    assert_eq!(machine.log, ["Limit(0,25)", "Limit(1,35)", "Limit(2,35)"]);
+}
+
+#[test]
+fn raising_limits_moves_the_boost_limits_first() {
+    let bus = MachineBus::start(Machine::new([false, false], [2, 2], false));
+    bus.apply(&cool()).unwrap();
+    bus.machine.lock().unwrap().log.clear();
+    let mut faster = cool();
+    faster.limits = Some(CpuPowerLimits {
+        spl: 40,
+        sppt: Some(50),
+        fppt: Some(60),
+    });
+    bus.apply(&faster).unwrap();
+    assert_eq!(
+        bus.machine.lock().unwrap().log,
+        ["Limit(2,60)", "Limit(1,50)", "Limit(0,40)"]
+    );
+}
+
+#[test]
+fn settings_without_limits_remove_the_ones_that_are_on() {
+    let bus = MachineBus::start(Machine::new([false, false], [2, 2], false));
+    bus.apply(&cool()).unwrap();
+    let unlimited = CoolingSettings {
+        limits: None,
+        ..cool()
+    };
+    bus.apply(&unlimited).unwrap();
+    let machine = bus.machine.lock().unwrap();
+    assert!(!machine.ppt);
+    assert_eq!(machine.kernel, [1, 1]);
+}
+
+#[test]
+fn unusable_cooling_settings_are_refused_before_any_write() {
+    let mut weak_curve = cool();
+    weak_curve.curves[0].pwm[6] = 100;
+    let mut too_low = cool();
+    too_low.limits.as_mut().unwrap().sppt = Some(30);
+    let mut upside_down = cool();
+    upside_down.limits.as_mut().unwrap().spl = 40;
+    let mut other_profile = cool();
+    other_profile.profile = 1;
+    let mut one_fan = cool();
+    one_fan.curves.pop();
+    let bus = MachineBus::start(Machine::new([false, false], [2, 2], false));
+    for wanted in [weak_curve, too_low, upside_down, other_profile, one_fan] {
+        let err = bus.apply(&wanted).unwrap_err().to_string();
+        assert!(err.contains("nothing was changed"), "{err}");
+    }
+    assert!(bus.machine.lock().unwrap().log.is_empty());
+}
+
+#[test]
+fn a_failed_restore_of_cooling_settings_reports_the_last_readings() {
+    let mut machine = Machine::new([false, false], [2, 2], false);
+    machine.reject_limit_writes = true;
+    let bus = MachineBus::start(machine);
+    let err = bus.apply(&cool()).unwrap_err().to_string();
+    assert!(err.contains("could not be confirmed"), "{err}");
+    assert!(err.contains("Last readings"), "{err}");
+}
+
+#[test]
+fn the_laptops_own_curve_can_unlock_power_limits() {
+    let bus = MachineBus::start(Machine::new([false, false], [2, 2], false));
+    let read = || Ok(bus.machine.lock().unwrap().kernel);
+    let curves = bus.client.use_firmware_curve_with(0, &read).unwrap();
+    assert!(curves
+        .iter()
+        .all(|curve| curve.enabled && curve.pwm[7] == 181));
+    assert!(validate_hot_fan_duty(&curves).is_err());
+    let settings = CoolingSettings {
+        curves,
+        firmware_curve: true,
+        ..cool()
+    };
+    bus.apply(&settings).unwrap();
+    assert!(bus.machine.lock().unwrap().ppt);
+    // The same points are refused when they are not known to come from the firmware.
+    let unknown = CoolingSettings {
+        firmware_curve: false,
+        ..settings
+    };
+    assert!(bus.apply(&unknown).is_err());
+}
+
+#[test]
+fn an_empty_firmware_curve_is_never_turned_on() {
+    let mut machine = Machine::new([false, false], [2, 2], false);
+    machine.firmware_top_duty = 0;
+    let bus = MachineBus::start(machine);
+    let read = || Ok(bus.machine.lock().unwrap().kernel);
+    assert!(bus.client.use_firmware_curve_with(0, &read).is_err());
+    let machine = bus.machine.lock().unwrap();
+    assert_eq!(machine.kernel, [2, 2]);
+    assert!(machine.curves.iter().all(|curve| !curve.3));
 }
