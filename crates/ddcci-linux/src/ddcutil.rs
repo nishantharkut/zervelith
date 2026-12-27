@@ -1,7 +1,10 @@
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
+use crate::command::run_bounded;
 use crate::edid::{
     drm_bus_for_dir, drm_edid_bytes_for_dir, find_drm_target_dir, EdidSummary, MonitorHint,
 };
@@ -9,6 +12,14 @@ use crate::mccs::{VCP_INPUT_SOURCE, VCP_POWER_MODE};
 use crate::transport::{DdcError, DdcTransport, VcpValue};
 
 static DDCUTIL_VERSION: OnceLock<Option<(u32, u32, u32)>> = OnceLock::new();
+
+// `ddcutil` talks to the monitor over slow I2C, with mandated delays and its own retries, so one
+// `getvcp` or `setvcp` can take several seconds. These limits sit well above that and only catch a
+// tool or bus that has stopped answering. A capabilities read is many I2C transactions, so it gets
+// longer. `--version` does not touch a monitor.
+const DDCUTIL_TIMEOUT: Duration = Duration::from_secs(15);
+const DDCUTIL_CAPABILITIES_TIMEOUT: Duration = Duration::from_secs(30);
+const DDCUTIL_VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct DdcutilCommandOutput {
@@ -26,16 +37,32 @@ struct SystemDdcutilRunner;
 
 impl DdcutilCommandRunner for SystemDdcutilRunner {
     fn run(&self, args: &[String]) -> Result<DdcutilCommandOutput, DdcError> {
-        let out = Command::new("ddcutil")
-            .args(args)
-            .output()
-            .map_err(|e| DdcError::Io(e.to_string()))?;
-        Ok(DdcutilCommandOutput {
-            success: out.status.success(),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        })
+        let limit = if args.iter().any(|arg| arg == "capabilities") {
+            DDCUTIL_CAPABILITIES_TIMEOUT
+        } else {
+            DDCUTIL_TIMEOUT
+        };
+        run_tool(Path::new("ddcutil"), args, limit)
     }
+}
+
+fn run_tool(
+    program: &Path,
+    args: &[String],
+    limit: Duration,
+) -> Result<DdcutilCommandOutput, DdcError> {
+    let out = run_bounded(Command::new(program).args(args), limit).map_err(|e| {
+        if e.kind() == ErrorKind::TimedOut {
+            DdcError::ToolTimeout(e.to_string())
+        } else {
+            DdcError::Io(e.to_string())
+        }
+    })?;
+    Ok(DdcutilCommandOutput {
+        success: out.status.success(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    })
 }
 
 pub fn parse_ddcutil_version(text: &str) -> Option<(u32, u32, u32)> {
@@ -59,17 +86,39 @@ pub fn supports_combined_bus_and_edid(version: (u32, u32, u32)) -> bool {
 }
 
 pub fn ddcutil_version() -> Option<(u32, u32, u32)> {
-    *DDCUTIL_VERSION.get_or_init(|| {
-        let out = Command::new("ddcutil").arg("--version").output().ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        parse_ddcutil_version(&String::from_utf8_lossy(&out.stdout))
+    probe_version().ok().flatten()
+}
+
+/// False only if `ddcutil` is known to be unusable. A hung `ddcutil` is installed, and using it
+/// reports the timeout.
+pub fn has_ddcutil() -> bool {
+    !matches!(probe_version(), Ok(None))
+}
+
+fn probe_version() -> Result<Option<(u32, u32, u32)>, DdcError> {
+    cached_version(&DDCUTIL_VERSION, || {
+        run_tool(
+            Path::new("ddcutil"),
+            &["--version".to_string()],
+            DDCUTIL_VERSION_TIMEOUT,
+        )
     })
 }
 
-pub fn has_ddcutil() -> bool {
-    ddcutil_version().is_some()
+/// A timeout may be temporary, so it is returned without being cached.
+fn cached_version(
+    cache: &OnceLock<Option<(u32, u32, u32)>>,
+    run: impl FnOnce() -> Result<DdcutilCommandOutput, DdcError>,
+) -> Result<Option<(u32, u32, u32)>, DdcError> {
+    if let Some(version) = cache.get() {
+        return Ok(*version);
+    }
+    let version = match run() {
+        Err(err @ DdcError::ToolTimeout(_)) => return Err(err),
+        Ok(out) if out.success => parse_ddcutil_version(&out.stdout),
+        _ => None,
+    };
+    Ok(*cache.get_or_init(|| version))
 }
 
 /// Optional `ddcutil` CLI transport enforcing verified `--bus` + `--edid` selectors on writes.
@@ -180,10 +229,23 @@ impl DdcutilCliTransport {
         if let Some(ver) = self.version_override {
             return Ok(ver);
         }
-        if !has_ddcutil() {
-            return Err(DdcError::Io("ddcutil CLI is not installed".into()));
-        }
-        ddcutil_version().ok_or_else(|| DdcError::Io("Could not parse ddcutil version".into()))
+        probe_version()?.ok_or_else(|| DdcError::Io("ddcutil CLI is not installed".into()))
+    }
+
+    /// `setvcp` was stopped part way. Reads the value once for the report, never writes again.
+    fn unknown_write_result(&mut self, opcode: u8, timeout: &str) -> DdcError {
+        // A monitor that switched input or powered off cannot be read back.
+        let state = if matches!(opcode, VCP_INPUT_SOURCE | VCP_POWER_MODE) {
+            String::new()
+        } else {
+            match self.read_vcp_raw(opcode) {
+                Ok(now) => format!(" (the monitor now reports {})", now.current),
+                Err(err) => format!(" (reading it back failed: {err})"),
+            }
+        };
+        DdcError::ToolTimeout(format!(
+            "{timeout}; the result of this change is unknown{state}"
+        ))
     }
 
     fn apply_discovery_target(&self, args: &mut Vec<String>) {
@@ -273,7 +335,13 @@ impl DdcTransport for DdcutilCliTransport {
             format!("0x{value:x}")
         };
         args.extend(["setvcp".into(), format!("{opcode:02x}"), hex_val]);
-        let out = self.runner.run(&args)?;
+        let out = match self.runner.run(&args) {
+            Ok(out) => out,
+            Err(DdcError::ToolTimeout(msg)) => {
+                return Err(self.unknown_write_result(opcode, &msg));
+            }
+            Err(err) => return Err(err),
+        };
 
         if matches!(opcode, VCP_INPUT_SOURCE | VCP_POWER_MODE) {
             return if out.success {
@@ -290,6 +358,9 @@ impl DdcTransport for DdcutilCliTransport {
                 "ddcutil readback mismatch for VCP 0x{opcode:02X}: expected {value}, got {}",
                 actual.current
             ))),
+            Err(DdcError::ToolTimeout(msg)) => Err(DdcError::ToolTimeout(format!(
+                "{msg}; could not verify VCP 0x{opcode:02X} after setvcp, so the result is unknown"
+            ))),
             Err(err) => Err(DdcError::VerificationFailed(format!(
                 "ddcutil could not verify VCP 0x{opcode:02X} after setvcp: {err}"
             ))),
@@ -302,12 +373,14 @@ impl DdcTransport for DdcutilCliTransport {
             let mut args = Vec::new();
             self.apply_discovery_target(&mut args);
             args.extend(["capabilities".into(), flag.into()]);
-            if let Ok(out) = self.runner.run(&args) {
-                if out.success {
+            match self.runner.run(&args) {
+                Ok(out) if out.success => {
                     if let Some(raw) = extract_ddcutil_capabilities_string(&out.stdout) {
                         return Ok(raw);
                     }
                 }
+                Err(err @ DdcError::ToolTimeout(_)) => return Err(err),
+                _ => {}
             }
         }
         Err(DdcError::Io("ddcutil capabilities failed".into()))
@@ -371,4 +444,140 @@ pub fn extract_ddcutil_capabilities_string(text: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mccs::{VCP_BRIGHTNESS, VCP_COLOR_PRESET};
+    use crate::transport::{MccsMonitor, RgbChannel};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    const HUNG: &str = "ddcutil did not respond within 15s and was stopped";
+
+    /// Records each subcommand and hangs on the ones named in `hangs`.
+    #[derive(Debug)]
+    struct Hangs {
+        hangs: &'static [&'static str],
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl DdcutilCommandRunner for Hangs {
+        fn run(&self, args: &[String]) -> Result<DdcutilCommandOutput, DdcError> {
+            let verb = ["getvcp", "setvcp", "capabilities"]
+                .into_iter()
+                .find(|verb| args.iter().any(|arg| arg == verb))
+                .unwrap();
+            self.calls.lock().unwrap().push(verb.into());
+            if self.hangs.contains(&verb) {
+                return Err(DdcError::ToolTimeout(HUNG.into()));
+            }
+            Ok(DdcutilCommandOutput {
+                success: true,
+                stdout: "VCP 10 C 80 100\n".into(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    fn transport(hangs: &'static [&'static str]) -> (DdcutilCliTransport, Arc<Hangs>) {
+        let runner = Arc::new(Hangs {
+            hangs,
+            calls: Mutex::default(),
+        });
+        let mut raw = [0; 128];
+        raw[..8].copy_from_slice(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
+        let edid = EdidSummary::from_bytes(&raw).unwrap();
+        let transport = DdcutilCliTransport::verified(5, edid, raw)
+            .with_runner(runner.clone(), Some((2, 2, 5)));
+        (transport, runner)
+    }
+
+    fn calls(runner: &Hangs) -> Vec<String> {
+        runner.calls.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn hung_ddcutil_process_is_reported_as_a_timeout_naming_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = tmp.path().join("ddcutil");
+        std::os::unix::fs::symlink("/bin/sh", &fake).unwrap();
+        let args = ["-c".to_string(), "exec sleep 8".to_string()];
+        let err = run_tool(&fake, &args, Duration::from_millis(500)).unwrap_err();
+        assert_eq!(
+            err,
+            DdcError::ToolTimeout("ddcutil did not respond within 0.5s and was stopped".into())
+        );
+    }
+
+    #[test]
+    fn timed_out_write_is_unknown_even_if_the_readback_matches_and_is_not_repeated() {
+        let (cli, runner) = transport(&["setvcp"]);
+        // The current value is 80, so writing 70 then reading back 80 is not a success either.
+        let mut monitor = MccsMonitor::new(cli);
+        let err = monitor.set_brightness(70, true).unwrap_err();
+        assert!(matches!(&err, DdcError::ToolTimeout(_)), "{err}");
+        let text = err.to_string();
+        assert!(text.starts_with(HUNG) && text.contains("unknown"), "{text}");
+        assert_eq!(calls(&runner), ["getvcp", "setvcp", "getvcp"]);
+
+        let (mut cli, runner) = transport(&["setvcp"]);
+        let err = cli.write_vcp_raw(VCP_BRIGHTNESS, 80).unwrap_err();
+        assert!(err.to_string().contains("unknown"), "{err}");
+        assert_eq!(calls(&runner), ["setvcp", "getvcp"]);
+
+        // A monitor that switched input or powered off cannot be read back.
+        let (mut cli, runner) = transport(&["setvcp"]);
+        let err = cli.write_vcp_raw(VCP_INPUT_SOURCE, 0x11).unwrap_err();
+        assert!(err.to_string().contains("unknown"), "{err}");
+        assert_eq!(calls(&runner), ["setvcp"]);
+    }
+
+    #[test]
+    fn timed_out_verification_keeps_the_timeout() {
+        let (mut cli, _) = transport(&["getvcp"]);
+        let err = cli.write_vcp_raw(VCP_BRIGHTNESS, 80).unwrap_err();
+        assert!(matches!(&err, DdcError::ToolTimeout(_)), "{err}");
+        assert!(err.to_string().contains("unknown"), "{err}");
+    }
+
+    #[test]
+    fn a_timeout_stops_further_attempts() {
+        let (mut cli, runner) = transport(&["capabilities"]);
+        assert_eq!(
+            cli.read_capabilities_raw(),
+            Err(DdcError::ToolTimeout(HUNG.into()))
+        );
+        assert_eq!(calls(&runner), ["capabilities"]);
+
+        let (cli, runner) = transport(&["getvcp"]);
+        let mut monitor = MccsMonitor::new(cli);
+        assert!(monitor.set_raw_if_needed(VCP_COLOR_PRESET, 0x0b).is_err());
+        assert_eq!(calls(&runner), ["getvcp"]);
+
+        let (cli, runner) = transport(&["setvcp"]);
+        let mut monitor = MccsMonitor::new(cli);
+        let err = monitor
+            .set_rgb_gains_partial(&[(RgbChannel::Red, 10), (RgbChannel::Green, 10)])
+            .unwrap_err();
+        assert!(matches!(err, DdcError::ToolTimeout(_)), "{err}");
+        assert_eq!(calls(&runner).iter().filter(|c| *c == "setvcp").count(), 1);
+    }
+
+    #[test]
+    fn a_timed_out_version_probe_is_not_remembered() {
+        let cache = OnceLock::new();
+        let timeout = || Err(DdcError::ToolTimeout(HUNG.into()));
+        assert!(cached_version(&cache, timeout).is_err());
+        let answer = || {
+            Ok(DdcutilCommandOutput {
+                success: true,
+                stdout: "ddcutil 2.2.5\n".into(),
+                stderr: String::new(),
+            })
+        };
+        assert_eq!(cached_version(&cache, answer), Ok(Some((2, 2, 5))));
+        assert_eq!(cached_version(&cache, timeout), Ok(Some((2, 2, 5))));
+    }
 }

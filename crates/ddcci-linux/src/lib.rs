@@ -1,3 +1,4 @@
+pub mod command;
 pub mod ddcutil;
 pub mod diagnostics;
 pub mod edid;

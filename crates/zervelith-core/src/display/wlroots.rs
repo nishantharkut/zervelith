@@ -1,9 +1,11 @@
 use std::collections::HashMap;
 use std::process::Command;
 
-use ddcci_linux::{drm_edid_for_connector, MonitorHint};
+use ddcci_linux::{command::run_bounded, drm_edid_for_connector, MonitorHint};
 use serde_json::Value;
 use zbus::{Error, Result};
+
+use super::tool::{run_change, selects_backend, COMPOSITOR_TIMEOUT};
 
 use super::topology::{
     compute_refresh_tiers, format_display_name, is_builtin_connector_name, DisplayApplyStatus,
@@ -43,9 +45,7 @@ impl WlrCommandRunner for RealWlrRunner {
             WlrootsKind::Sway => ("swaymsg", &["-t", "get_outputs", "-r"]),
             WlrootsKind::WlrRandr => ("wlr-randr", &["--json"]),
         };
-        let out = Command::new(prog)
-            .args(args)
-            .output()
+        let out = run_bounded(Command::new(prog).args(args), COMPOSITOR_TIMEOUT)
             .map_err(|e| Error::Failure(format!("Failed to execute {prog}: {e}")))?;
         if !out.status.success() {
             return Err(Error::Failure(format!("{prog} query failed")));
@@ -54,10 +54,9 @@ impl WlrCommandRunner for RealWlrRunner {
     }
 
     fn apply_command(&self, prog: &str, args: &[String]) -> Result<()> {
-        let status = Command::new(prog)
-            .args(args)
-            .status()
-            .map_err(|e| Error::Failure(format!("Failed to execute {prog}: {e}")))?;
+        let status = run_change(Command::new(prog).args(args), COMPOSITOR_TIMEOUT, |e| {
+            format!("Failed to execute {prog}: {e}")
+        })?;
         if status.success() {
             Ok(())
         } else {
@@ -72,26 +71,26 @@ pub struct WlrootsBackend(pub WlrootsKind);
 impl WlrootsBackend {
     pub fn detect() -> Option<Self> {
         if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
-            && Command::new("hyprctl")
-                .args(["monitors", "-j"])
-                .output()
-                .is_ok_and(|o| o.status.success())
+            && selects_backend(run_bounded(
+                Command::new("hyprctl").args(["monitors", "-j"]),
+                COMPOSITOR_TIMEOUT,
+            ))
         {
             return Some(Self(WlrootsKind::Hyprland));
         }
         if std::env::var_os("SWAYSOCK").is_some()
-            && Command::new("swaymsg")
-                .args(["-t", "get_outputs", "-r"])
-                .output()
-                .is_ok_and(|o| o.status.success())
+            && selects_backend(run_bounded(
+                Command::new("swaymsg").args(["-t", "get_outputs", "-r"]),
+                COMPOSITOR_TIMEOUT,
+            ))
         {
             return Some(Self(WlrootsKind::Sway));
         }
         if std::env::var_os("WAYLAND_DISPLAY").is_some()
-            && Command::new("wlr-randr")
-                .arg("--json")
-                .output()
-                .is_ok_and(|o| o.status.success())
+            && selects_backend(run_bounded(
+                Command::new("wlr-randr").arg("--json"),
+                COMPOSITOR_TIMEOUT,
+            ))
         {
             return Some(Self(WlrootsKind::WlrRandr));
         }
