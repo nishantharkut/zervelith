@@ -3,6 +3,7 @@ pub mod backlight;
 pub mod drm_fallback;
 pub mod kscreen;
 pub mod mutter;
+pub(crate) mod tool;
 pub mod topology;
 pub mod wlroots;
 pub mod x11;
@@ -24,6 +25,8 @@ use ddcci_linux::{
 };
 use zbus::blocking::{connection::Builder, Connection};
 use zbus::{Error, Result};
+
+pub use tool::change_result_is_unknown;
 
 use audio::{
     read_os_audio_volume, set_os_audio_mute, set_os_audio_volume, SAFE_UNMUTE_FLOOR_PERCENT,
@@ -742,7 +745,9 @@ impl DisplayClient {
         if preset_ui == 0 {
             if let Ok(actual) = mon.get_vcp(VCP_COLOR_PRESET) {
                 if actual.current != 0x06 && actual.current != 0x05 {
-                    let _ = mon.set_color_preset(0x05);
+                    if let Err(err @ DdcError::ToolTimeout(_)) = mon.set_color_preset(0x05) {
+                        return Err(Error::Failure(err.to_string()));
+                    }
                 }
             }
         }
@@ -921,7 +926,11 @@ impl DisplayClient {
         if !muted {
             if let Ok(cur) = mon.get_scaled_percent(VCP_AUDIO_VOLUME) {
                 if cur == 0 {
-                    let _ = mon.set_volume(SAFE_UNMUTE_FLOOR_PERCENT);
+                    if let Err(err @ DdcError::ToolTimeout(_)) =
+                        mon.set_volume(SAFE_UNMUTE_FLOOR_PERCENT)
+                    {
+                        return Err(Error::Failure(err.to_string()));
+                    }
                 }
             }
         }
@@ -1220,14 +1229,26 @@ impl DisplayClient {
             .cloned()
             .or_else(|| target.edid.clone())
             .unwrap_or_default();
-        get_or_fetch_capabilities(&edid_key, || mon.read_capabilities().ok().map(|c| c.raw))
-            .filter(|c| !c.partial_or_missing_caps)
-            .ok_or_else(|| {
-                Error::Failure(format!(
-                    "Monitor capabilities on {} could not be verified",
-                    target.display_label()
-                ))
-            })
+        let mut timeout = None;
+        get_or_fetch_capabilities(&edid_key, || match mon.read_capabilities() {
+            Ok(c) => Some(c.raw),
+            Err(err) => {
+                timeout = matches!(err, DdcError::ToolTimeout(_)).then_some(err);
+                None
+            }
+        })
+        .filter(|c| !c.partial_or_missing_caps)
+        .ok_or_else(|| {
+            Error::Failure(timeout.map_or_else(
+                || {
+                    format!(
+                        "Monitor capabilities on {} could not be verified",
+                        target.display_label()
+                    )
+                },
+                |err| err.to_string(),
+            ))
+        })
     }
 
     fn open_monitor_for(
@@ -1272,10 +1293,10 @@ impl DisplayClient {
                 let bus = cli.bus;
                 let mut mon = MccsMonitor::new(AnyTransport::Cli(cli));
                 let op = mon.brightness_opcode();
-                if mon.get_vcp(op).is_ok() {
-                    Ok((mon, bus))
-                } else {
-                    Err(Error::Failure(first_err.to_string()))
+                match mon.get_vcp(op) {
+                    Ok(_) => Ok((mon, bus)),
+                    Err(err @ DdcError::ToolTimeout(_)) => Err(Error::Failure(err.to_string())),
+                    Err(_) => Err(Error::Failure(first_err.to_string())),
                 }
             }
             Err(err) => Err(Error::Failure(err.to_string())),

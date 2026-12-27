@@ -1,7 +1,9 @@
 use std::process::Command;
 
-use ddcci_linux::{drm_edid_for_connector, MonitorHint};
+use ddcci_linux::{command::run_bounded, drm_edid_for_connector, MonitorHint};
 use zbus::{Error, Result};
+
+use super::tool::{run_change, selects_backend, COMPOSITOR_TIMEOUT};
 
 use super::topology::{
     compute_refresh_tiers, format_display_name, is_builtin_connector_name, DisplayApplyStatus,
@@ -15,10 +17,10 @@ impl XrandrBackend {
     pub fn is_available() -> bool {
         std::env::var_os("DISPLAY").is_some()
             && std::env::var_os("WAYLAND_DISPLAY").is_none()
-            && Command::new("xrandr")
-                .arg("--query")
-                .output()
-                .is_ok_and(|o| o.status.success())
+            && selects_backend(run_bounded(
+                Command::new("xrandr").arg("--query"),
+                COMPOSITOR_TIMEOUT,
+            ))
     }
 }
 
@@ -28,9 +30,7 @@ impl TopologyBackend for XrandrBackend {
     }
 
     fn snapshot(&self) -> Result<TopologySnapshot> {
-        let out = Command::new("xrandr")
-            .arg("--query")
-            .output()
+        let out = run_bounded(Command::new("xrandr").arg("--query"), COMPOSITOR_TIMEOUT)
             .map_err(|e| Error::Failure(format!("Failed to run xrandr: {e}")))?;
         if !out.status.success() {
             return Err(Error::Failure("xrandr --query failed".into()));
@@ -106,10 +106,11 @@ impl TopologyBackend for XrandrBackend {
             Orientation::Rotate180 => "inverted",
             Orientation::Rotate270 => "right",
         };
-        let status = Command::new("xrandr")
-            .args(["--output", &target.connector, "--rotate", rot])
-            .status()
-            .map_err(|e| Error::Failure(e.to_string()))?;
+        let status = run_change(
+            Command::new("xrandr").args(["--output", &target.connector, "--rotate", rot]),
+            COMPOSITOR_TIMEOUT,
+            |e| e.to_string(),
+        )?;
         if !status.success() {
             return Err(Error::Failure("xrandr rotation failed".into()));
         }
@@ -154,17 +155,18 @@ impl XrandrBackend {
         mode: &TopologyMode,
     ) -> Result<DisplayApplyStatus> {
         let res = format!("{}x{}", mode.width, mode.height);
-        let status = Command::new("xrandr")
-            .args([
+        let status = run_change(
+            Command::new("xrandr").args([
                 "--output",
                 connector,
                 "--mode",
                 &res,
                 "--rate",
                 &format!("{:.2}", mode.refresh_hz),
-            ])
-            .status()
-            .map_err(|e| Error::Failure(e.to_string()))?;
+            ]),
+            COMPOSITOR_TIMEOUT,
+            |e| e.to_string(),
+        )?;
         if !status.success() {
             return Err(Error::Failure("xrandr failed to set refresh rate".into()));
         }
