@@ -1172,35 +1172,10 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
     });
 }
 
-fn amd_igpu_present() -> bool {
-    let Ok(entries) = fs::read_dir("/sys/class/drm") else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        let Some(name) = entry.file_name().into_string().ok() else {
-            return false;
-        };
-        if !name.starts_with("card") || name.contains('-') {
-            return false;
-        }
-        fs::read_to_string(entry.path().join("device/vendor"))
-            .is_ok_and(|vendor| vendor.trim() == "0x1002")
-    })
-}
-
+/// Draws on the CPU. In the demo on an FA507NU, loading the graphics driver took the window from
+/// about 26 MB to 110 MB and made it start more slowly.
 fn configure_renderer() {
-    if std::env::var_os("SLINT_BACKEND").is_some() {
-        return;
-    }
-    let mesa_egl = "/usr/share/glvnd/egl_vendor.d/50_mesa.json";
-    if amd_igpu_present() && std::path::Path::new(mesa_egl).exists() {
-        if std::env::var_os("__EGL_VENDOR_LIBRARY_FILENAMES").is_none() {
-            std::env::set_var("__EGL_VENDOR_LIBRARY_FILENAMES", mesa_egl);
-        }
-        std::env::set_var("SLINT_BACKEND", "winit");
-    } else {
-        std::env::set_var("SLINT_BACKEND", "winit-software");
-    }
+    std::env::set_var("SLINT_BACKEND", "winit-software");
 }
 
 fn configure_startup_activation() -> Result<(), slint::PlatformError> {

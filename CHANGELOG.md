@@ -7,6 +7,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Changed
+- The window is drawn on the CPU instead of loading the graphics driver, and release builds are optimized for size. In the demo on an FA507NU, memory went from about 118 MB to 30 MB, and the program file from 37 MB to 22 MB.
+- The `.deb` recommends `libxkbcommon-x11-0`. Without it, Zervelith cannot start on an X11 desktop.
 - CPU power limits are reported as accepted by `asusd` until measured power confirms them. The Cooling tab now shows whether a limit is confirmed, not being followed, or cannot be measured.
 - Package power is readable without root on AMD APUs.
 - Fan presets are no longer described as calibrated. None has a recorded test on any board yet, so the Cooling tab shows "Not tested on this model" and applying one needs a confirmation.
