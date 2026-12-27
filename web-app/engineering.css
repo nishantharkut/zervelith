@@ -1,0 +1,519 @@
+/* Interactive diagrams on the How it works page */
+.engine-lab {
+  background: #17191a;
+  color: #f1f2ec;
+  border-radius: 16px;
+  overflow: hidden;
+  box-shadow: 0 18px 46px #24241c1c;
+  border: 1px solid #17191a;
+}
+
+.lab-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 8px 20px;
+  border-bottom: 1px solid #363b3e;
+  overflow-x: auto;
+}
+
+.lab-tabs button {
+  background: transparent;
+  color: #b4bbbe;
+  padding: 11px 17px;
+  font-weight: 550;
+  font-size: 16px;
+  white-space: nowrap;
+  border-radius: 7px;
+  transition: background .2s, color .2s;
+}
+
+.lab-tabs button[aria-selected="true"] {
+  background: #363b3e;
+  color: #fff;
+  box-shadow: inset 0 -2px var(--ember-glow);
+}
+
+.lab-tabs button:hover {
+  color: #fff;
+  background: #2c3032;
+}
+
+.lab-panel {
+  display: grid;
+  grid-template-columns: 1.45fr 1fr;
+  align-items: center;
+  min-height: 365px;
+}
+
+.lab-diagram {
+  padding: 24px 16px 24px 24px;
+  min-width: 0;
+  overflow: hidden;
+  background-color: #1f2224;
+  background-image:
+    linear-gradient(#ffffff07 1px, transparent 1px),
+    linear-gradient(90deg, #ffffff07 1px, transparent 1px);
+  background-size: 28px 28px;
+  align-self: stretch;
+  display: flex;
+  align-items: center;
+  border-right: 1px solid #363b3e;
+}
+
+.lab-diagram svg {
+  width: 100%;
+  height: auto;
+  overflow: visible;
+}
+
+.lab-diagram .node rect {
+  fill: #2c3032;
+  stroke: #70787c;
+  stroke-width: 1.2;
+  transition: stroke .25s, fill .25s;
+}
+
+.lab-diagram .node.verification rect {
+  stroke: var(--ember-glow);
+  fill: #3b2a22;
+}
+
+.lab-diagram text {
+  font-family: inherit;
+  font-size: 16px;
+  font-weight: 600;
+  text-anchor: middle;
+  fill: #f2f2ea;
+}
+
+.lab-diagram .small {
+  font-size: 13px;
+  font-weight: 400;
+  fill: #b9c0c3;
+}
+
+.diagram-line {
+  fill: none;
+  stroke: #8c9587;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: opacity .25s, stroke .25s;
+}
+
+.lab-diagram .monitor-glass {
+  fill: #b85b39 !important;
+  stroke: #e5a48b !important;
+  transition: fill .25s;
+}
+
+.lab-diagram .diagram-result {
+  fill: #a9d5a8;
+  font-size: 17px;
+  font-weight: 600;
+}
+
+.lab-diagram .data-flow {
+  fill: none;
+  stroke: #ff8d62;
+  stroke-width: 3;
+  stroke-linecap: round;
+  stroke-dasharray: 10 100;
+  opacity: 0;
+}
+
+.flow-result,
+.mobile-flow > i:nth-of-type(2) {
+  --flow-delay: .55s;
+}
+
+.queue-node rect:nth-of-type(2),
+.mobile-events span:nth-child(2) {
+  --request-delay: .12s;
+}
+
+.queue-node rect:nth-of-type(3),
+.mobile-events span:nth-child(3) {
+  --request-delay: .24s;
+}
+
+.queue-node rect:nth-of-type(4),
+.mobile-events span:nth-child(4) {
+  --request-delay: .36s;
+}
+
+.queue-diagram .flow-request,
+.queue-diagram .mobile-flow > i:first-of-type {
+  --flow-delay: .42s;
+}
+
+.queue-diagram .flow-result,
+.queue-diagram .mobile-flow > i:nth-of-type(2) {
+  --flow-delay: .95s;
+}
+
+/* Lab state animations (continuous loops while panel is active) */
+.lab-panel.play .data-flow {
+  animation: diagram-loop 2.8s linear var(--flow-delay, 0s) infinite;
+}
+
+.lab-panel.play .queue-node rect {
+  animation: queue-pulse 2.8s var(--ease) var(--request-delay, 0s) infinite;
+}
+
+.lab-panel.play .queue-output rect {
+  animation: queue-output 2.8s var(--ease) infinite;
+}
+
+.lab-panel.blocked .result-line {
+  stroke-dasharray: 5 5;
+  opacity: .45;
+}
+
+.lab-panel.blocked .flow-request {
+  animation: diagram-loop 2.4s linear infinite;
+}
+
+.lab-panel.blocked #target-block {
+  animation: block-pulse 2.4s ease-in-out infinite;
+}
+
+.lab-panel.blocked .flow-result {
+  animation: none;
+  opacity: 0;
+}
+
+.lab-panel.blocked .monitor-glass {
+  fill: #6d655b !important;
+}
+
+.lab-panel.blocked #target-result {
+  fill: #ffad96;
+}
+
+.gpu-diagram .data-flow {
+  stroke: #b8d4a8;
+}
+
+.gpu-diagram .gpu-query-line {
+  stroke-dasharray: 5 5;
+  opacity: .42;
+}
+
+.gpu-diagram .gpu-active-flow {
+  display: none;
+}
+
+.lab-panel.gpu-active .gpu-query-line {
+  stroke-dasharray: none;
+  opacity: 1;
+  stroke: #a9d5a8;
+}
+
+.lab-panel.gpu-active .gpu-sensor-node rect {
+  stroke: #a9d5a8;
+  fill: #2d382c;
+}
+
+.lab-panel.gpu-active .gpu-active-flow {
+  display: block;
+}
+
+.lab-copy {
+  padding: 30px 32px;
+}
+
+.lab-copy h2 {
+  font-size: 30px;
+  line-height: 1.12;
+  letter-spacing: -.045em;
+  margin: 0 0 13px;
+  font-weight: 600;
+}
+
+.lab-copy p {
+  color: #b4bbbe;
+  font-size: 17px;
+  line-height: 1.55;
+}
+
+.lab-action {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 14px;
+  min-height: 48px;
+  background: #eef0f0;
+  color: #17191a;
+  border-radius: 7px;
+  font-size: 15px;
+  font-weight: 600;
+  padding: 10px 15px;
+  margin-top: 22px;
+  transition: background .18s, transform .18s;
+}
+
+.lab-action:hover {
+  background: #ffb39a;
+  transform: translateY(-2px);
+}
+
+.lab-action:active {
+  transform: translateY(1px);
+}
+
+.lab-action span {
+  font-size: 20px;
+}
+
+.lab-copy .lab-status {
+  font-size: 14px;
+  margin-top: 14px;
+  padding: 8px 12px;
+  border-radius: 7px;
+  background: rgba(169, 213, 168, .1);
+  border: 1px solid rgba(169, 213, 168, .25);
+  color: #c7dfbd;
+}
+
+.lab-panel.blocked .lab-copy .lab-status,
+.lab-panel.fan-invalid .lab-copy .lab-status {
+  background: rgba(255, 135, 93, .12);
+  border-color: rgba(255, 135, 93, .35);
+  color: #ffad96;
+}
+
+.lab-copy > a {
+  display: inline-block;
+  margin-top: 14px;
+  color: #ffac90;
+  font-size: 15px;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+
+@keyframes diagram-loop {
+  0% { stroke-dashoffset: 10; opacity: 0; }
+  10% { opacity: 1; }
+  48% { stroke-dashoffset: -100; opacity: 1; }
+  55%, 100% { stroke-dashoffset: -100; opacity: 0; }
+}
+
+@keyframes block-pulse {
+  0%, 35%, 100% { opacity: .78; }
+  48%, 62% { opacity: 1; }
+}
+
+@keyframes queue-pulse {
+  0%, 14%, 100% { stroke: #70787c; fill: #2c3032; }
+  5% { stroke: var(--ember-glow); fill: #57382b; }
+}
+
+@keyframes queue-output {
+  0%, 42%, 100% { fill: #2c3032; stroke: #70787c; }
+  55%, 78% { fill: #2d382c; stroke: #a9d5a8; }
+}
+
+#fan-point-glow {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: glow-pulse 2.4s ease-in-out infinite;
+}
+
+@keyframes glow-pulse {
+  0%, 100% { opacity: .18; transform: scale(.9); }
+  50% { opacity: .42; transform: scale(1.22); }
+}
+
+.mobile-flow {
+  display: none;
+}
+
+/* Fan chart */
+.fan-chart {
+  width: 100%;
+  min-width: 0;
+}
+
+.fan-chart svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: visible;
+}
+
+.fan-diagram .chart-axis text {
+  font-size: 13px;
+  text-anchor: end;
+  fill: #b9c1b3;
+  font-weight: 400;
+}
+
+.fan-diagram .chart-x text,
+.fan-diagram .chart-threshold {
+  font-size: 13px;
+  fill: #c6cec0;
+  font-weight: 500;
+}
+
+.fan-chart-label {
+  color: #c4cbbd;
+  font-size: 15px;
+  text-align: center;
+  margin: 8px 0 0;
+}
+
+.fan-input {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 10px;
+  margin-top: 22px;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.fan-input output {
+  font-variant-numeric: tabular-nums;
+  color: #ffac90;
+}
+
+.lab-panel.fan-invalid #fan-line {
+  stroke: #eab09a;
+  stroke-dasharray: 7 5;
+}
+
+.lab-panel.fan-invalid #fan-point-glow {
+  opacity: 0;
+}
+
+
+@media (max-width: 1050px) {
+  .lab-copy {
+    padding: 26px 24px;
+  }
+}
+
+@media (max-width: 760px) {
+  .lab-tabs {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px;
+    padding: 6px 8px;
+  }
+
+  .lab-tabs button {
+    font-size: 14px;
+    padding: 10px 8px;
+    white-space: normal;
+  }
+
+  .lab-panel {
+    grid-template-columns: 1fr;
+    min-height: 0;
+  }
+
+  .lab-diagram {
+    padding: 18px;
+    border-right: 0;
+    border-bottom: 1px solid #363b3e;
+    justify-content: center;
+  }
+
+  .lab-diagram > svg {
+    display: none;
+  }
+
+  .mobile-flow {
+    width: 100%;
+    display: grid;
+    justify-items: stretch;
+    gap: 0;
+    color: #f0f0e8;
+    text-align: center;
+    font-size: 16px;
+  }
+
+  .mobile-flow > div {
+    padding: 11px 8px;
+    background: #2c3032;
+    border: 1px solid #687463;
+    border-radius: 7px;
+    font-weight: 550;
+  }
+
+  .mobile-flow > .mobile-verification {
+    background: #3b2a22;
+    border-color: var(--ember-glow);
+  }
+
+  .mobile-flow > i {
+    height: 24px;
+    width: 1px;
+    background: #a6aea0;
+    justify-self: center;
+    position: relative;
+    overflow: hidden;
+  }
+
+  .mobile-flow > i::before {
+    content: "";
+    position: absolute;
+    width: 1px;
+    height: 10px;
+    background: var(--ember-glow);
+    top: -10px;
+  }
+
+  .lab-panel.play .mobile-flow > i::before {
+    animation: mobile-run 2.8s linear var(--flow-delay, 0s) infinite;
+  }
+
+  .lab-panel.blocked .mobile-flow > i:nth-of-type(2)::before,
+  .lab-panel:not(.gpu-active) .gpu-diagram .mobile-flow > i:nth-of-type(2)::before {
+    display: none;
+  }
+
+  .mobile-flow > strong {
+    color: #b7d5af;
+    font-size: 15px;
+    margin-top: 13px;
+    font-weight: 600;
+  }
+
+  .lab-panel.blocked .mobile-flow > strong {
+    color: #ffad96;
+  }
+
+  .mobile-flow .mobile-events {
+    display: flex;
+    justify-content: space-around;
+    gap: 4px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .mobile-events span {
+    padding: 4px 6px;
+  }
+
+  .lab-panel.play .mobile-events span {
+    animation: mobile-highlight 2.8s var(--request-delay, 0s) infinite;
+  }
+
+  .fan-diagram {
+    padding: 14px 12px 20px;
+  }
+
+  .fan-diagram .chart-axis text {
+    font-size: 17px;
+  }
+
+  .fan-diagram .chart-x text,
+  .fan-diagram .chart-threshold {
+    font-size: 20px;
+  }
+
+  .lab-copy {
+    padding: 22px 18px;
+  }
+}

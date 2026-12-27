@@ -1,18 +1,26 @@
 # Zervelith website
 
-Static single-page site, no runtime dependencies or build step. Serve this directory with a static web server, or use the existing GitHub Pages workflow that uploads `./web-app`.
+Static site with no runtime dependencies or build step.
+
+- `index.html`, `script.js`: the main page, with the screenshot tabs, brightness simulation and install commands.
+- `engineering.html`, `engineering.js`, `engineering.css`: "How it works", with the interactive diagrams.
+- `style.css`, `common.js`: shared by both pages.
+- `assets/fonts/`: the Latin subset of Ubuntu Sans as served by Google Fonts, under the Ubuntu Font Licence in the same folder.
 
 ## Publishing
-Deployed automatically to GitHub Pages via [`.github/workflows/pages.yml`](../.github/workflows/pages.yml) whenever `web-app/**` changes on `main`. All page asset URLs are relative and work at a project subpath or custom domain, while social OpenGraph metadata targets `https://nishantharkut.github.io/zervelith/`.
+[`.github/workflows/pages.yml`](../.github/workflows/pages.yml) deploys this folder to GitHub Pages whenever `web-app/**` changes on `main`. Asset URLs are relative. Canonical and social preview URLs point to `https://nishantharkut.github.io/zervelith/`.
 
-## Interactions
-- Real application screenshot gallery, full-screen viewer and keyboard navigation.
-- Browser-only linked brightness and hardware floor calibration simulation.
-- Engineering illustrations for monitor identity revalidation, pending hardware queue coalescing, GPU runtime-state checking and a single fan duty validation condition.
-- Searchable feature directory, compatibility details and installation tabs.
-- CSS and SVG animations with reduced-motion support; diagrams have phone-friendly vertical variants.
+## When you publish a release
+Update these in `index.html` and `script.js`:
+- the version number, the download page link and the package file pattern;
+- the "Known problem in 0.3.0" notice, which can go once the Responsive preset fix is released;
+- the Arch note, once `packaging/aur` builds from the new release tag.
 
-The simulated controls do not access hardware. The fan chart illustrates a single condition, not a safe or recommended curve. No comparative benchmarks or universal hardware support are claimed. Application screenshots come from the repository.
+## Animations
+Every loop shows something the app does. Elements marked `data-live` animate only while on screen, "Pause animations" stops them all and is remembered, and the system reduced-motion setting turns them off. Prefer `transform` and `opacity`, so the page stays light on laptops.
+
+## Accuracy
+The bytes in the Rust section must match `build_set_vcp_packet` in `crates/ddcci-linux/src/transport.rs`, and the example must use that crate's real API. The simulations never access hardware, and the fan chart shows one check, not a recommended curve. Describe only what the released version does. Screenshots come from the repository.
 
 ## Local development
-`python3 -m http.server 8000` from this directory, then visit `http://localhost:8000`.
+Run `python3 -m http.server 8000` in this directory, then open `http://localhost:8000`.
