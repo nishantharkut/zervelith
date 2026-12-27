@@ -194,20 +194,15 @@ fn submit(app: &AppWindow, queue: &HardwareQueue, action: Action) {
             if app.get_busy() && !other.is_coalescable() {
                 return;
             }
-            let is_fan_action = matches!(
-                other,
-                Action::FanPreset(_, _)
-                    | Action::NamedFanPreset(_, _)
-                    | Action::RestoreSavedUserCurves(_)
-                    | Action::ApplyFanCurves { .. }
-                    | Action::ResetFanCurves(_)
-            );
+            let is_fan_action = other.changes_fans();
             let label = other.label();
+            if is_fan_action {
+                queue.fan_change_started();
+            }
             match queue.enqueue_action(other) {
                 Ok(()) => {
                     app.set_busy(true);
                     if is_fan_action {
-                        queue.set_fans_applying(true);
                         app.set_fan_sync_state("Applying".into());
                         app.set_fan_sync_is_error(false);
                     }
@@ -218,6 +213,9 @@ fn submit(app: &AppWindow, queue: &HardwareQueue, action: Action) {
                     }
                 }
                 Err(error) => {
+                    if is_fan_action {
+                        queue.fan_change_finished();
+                    }
                     app.set_status_error(true);
                     app.set_action_outcome_state("rejected".into());
                     app.set_status(format!("Hardware worker unavailable: {error}").into());
@@ -286,6 +284,42 @@ fn update_theme_preference(
     }
 }
 
+/// Returns to automatic cooling. While custom power limits are on, this also removes them, so the
+/// first request only opens a confirmation.
+fn request_automatic_cooling(app: &AppWindow, queue: &HardwareQueue) {
+    let Ok(profile) = u32::try_from(app.get_profile_id()) else {
+        return;
+    };
+    if !app.get_fan_limit_edit_available() {
+        submit(app, queue, Action::FanPreset(profile, false));
+        return;
+    }
+    let now = Instant::now();
+    let confirmed = {
+        let mut gate = queue.preset_gate();
+        let confirmed = gate.request_automatic_without_limits(profile, now);
+        gate.push_to_ui(app, now);
+        confirmed
+    };
+    if confirmed {
+        submit(app, queue, Action::AutomaticWithoutLimits(profile));
+    } else {
+        expire_confirmation(app, queue);
+    }
+}
+
+/// Takes the warning down when it expires. A newer one has not expired and stays.
+fn expire_confirmation(app: &AppWindow, queue: &HardwareQueue) {
+    let ui = app.as_weak();
+    let sender = queue.clone();
+    let expired = preset_gate::CONFIRM_WINDOW + Duration::from_millis(100);
+    slint::Timer::single_shot(expired, move || {
+        if let Some(app) = ui.upgrade() {
+            sender.preset_gate().push_to_ui(&app, Instant::now());
+        }
+    });
+}
+
 fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
     let ui = app.as_weak();
     let sender = queue.clone();
@@ -304,8 +338,12 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
         let Some(app) = ui.upgrade() else { return };
         let action = match kind {
             TuningAction::Profile => Action::Profile(value as u32),
+            TuningAction::Fan if value == 0 => {
+                request_automatic_cooling(&app, &sender);
+                return;
+            }
             TuningAction::Fan if app.get_profile_id() >= 0 => {
-                Action::FanPreset(app.get_profile_id() as u32, value != 0)
+                Action::FanPreset(app.get_profile_id() as u32, true)
             }
             TuningAction::Gpu => Action::GpuMode(value),
             TuningAction::CancelGpu => Action::CancelGpu,
@@ -432,6 +470,29 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
                 Err(error) => {
                     report_display_setting_save_failure(&app, "automatic refresh", &error);
                 }
+            }
+        }
+    });
+    let ui = app.as_weak();
+    let sender = queue.clone();
+    app.on_edit_fans_with_power_limits_toggled(move |enabled| {
+        if let Some(app) = ui.upgrade() {
+            match sender.update_settings(|s| s.edit_fans_with_power_limits = enabled) {
+                Ok(()) => {
+                    app.set_edit_fans_with_power_limits_enabled(enabled);
+                    sender.fan_editor_set_limit_edit(&app, enabled);
+                    app.set_desktop_settings_status(
+                        if enabled {
+                            "Editing fans with power limits on is enabled"
+                        } else {
+                            "Editing fans with power limits on is disabled"
+                        }
+                        .into(),
+                    );
+                }
+                Err(error) => app.set_desktop_settings_status(
+                    format!("Could not save the fan editing setting: {error}").into(),
+                ),
             }
         }
     });
@@ -634,9 +695,7 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
     let sender = queue.clone();
     app.on_fan_editor_bios_automatic_clicked(move || {
         if let Some(app) = ui.upgrade() {
-            if let Ok(profile) = u32::try_from(app.get_profile_id()) {
-                submit(&app, &sender, Action::FanPreset(profile, false));
-            }
+            request_automatic_cooling(&app, &sender);
         }
     });
     let ui = app.as_weak();
@@ -679,17 +738,9 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
             };
             if confirmed {
                 submit(&app, &sender, Action::NamedFanPreset(profile, preset));
-                return;
+            } else {
+                expire_confirmation(&app, &sender);
             }
-            // Take the warning down when it expires. A newer one has not expired and stays.
-            let ui = app.as_weak();
-            let sender = sender.clone();
-            let expired = preset_gate::CONFIRM_WINDOW + Duration::from_millis(100);
-            slint::Timer::single_shot(expired, move || {
-                if let Some(app) = ui.upgrade() {
-                    sender.preset_gate().push_to_ui(&app, Instant::now());
-                }
-            });
         }
     });
     let ui = app.as_weak();
@@ -698,6 +749,22 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
         if let Some(app) = ui.upgrade() {
             if let Ok(profile) = u32::try_from(app.get_profile_id()) {
                 submit(&app, &sender, Action::RestoreSavedUserCurves(profile));
+            }
+        }
+    });
+    let ui = app.as_weak();
+    let sender = queue.clone();
+    app.on_fan_repair_requested(move |restore_curve| {
+        if let Some(app) = ui.upgrade() {
+            if let Ok(profile) = u32::try_from(app.get_profile_id()) {
+                submit(
+                    &app,
+                    &sender,
+                    Action::RepairCooling {
+                        profile,
+                        restore_curve,
+                    },
+                );
             }
         }
     });
@@ -1458,6 +1525,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     app.set_auto_refresh_enabled(settings.auto_refresh);
     app.set_background_monitoring_enabled(settings.background_monitoring);
+    app.set_edit_fans_with_power_limits_enabled(settings.edit_fans_with_power_limits);
     app.set_linked_brightness(settings.linked_brightness);
     apply_theme_preference(&app, settings.theme);
     let queue = if demo_mode {
@@ -2121,6 +2189,69 @@ mod tests {
         let (actions, _) = queue.drain_test_state();
         assert_eq!(actions.len(), 1);
         assert!(matches!(actions[0], Action::RestoreSavedUserCurves(0)));
+
+        for restore in [false, true] {
+            app.set_busy(false);
+            app.invoke_fan_repair_requested(restore);
+            let (actions, _) = queue.drain_test_state();
+            assert!(matches!(
+                actions.as_slice(),
+                [Action::RepairCooling { profile: 0, restore_curve }] if *restore_curve == restore
+            ));
+        }
+    }
+
+    #[test]
+    fn automatic_cooling_with_power_limits_needs_the_setting_and_a_confirmation() {
+        use zervelith_core::dbus::asus_client::FanCurveProfile;
+
+        i_slint_backend_testing::init_no_event_loop();
+        let app = AppWindow::new().unwrap();
+        // Demo mode keeps the setting in memory.
+        let queue = HardwareQueue::new_demo(controls::AppSettings::default());
+        wire_controls(&app, &queue);
+        app.set_profile_id(0);
+        app.set_ppt_enabled(true);
+        let pair = ["CPU", "GPU"].map(|name| FanCurveProfile {
+            fan_name: name.into(),
+            temp: [40, 48, 56, 64, 72, 80, 88, 96],
+            pwm: [10, 22, 40, 65, 95, 224, 255, 255],
+            enabled: true,
+        });
+        queue
+            .fan_editor
+            .lock()
+            .unwrap()
+            .set_asusd_version(Some("6.5.0".into()));
+        queue.seed_fan_editor_for_test(&app, Some(0), Some(true), Some(&pair), true, true, true);
+
+        // Off by default: nothing is unlocked, and the request goes out unconfirmed as before for
+        // the worker to refuse.
+        assert!(!app.get_edit_fans_with_power_limits_enabled());
+        assert!(!app.get_fan_limit_edit_available());
+        app.invoke_fan_editor_bios_automatic_clicked();
+        assert!(matches!(
+            queue.drain_test_state().0.as_slice(),
+            [Action::FanPreset(0, false)]
+        ));
+
+        app.set_busy(false);
+        app.invoke_edit_fans_with_power_limits_toggled(true);
+        assert!(queue.settings_snapshot().edit_fans_with_power_limits);
+        assert!(app.get_fan_limit_edit_available());
+        app.invoke_fan_editor_bios_automatic_clicked();
+        assert!(app.get_fan_automatic_armed());
+        assert_eq!(app.get_fan_preset_armed().as_str(), "");
+        assert!(queue.drain_test_state().0.is_empty());
+        app.invoke_tuning_requested(TuningAction::Fan, 0);
+        assert!(!app.get_fan_automatic_armed());
+        assert!(matches!(
+            queue.drain_test_state().0.as_slice(),
+            [Action::AutomaticWithoutLimits(0)]
+        ));
+
+        app.invoke_edit_fans_with_power_limits_toggled(false);
+        assert!(!app.get_fan_limit_edit_available());
     }
 
     #[test]

@@ -27,6 +27,8 @@ use zervelith_core::{
 
 use crate::{controls, fan_editor::FanEditorModel, preset_gate::PresetGate, AppWindow};
 
+/// Part of the error for an edit that was undone, see `edit_fan_curves_keeping_limits`.
+const CURVES_RESTORED: &str = "The previous curves were restored and read back";
 const MAX_QUEUED_ACTIONS: usize = 16;
 type FanBaseline = Option<(u32, Vec<FanCurveProfile>)>;
 type LinkedBrightnessResult = (
@@ -57,6 +59,7 @@ impl RefreshKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActionOutcome {
     Done,
+    Completed(String),
     Profile(Profile),
     Brightness(i32),
     BuiltinBrightness(i32),
@@ -72,6 +75,8 @@ pub enum OutcomeState {
     Accepted,
     PartiallyApplied,
     RejectedBeforeWrite,
+    /// The change failed and the previous values were restored and read back.
+    Restored,
     OutcomeUnknown,
     PendingConfirmation,
 }
@@ -83,6 +88,7 @@ impl OutcomeState {
             Self::Accepted => "accepted",
             Self::PartiallyApplied => "partial",
             Self::RejectedBeforeWrite => "rejected",
+            Self::Restored => "restored",
             Self::OutcomeUnknown => "unknown",
             Self::PendingConfirmation => "pending",
         }
@@ -253,6 +259,8 @@ pub(crate) struct ThermalRuntimeContext {
     pub(crate) recovery_required: bool,
     pub(crate) last_verification_failed: bool,
     pub(crate) applying_fans: bool,
+    /// Shown again if a fan change ends without a reading of its own.
+    state_before_applying: FanVerificationState,
     pub(crate) spl_watts: Option<i32>,
     pub(crate) sppt_watts: Option<i32>,
     pub(crate) fppt_watts: Option<i32>,
@@ -282,6 +290,7 @@ impl Default for ThermalRuntimeContext {
             recovery_required: false,
             last_verification_failed: false,
             applying_fans: false,
+            state_before_applying: FanVerificationState::Automatic,
             spl_watts: None,
             sppt_watts: None,
             fppt_watts: None,
@@ -850,6 +859,12 @@ impl HardwareQueue {
         editor.push_to_ui(app, Instant::now());
     }
 
+    pub fn fan_editor_set_limit_edit(&self, app: &AppWindow, enabled: bool) {
+        let mut editor = self.fan_editor.lock().unwrap_or_else(|e| e.into_inner());
+        editor.set_limit_edit(enabled);
+        editor.push_to_ui(app, Instant::now());
+    }
+
     pub fn fan_editor_build_apply_action(&self, app: &AppWindow) -> Result<Action, String> {
         let Ok(profile) = u32::try_from(app.get_profile_id()) else {
             return Err(
@@ -892,12 +907,24 @@ impl HardwareQueue {
         }
     }
 
-    pub(crate) fn set_fans_applying(&self, applying: bool) {
-        if let Ok(mut ctx) = self.thermal_ctx.lock() {
-            ctx.applying_fans = applying;
-            if applying {
-                ctx.fan_state = FanVerificationState::Applying;
-            }
+    /// Call before queueing a fan change, so the worker cannot finish it first.
+    pub(crate) fn fan_change_started(&self) {
+        let mut ctx = self.thermal_ctx.lock().unwrap_or_else(|e| e.into_inner());
+        if !ctx.applying_fans {
+            ctx.applying_fans = true;
+            ctx.state_before_applying = ctx.fan_state;
+            ctx.fan_state = FanVerificationState::Applying;
+        }
+    }
+
+    /// Clears "Applying" if the change ended without `log_fan_operation`, for example because
+    /// `asusd` could not be reached.
+    pub(crate) fn fan_change_finished(&self) {
+        let mut ctx = self.thermal_ctx.lock().unwrap_or_else(|e| e.into_inner());
+        if ctx.applying_fans {
+            ctx.applying_fans = false;
+            ctx.fan_state = ctx.state_before_applying;
+            ctx.requested_fan_mode = ctx.fan_state.label().into();
         }
     }
 
@@ -952,7 +979,11 @@ impl HardwareQueue {
         let recovery_attempted = err.is_some();
         let recovery_reason = err.map(str::to_string);
         let recovery_required = err.is_some_and(|msg| msg.contains("unknown"));
-        let verification_failed = err.is_some() && !recovery_required;
+        // Refused before any write, or undone and read back: the readings below are the state.
+        let state_is_known = err.is_some_and(|msg| {
+            msg.contains("nothing was changed") || msg.contains(CURVES_RESTORED)
+        });
+        let verification_failed = err.is_some() && !recovery_required && !state_is_known;
 
         let mut ctx = self.thermal_ctx.lock().unwrap_or_else(|e| e.into_inner());
         ctx.applying_fans = false;
@@ -1008,7 +1039,7 @@ impl HardwareQueue {
 
     /// Discards power evidence before a write that can change which limits are in force.
     fn power_limit_write_started(&self, action: &Action) {
-        if action.sets_cpu_power_limit() || action.changes_profile() {
+        if action.affects_power_limits() {
             let mut ctx = self.thermal_ctx.lock().unwrap_or_else(|e| e.into_inner());
             ctx.power_limit_pending = action.sets_cpu_power_limit();
             ctx.power_limit_epoch += 1;
@@ -1017,13 +1048,16 @@ impl HardwareQueue {
 
     /// Records the values `asusd` accepted and restarts evidence collection after the write.
     fn power_limit_write_finished(&self, action: &Action, accepted: bool) {
-        if action.sets_cpu_power_limit() || action.changes_profile() {
+        if action.affects_power_limits() {
             let mut ctx = self.thermal_ctx.lock().unwrap_or_else(|e| e.into_inner());
             ctx.power_limit_pending = false;
             ctx.power_limit_epoch += 1;
             if accepted {
                 match action {
                     Action::CpuTuning { enabled, .. } => ctx.ppt_enabled = *enabled,
+                    Action::RepairCooling { .. } | Action::AutomaticWithoutLimits(_) => {
+                        ctx.ppt_enabled = false;
+                    }
                     Action::CpuLimit { watts, .. } => ctx.spl_watts = Some(*watts),
                     Action::SpptLimit { watts, .. } => ctx.sppt_watts = Some(*watts),
                     Action::FpptLimit { watts, .. } => ctx.fppt_watts = Some(*watts),
@@ -1623,6 +1657,12 @@ pub enum Action {
     FanPreset(u32, bool),
     NamedFanPreset(u32, FanPresetKind),
     RestoreSavedUserCurves(u32),
+    RepairCooling {
+        profile: u32,
+        restore_curve: bool,
+    },
+    /// Automatic cooling while custom power limits are on, which removes them.
+    AutomaticWithoutLimits(u32),
     ApplyFanCurves {
         profile: u32,
         baseline: Vec<FanCurveProfile>,
@@ -1765,6 +1805,8 @@ impl Action {
             Self::FanPreset(_, _)
             | Self::NamedFanPreset(_, _)
             | Self::RestoreSavedUserCurves(_)
+            | Self::RepairCooling { .. }
+            | Self::AutomaticWithoutLimits(_)
             | Self::ApplyFanCurves { .. }
             | Self::ResetFanCurves(_) => {
                 unreachable!("handled directly by hardware worker")
@@ -1825,8 +1867,30 @@ impl Action {
         )
     }
 
-    fn changes_profile(&self) -> bool {
-        matches!(self, Self::Profile(_) | Self::CycleProfile)
+    pub(crate) fn changes_fans(&self) -> bool {
+        matches!(
+            self,
+            Self::FanPreset(_, _)
+                | Self::NamedFanPreset(_, _)
+                | Self::RestoreSavedUserCurves(_)
+                | Self::RepairCooling { .. }
+                | Self::AutomaticWithoutLimits(_)
+                | Self::ApplyFanCurves { .. }
+                | Self::ResetFanCurves(_)
+        )
+    }
+
+    /// Whether the firmware may follow other power limits once this action has run.
+    fn affects_power_limits(&self) -> bool {
+        self.sets_cpu_power_limit()
+            || matches!(
+                self,
+                Self::Profile(_)
+                    | Self::CycleProfile
+                    | Self::RepairCooling { .. }
+                    | Self::AutomaticWithoutLimits(_)
+                    | Self::ApplyFanCurves { .. }
+            )
     }
 
     fn target(&self) -> ActionTarget {
@@ -1835,6 +1899,8 @@ impl Action {
             Self::FanPreset(p, _)
             | Self::NamedFanPreset(p, _)
             | Self::RestoreSavedUserCurves(p)
+            | Self::RepairCooling { profile: p, .. }
+            | Self::AutomaticWithoutLimits(p)
             | Self::ApplyFanCurves { profile: p, .. }
             | Self::ResetFanCurves(p) => ActionTarget::Profile(*p),
             Self::StepLaptopBrightness(_)
@@ -1978,6 +2044,7 @@ pub(crate) struct Snapshot {
     pub(crate) custom_fans: Option<bool>,
     pub(crate) fan_curves: Option<Vec<FanCurveProfile>>,
     pub(crate) fan_support: Option<FanLayoutSupport>,
+    pub(crate) asusd_version: Option<String>,
     pub(crate) spl: Option<i32>,
     pub(crate) sppt: Option<i32>,
     pub(crate) fppt: Option<i32>,
@@ -2023,6 +2090,7 @@ impl Snapshot {
             custom_fans: client.active_custom_fans().ok(),
             fan_curves,
             fan_support,
+            asusd_version: client.asusd_version(),
             spl: client.get_spl_limit().ok().filter(|value| *value >= 0),
             sppt: client.get_sppt_limit().ok().filter(|value| *value >= 0),
             fppt: client.get_fppt_limit().ok().filter(|value| *value >= 0),
@@ -2117,9 +2185,17 @@ impl Snapshot {
             })
         );
         let read_only_reason = match fan_support {
-            Some(FanLayoutSupport::ReadOnly { reason }) => reason.as_str(),
+            Some(FanLayoutSupport::ReadOnly { reason, .. }) => reason.as_str(),
             _ => "",
         };
+        let repairable = matches!(
+            fan_support,
+            Some(FanLayoutSupport::ReadOnly {
+                repairable: true,
+                ..
+            })
+        );
+        app.set_fan_repair_available(repairable);
 
         let curves_present =
             crate::fan_editor::select_cpu_gpu_curves(self.fan_curves.as_deref()).is_some();
@@ -2176,9 +2252,12 @@ impl Snapshot {
         {
             let now = Instant::now();
             let mut editor = queue.fan_editor.lock().unwrap_or_else(|e| e.into_inner());
+            editor.set_asusd_version(self.asusd_version);
+            editor.set_limit_edit(settings.edit_fans_with_power_limits);
             editor.sync_hardware(
                 self.profile.map(|p| p as u32),
-                self.custom_fans,
+                // While the layers disagree, asusd alone does not say which mode is active.
+                self.custom_fans.filter(|_| !repairable),
                 self.fan_curves.as_deref(),
                 supported_2fan && curves_present,
                 reset_supported,
@@ -2711,6 +2790,8 @@ impl Action {
             Self::FanPreset(_, _) => Some("Fan mode"),
             Self::NamedFanPreset(_, preset) => Some(preset.label()),
             Self::RestoreSavedUserCurves(_) => Some("Restored user fan curves"),
+            Self::RepairCooling { .. } => Some("Cooling repair"),
+            Self::AutomaticWithoutLimits(_) => Some("Automatic cooling"),
             Self::ApplyFanCurves { .. } => Some("Custom fan curves"),
             Self::ResetFanCurves(_) => Some("Default fan curves"),
             Self::GpuMode(_) => Some("GPU mode"),
@@ -2821,6 +2902,9 @@ pub(crate) fn complete_action_work(
         Err(error) => Err(format!("{label} could not be confirmed. {error}")),
     };
     queue.finish_action(request_id, reply_payload);
+    if action.changes_fans() {
+        queue.fan_change_finished();
+    }
     let queue_for_ui = queue.clone();
     ui.upgrade_in_event_loop(move |app| {
         if report.state == OutcomeState::PendingConfirmation {
@@ -2873,7 +2957,9 @@ pub(crate) fn complete_action_work(
                 }
                 Action::FanPreset(profile, _)
                 | Action::NamedFanPreset(profile, _)
-                | Action::RestoreSavedUserCurves(profile) => {
+                | Action::RestoreSavedUserCurves(profile)
+                | Action::RepairCooling { profile, .. }
+                | Action::AutomaticWithoutLimits(profile) => {
                     editor.sync_hardware(
                         Some(*profile),
                         Some(active_custom),
@@ -2887,15 +2973,7 @@ pub(crate) fn complete_action_work(
                 _ => {}
             }
             editor.push_to_ui(&app, now);
-        } else if matches!(
-            action,
-            Action::ApplyFanCurves { .. }
-                | Action::ResetFanCurves(_)
-                | Action::FanPreset(_, _)
-                | Action::NamedFanPreset(_, _)
-                | Action::RestoreSavedUserCurves(_)
-        ) && !succeeded
-        {
+        } else if action.changes_fans() && !succeeded {
             let now = Instant::now();
             let mut editor = queue_for_ui
                 .fan_editor
@@ -2912,6 +2990,13 @@ pub(crate) fn complete_action_work(
             app.set_busy(false);
         }
         if !succeeded {
+            // These can fail after changing the fans or the power limits.
+            if matches!(
+                action,
+                Action::RepairCooling { .. } | Action::AutomaticWithoutLimits(_)
+            ) {
+                queue_for_ui.request_poll();
+            }
             if !app.window().is_visible() && app.show().is_ok() {
                 app.invoke_refresh_requested();
             }
@@ -2927,6 +3012,8 @@ pub(crate) fn complete_action_work(
                 | Action::FanPreset(_, _)
                 | Action::NamedFanPreset(_, _)
                 | Action::RestoreSavedUserCurves(_)
+                | Action::RepairCooling { .. }
+                | Action::AutomaticWithoutLimits(_)
                 | Action::ApplyFanCurves { .. }
                 | Action::ResetFanCurves(_)
                 | Action::GpuMode(_)
@@ -3208,6 +3295,71 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                         );
                         res
                     }),
+                    Action::RepairCooling {
+                        profile,
+                        restore_curve,
+                    } => connect(&mut client).and_then(|c| {
+                        let profile_before = c.get_active_profile().ok().map(|p| p as u32);
+                        let res = if *restore_curve {
+                            queue
+                                .take_preserved_user_curve(*profile)
+                                .ok_or_else(|| {
+                                    zbus::Error::Failure(
+                                        "There is no saved curve for this profile; nothing was changed"
+                                            .into(),
+                                    )
+                                })
+                                .and_then(|saved| c.repair_cooling(*profile, Some(&saved)))
+                        } else {
+                            c.repair_cooling(*profile, None)
+                        };
+                        let after_curves = c.get_fan_curves(*profile).ok();
+                        if let Some(ref curves) = after_curves {
+                            queue.set_fan_baseline(Some((*profile, curves.clone())));
+                            fan_readback = Some(curves.clone());
+                        }
+                        let profile_after = c.get_active_profile().ok().map(|p| p as u32);
+                        let err_msg = res.as_ref().err().map(|e| e.to_string());
+                        queue.log_fan_operation(
+                            if *restore_curve {
+                                "repair_cooling_restore_curve"
+                            } else {
+                                "repair_cooling_automatic"
+                            },
+                            profile_before,
+                            profile_after,
+                            after_curves.as_deref(),
+                            kernel_fan_modes().ok(),
+                            err_msg.as_deref(),
+                        );
+                        let message = cooling_restored_message(*restore_curve, res?);
+                        outcome = ActionOutcome::Completed(message);
+                        Ok(())
+                    }),
+                    Action::AutomaticWithoutLimits(profile) => {
+                        connect(&mut client).and_then(|c| {
+                            let profile_before = c.get_active_profile().ok().map(|p| p as u32);
+                            let res = c.return_to_automatic_without_limits(*profile);
+                            let after_curves = c.get_fan_curves(*profile).ok();
+                            if let Some(ref curves) = after_curves {
+                                queue.set_fan_baseline(Some((*profile, curves.clone())));
+                                fan_readback = Some(curves.clone());
+                            }
+                            let profile_after = c.get_active_profile().ok().map(|p| p as u32);
+                            let err_msg = res.as_ref().err().map(|e| e.to_string());
+                            queue.log_fan_operation(
+                                "automatic_without_power_limits",
+                                profile_before,
+                                profile_after,
+                                after_curves.as_deref(),
+                                kernel_fan_modes().ok(),
+                                err_msg.as_deref(),
+                            );
+                            outcome =
+                                ActionOutcome::Completed(cooling_restored_message(false, res?));
+                            Ok(())
+                        })
+                    }
                     Action::ResetFanCurves(profile) => connect(&mut client).and_then(|c| {
                         let profile_before = c.get_active_profile().ok().map(|p| p as u32);
                         let res = c.reset_fan_curves_to_defaults(*profile);
@@ -3235,7 +3387,17 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                         enable,
                     } => connect(&mut client).and_then(|c| {
                         let profile_before = c.get_active_profile().ok().map(|p| p as u32);
-                        let res = c.apply_fan_curve_edits(*profile, baseline, edits, *enable);
+                        let keep_limits = *enable
+                            && queue.settings_snapshot().edit_fans_with_power_limits
+                            && c.ppt_enabled().unwrap_or(false);
+                        let res = if keep_limits {
+                            c.edit_fan_curves_keeping_limits(*profile, baseline, edits)
+                        } else {
+                            c.apply_fan_curve_edits(*profile, baseline, edits, *enable)
+                        };
+                        if keep_limits && res.is_ok() {
+                            outcome = ActionOutcome::Completed(CURVES_WITH_LIMITS_MESSAGE.into());
+                        }
                         let after_curves = match &res {
                             Ok(applied) => {
                                 queue.maybe_preserve_user_curve(*profile, &applied.curves);
@@ -3698,6 +3860,22 @@ fn apply_linked_brightness(
     Ok((builtin_ok, updated_externals, succeeded_labels, failures))
 }
 
+/// asusd sends the limits again after a curve write, which does not show the firmware follows them.
+const CURVES_WITH_LIMITS_MESSAGE: &str = "Custom fan curves confirmed. Stored power limits are unchanged and accepted by asusd. Not yet confirmed by measurement.";
+
+fn cooling_restored_message(curve_restored: bool, limit_removed: bool) -> String {
+    let cooling = if curve_restored {
+        "Your saved fan curve is active again."
+    } else {
+        "Cooling is back to automatic."
+    };
+    if limit_removed {
+        format!("{cooling} The custom power limits were removed and stay off until you enable CPU Power Tuning again.")
+    } else {
+        cooling.into()
+    }
+}
+
 fn classify_error_outcome(error: &zbus::Error) -> OutcomeState {
     if matches!(
         error,
@@ -3708,6 +3886,12 @@ fn classify_error_outcome(error: &zbus::Error) -> OutcomeState {
     }
     let msg = error.to_string();
     let lower = msg.to_ascii_lowercase();
+    if lower.contains("nothing was changed") {
+        return OutcomeState::RejectedBeforeWrite;
+    }
+    if msg.contains(CURVES_RESTORED) {
+        return OutcomeState::Restored;
+    }
     if lower.contains("unknown")
         || lower.contains("could not be verified")
         || lower.contains("could not be confirmed")
@@ -3762,6 +3946,7 @@ fn build_action_report(
         let state = classify_error_outcome(err);
         let prefix = match state {
             OutcomeState::RejectedBeforeWrite => "rejected before write",
+            OutcomeState::Restored => "not changed",
             OutcomeState::OutcomeUnknown => "outcome unknown",
             OutcomeState::PartiallyApplied => "partially applied",
             OutcomeState::Confirmed => "confirmed",
@@ -3835,6 +4020,8 @@ fn build_action_report(
         ActionOutcome::Topology(TopologyApplyStatus::Applied)
     ) {
         format!("{label} applied")
+    } else if let ActionOutcome::Completed(message) = outcome {
+        message.clone()
     } else if let ActionOutcome::Profile(profile) = outcome {
         format!("Operating mode: {}", profile.as_str())
     } else if let ActionOutcome::Brightness(pct) = outcome {
@@ -3874,7 +4061,9 @@ fn apply_action_result_to_ui(
                     app.set_display_failed_brightness_draft(-1);
                 }
             }
-            OutcomeState::RejectedBeforeWrite | OutcomeState::OutcomeUnknown => {
+            OutcomeState::RejectedBeforeWrite
+            | OutcomeState::Restored
+            | OutcomeState::OutcomeUnknown => {
                 if allow_ui_value_update && queue.matches_selected_target(app, target) {
                     queue.set_failed_brightness_draft(Some((target.clone(), *value)));
                     app.set_display_failed_brightness_draft(*value);
@@ -3885,7 +4074,9 @@ fn apply_action_result_to_ui(
     }
     match report.state {
         OutcomeState::Confirmed | OutcomeState::Accepted | OutcomeState::PartiallyApplied => {
-            if action.sets_cpu_power_limit() {
+            if action.sets_cpu_power_limit()
+                || (matches!(action, Action::ApplyFanCurves { .. }) && app.get_ppt_enabled())
+            {
                 // Do not leave the verdict on the old limit beside the new value.
                 crate::telemetry::show_power_limit_state(
                     app,
@@ -3930,6 +4121,7 @@ fn apply_action_result_to_ui(
                         app.set_builtin_brightness(*pct);
                     }
                     ActionOutcome::Done
+                    | ActionOutcome::Completed(_)
                     | ActionOutcome::PartiallyApplied { .. }
                     | ActionOutcome::Topology(_)
                     | ActionOutcome::AcceptedUnverified { .. } => {}
@@ -3937,7 +4129,9 @@ fn apply_action_result_to_ui(
             }
             app.set_status_error(matches!(report.state, OutcomeState::PartiallyApplied));
         }
-        OutcomeState::RejectedBeforeWrite | OutcomeState::OutcomeUnknown => {
+        OutcomeState::RejectedBeforeWrite
+        | OutcomeState::Restored
+        | OutcomeState::OutcomeUnknown => {
             app.set_status_error(true);
         }
         OutcomeState::PendingConfirmation => app.set_status_error(false),
@@ -4346,6 +4540,9 @@ impl Action {
                 app.set_custom_fans(*enable);
             }
             Self::ResetFanCurves(_) => app.set_custom_fans(false),
+            Self::RepairCooling { .. } | Self::AutomaticWithoutLimits(_) => {
+                app.set_ppt_enabled(false);
+            }
             Self::CpuLimit { watts, .. } => app.set_spl(value_with_unit(Some(*watts), " W")),
             Self::SpptLimit { watts, .. } => {
                 app.set_sppt_watts(value_with_unit(Some(*watts), " W"))
@@ -4756,6 +4953,27 @@ mod tests {
             panic!("already applied")
         });
         assert_eq!(report.unwrap().0, OutcomeState::Confirmed);
+    }
+
+    #[test]
+    fn applying_ends_with_the_fan_change_even_without_a_logged_result() {
+        let state = |queue: &HardwareQueue| queue.thermal_ctx.lock().unwrap().fan_state;
+        let queue = HardwareQueue::new();
+        let before = state(&queue);
+        queue.fan_change_started();
+        queue.fan_change_started();
+        assert_eq!(state(&queue), FanVerificationState::Applying);
+        queue.fan_change_finished();
+        assert_eq!(state(&queue), before);
+
+        // A logged result is newer than the state from before the change.
+        queue.fan_change_started();
+        queue.log_fan_operation("test", None, None, None, None, Some("result unknown"));
+        let logged = state(&queue);
+        assert_ne!(logged, FanVerificationState::Applying);
+        assert_ne!(logged, before);
+        queue.fan_change_finished();
+        assert_eq!(state(&queue), logged);
     }
 
     #[test]
@@ -5207,6 +5425,72 @@ mod tests {
             None,
         );
         assert_eq!(partial.state, OutcomeState::PartiallyApplied);
+    }
+
+    #[test]
+    fn a_cooling_mismatch_offers_repair_and_reports_the_removed_limit() {
+        i_slint_backend_testing::init_no_event_loop();
+        let app = AppWindow::new().unwrap();
+        let queue = HardwareQueue::new();
+        let show = |repairable| {
+            Snapshot {
+                profile: Some(Profile::Balanced),
+                custom_fans: Some(false),
+                ppt_enabled: Some(true),
+                fan_support: Some(FanLayoutSupport::ReadOnly {
+                    reason: "kernel fan mode disagrees with asusd".into(),
+                    repairable,
+                }),
+                ..Snapshot::default()
+            }
+            .display(
+                &app,
+                &DisplaySelectionState::default(),
+                &controls::AppSettings::default(),
+                None,
+                &queue,
+            );
+        };
+        show(true);
+        assert!(app.get_fan_repair_available());
+        // asusd alone says automatic here, and the kernel says otherwise.
+        assert_eq!(app.get_fan_mode_label().as_str(), "Unknown");
+        show(false);
+        assert!(!app.get_fan_repair_available());
+        assert_ne!(app.get_fan_read_only_reason().as_str(), "");
+
+        let repair = Action::RepairCooling {
+            profile: 0,
+            restore_curve: false,
+        };
+        let outcome = ActionOutcome::Completed(cooling_restored_message(false, true));
+        let report = build_action_report(1, &repair, &outcome, None);
+        apply_action_result_to_ui(&app, &queue, &repair, 1, &outcome, false, None, &report);
+        assert!(app.get_status().contains("power limits were removed"));
+        assert!(!app.get_ppt_enabled());
+        assert!(!cooling_restored_message(true, false).contains("limit"));
+        for part in ["accepted by asusd", "Not yet confirmed by measurement."] {
+            assert!(CURVES_WITH_LIMITS_MESSAGE.contains(part));
+        }
+
+        for (error, state) in [
+            (
+                "Custom fan control is read-only; nothing was changed",
+                OutcomeState::RejectedBeforeWrite,
+            ),
+            (
+                "fan write rejected. The previous curves were restored and read back, and the stored power limits are unchanged",
+                OutcomeState::Restored,
+            ),
+            (
+                "Automatic cooling could not be confirmed (fan write unavailable). Last readings: kernel fan modes [1, 1] (custom).",
+                OutcomeState::OutcomeUnknown,
+            ),
+        ] {
+            let error = zbus::Error::Failure(error.into());
+            let report = build_action_report(1, &repair, &ActionOutcome::Done, Some(&error));
+            assert_eq!(report.state, state);
+        }
     }
 
     #[test]

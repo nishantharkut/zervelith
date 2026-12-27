@@ -408,6 +408,7 @@ impl DemoState {
                 active_custom,
                 reset_supported: true,
             }),
+            asusd_version: Some("6.5.0".into()),
             spl: Some(self.spl),
             sppt: Some(self.sppt),
             fppt: Some(self.fppt),
@@ -532,6 +533,22 @@ impl DemoState {
                 }
                 None => Err(demo_err("Profile does not expose customizable fan curves")),
             },
+            Action::AutomaticWithoutLimits(profile) => match self.curves_slot(*profile) {
+                Some(slot) => {
+                    self.ppt_enabled = false;
+                    for curve in &mut self.curves_by_profile[slot] {
+                        curve.enabled = false;
+                    }
+                    let updated = self.curves_by_profile[slot].clone();
+                    queue.set_fan_baseline(Some((*profile, updated.clone())));
+                    fan_readback = Some(updated);
+                    Ok(())
+                }
+                None => Err(demo_err("Profile does not expose customizable fan curves")),
+            },
+            Action::RepairCooling { .. } => Err(demo_err(
+                "Demo fans never disagree, so there is nothing to repair",
+            )),
             Action::ResetFanCurves(profile) => match self.curves_slot(*profile) {
                 Some(slot) => {
                     self.curves_by_profile[slot] = default_curves_for_profile(*profile);

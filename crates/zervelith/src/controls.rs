@@ -28,6 +28,8 @@ pub struct AppSettings {
     pub auto_refresh: bool,
     /// Watch for heat incidents while the window is hidden.
     pub background_monitoring: bool,
+    /// Experimental: change active fan curves while CPU Power Tuning stays on.
+    pub edit_fans_with_power_limits: bool,
     pub linked_brightness: bool,
     pub ddc_min_floor: HashMap<String, i32>,
     pub theme: ThemePreference,
@@ -40,6 +42,7 @@ impl Default for AppSettings {
         Self {
             auto_refresh: false,
             background_monitoring: true,
+            edit_fans_with_power_limits: false,
             linked_brightness: false,
             ddc_min_floor: HashMap::new(),
             theme: ThemePreference::default(),
@@ -670,6 +673,22 @@ mod tests {
     }
 
     #[test]
+    fn editing_fans_with_power_limits_is_off_until_turned_on() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(&path, r#"{"auto_refresh":true}"#).unwrap();
+        let mut settings = load_settings_from(&path).unwrap();
+        assert!(!settings.edit_fans_with_power_limits);
+        settings.edit_fans_with_power_limits = true;
+        save_settings_to(&path, &settings).unwrap();
+        assert!(
+            load_settings_from(&path)
+                .unwrap()
+                .edit_fans_with_power_limits
+        );
+    }
+
+    #[test]
     fn settings_save_preserves_a_malformed_file() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.json");
@@ -704,6 +723,7 @@ mod tests {
         let legacy_cfg = AppSettings {
             auto_refresh: true,
             background_monitoring: false,
+            edit_fans_with_power_limits: true,
             linked_brightness: true,
             ddc_min_floor: HashMap::from([("LG:27GL850:123".into(), 25)]),
             theme: ThemePreference::Dark,
