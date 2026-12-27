@@ -13,7 +13,7 @@ Static site with no runtime dependencies or build step.
 ## When you publish a release
 Update these in `index.html` and `script.js`:
 - the version number, the download page link and the package file pattern;
-- the "Known problem in 0.3.0" notice, which can go once the Responsive preset fix is released;
+- the "Updating with loud fans?" notice, which can go once few people still run 0.3.0 or older;
 - the Arch note, once `packaging/aur` builds from the new release tag.
 
 ## Animations
