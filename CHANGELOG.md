@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-27
+
+### Fixed
+- **Responsive fan preset no longer climbs towards 100%:** Each use of the preset compared your saved curve with a hotter point on the preset, so repeated use raised the fan speed until it reached full speed at every temperature. It now compares both at the same temperature, and using it again changes nothing. This affected v0.2.0 and v0.3.0.
+- **If your fans are already too loud:** Updating does not lower a curve that has already climbed. For each affected profile, open Cooling, restore Default CPU Power Tuning if custom power limits are on, choose **Restore Firmware Curves**, then apply **Responsive Preset** again. This replaces any custom curve and power limits you had set for that profile, so note them down first.
+
 ### Changed
 - **Unified `zervelith` Identity:** Renamed workspace crates (`crates/zervelith`, `crates/zervelith-core`), primary binary (`zervelith`), desktop entry (`zervelith.desktop`), AppStream component (`io.github.nishantharkut.Zervelith`), icon (`zervelith.svg`), session D-Bus service (`io.github.nishantharkut.Zervelith`), AUR `PKGBUILD` (`pkgname=zervelith` with bundled udev/modules-load rules), and Debian packaging (`replaces`/`conflicts` on `tuf-gui`).
 - **Automatic Config & Autostart Migration:** Automatically migrates saved preferences from legacy `~/.config/tuf-helper/config.json` to `~/.config/zervelith/config.json` and replaces managed legacy login autostart entries seamlessly.

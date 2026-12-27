@@ -121,7 +121,7 @@ For `HardwareQueue` coalescing, target-pinning invariants, Portal theme sync, an
 ## Installation
 
 > [!IMPORTANT]
-> Native DDC/CI needs access to `/dev/i2c-*` through the `i2c-dev` kernel module and your session's udev permissions. The published `v0.3.0` `.deb` package installs the udev and `modules-load.d` rules automatically; for Arch (`packaging/aur/PKGBUILD`, `0.3.0`), portable tarball, or source installs, run the manual udev setup below if the app reports a permission issue (or install `ddcutil` as fallback).
+> Native DDC/CI needs access to `/dev/i2c-*` through the `i2c-dev` kernel module and your session's udev permissions. The published `.deb` package installs the udev and `modules-load.d` rules automatically; for Arch (`packaging/aur/PKGBUILD`), portable tarball, or source installs, run the manual udev setup below if the app reports a permission issue (or install `ddcutil` as fallback).
 
 ### Debian / Ubuntu / Pop!\_OS / Linux Mint (`.deb`)
 
@@ -129,7 +129,7 @@ Download the `.deb` and `SHA256SUMS` from [GitHub Releases](https://github.com/n
 
 ```sh
 sha256sum -c SHA256SUMS --ignore-missing
-sudo apt install ./zervelith_*.deb   # Note: v0.3.0 release shipped tuf-gui_0.3.0-1_amd64.deb
+sudo apt install ./zervelith_*.deb   # Replaces the older tuf-gui package
 ```
 
 ### Arch Linux (AUR `PKGBUILD`)
@@ -147,7 +147,7 @@ The release workflow builds an x86-64 archive on Ubuntu 22.04. Download that arc
 sha256sum -c SHA256SUMS --ignore-missing
 tar -xzf zervelith-VERSION-linux-ARCH.tar.gz
 cd zervelith-VERSION-linux-ARCH
-./zervelith                          # Note: v0.3.0 tarball shipped ./tuf-gui
+./zervelith
 ```
 
 The portable binary starts directly from the extracted directory. Use the package or the source installer for an app-grid entry. When provided, `BUILD-INFO` identifies the source commit for those artifacts.
