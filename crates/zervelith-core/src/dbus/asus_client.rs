@@ -1284,7 +1284,7 @@ impl AsusDbusClient {
             None
         } else {
             Some(format!(
-                "Setting applied, but {} across the call; verify active tuning",
+                "asusd accepted the setting, but {} across the call; verify active tuning",
                 shifts.join(" and ")
             ))
         }

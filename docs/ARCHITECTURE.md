@@ -89,7 +89,8 @@ graph TD
 ## Hardware Contracts & Safety Invariants
 
 - **Read on startup by default:** Opening Zervelith probes hardware without changing firmware profiles, fan curves, TDP limits, or monitor EEPROMs. Refresh automation can also run when the user has opted in.
-- **Bounded `AsusArmoury` (`asus_client.rs`):** Enforces `MinValue >= 0`, clamping writes strictly to `MinValue..=MaxValue.min(DefaultValue)` with `confirmed(...)` readback verification.
+- **Bounded `AsusArmoury` (`asus_client.rs`):** Enforces `MinValue >= 0`, clamping writes strictly to `MinValue..=MaxValue.min(DefaultValue)` with `confirmed(...)` readback verification. The readback is a stored value, so it only shows that `asusd` accepted a limit.
+- **CPU Power Limit Check (`power_limits.rs`):** Only measured package power can confirm a limit. Power comes from an AMD APU's `amdgpu` `power1_input`, then RAPL when readable, and never from a discrete GPU. The app does not start a load to test a limit.
 - **Fan Curve Staging and Recovery:** Checks the active profile, CPU tuning, fan layout, and BIOS automatic mode before staging edits. Then verifies daemon readback and the exposed hwmon modes. If staging or enablement fails, it attempts to restore BIOS automatic control where the profile still matches. These readings are software checks. Actual cooling response needs a hardware test.
 - **Testing without hardware mutation:**
   - `crates/ddcci-linux`: mock I2C/VCP frame decoding, quirk parsing, EDID matching, suspended dGPU skipping, and diagnostic classification tests.

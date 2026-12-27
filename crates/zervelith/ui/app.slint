@@ -47,6 +47,10 @@ export component AppWindow inherits Window {
     in-out property <string> cpu_freq_text: "—";
     in-out property <string> cpu_boost_text: "Unavailable";
     in-out property <string> package_power_text: "Unavailable";
+    in-out property <string> cpu_limit_state;
+    in-out property <string> cpu_limit_detail;
+    in-out property <bool> cpu_limit_ignored;
+    in-out property <bool> cpu_limit_confirmed;
     in-out property <string> top_processes_text: "Sampling…";
     in-out property <string> thermal_incidents_summary: "No >90°C thermal incidents recorded";
     in-out property <string> fan_ops_history_summary: "No fan control operations logged yet";
@@ -623,6 +627,10 @@ export component AppWindow inherits Window {
                             cpu_freq_text: root.cpu_freq_text;
                             cpu_boost_text: root.cpu_boost_text;
                             package_power_text: root.package_power_text;
+                            cpu_limit_state: root.cpu_limit_state;
+                            cpu_limit_detail: root.cpu_limit_detail;
+                            cpu_limit_ignored: root.cpu_limit_ignored;
+                            cpu_limit_confirmed: root.cpu_limit_confirmed;
                             top_processes_text: root.top_processes_text;
                             thermal_incidents_summary: root.thermal_incidents_summary;
                             fan_ops_history_summary: root.fan_ops_history_summary;
