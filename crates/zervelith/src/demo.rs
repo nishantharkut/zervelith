@@ -1106,6 +1106,30 @@ mod tests {
     }
 
     #[test]
+    fn demo_cooling_modes_change_profile_fans_and_limits_together() {
+        let queue = HardwareQueue::new_demo(controls::AppSettings::default());
+        let hint = DemoTelemetryHint::default();
+        let mut state = DemoState::default();
+        let mut request = |state: &mut DemoState, request| {
+            state
+                .apply_action(&Action::Cooling(request), &queue, &hint)
+                .result
+        };
+        request(&mut state, CoolingRequest::Mode(CoolingMode::Cool)).unwrap();
+        assert_eq!(state.profile, Profile::Balanced);
+        assert!(state.ppt_enabled && state.curves_by_profile[0].iter().all(|c| c.enabled));
+        assert_eq!((state.spl, state.sppt, state.fppt), (25, 35, 35));
+
+        request(&mut state, CoolingRequest::Mode(CoolingMode::Fast)).unwrap();
+        assert_eq!(state.profile, Profile::Performance);
+        assert!(!state.ppt_enabled);
+
+        request(&mut state, CoolingRequest::EndMode).unwrap();
+        assert_eq!(state.profile, Profile::Balanced);
+        assert!(state.curves_by_profile[0].iter().all(|c| !c.enabled));
+    }
+
+    #[test]
     fn demo_queue_and_ui_sync_end_to_end() {
         i_slint_backend_testing::init_no_event_loop();
         let app = AppWindow::new().unwrap();

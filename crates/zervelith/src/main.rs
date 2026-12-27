@@ -1859,6 +1859,52 @@ mod tests {
     }
 
     #[test]
+    fn cooling_mode_controls_request_modes_and_resolve_conflicts() {
+        i_slint_backend_testing::init_no_event_loop();
+        let app = AppWindow::new().unwrap();
+        let queue = HardwareQueue::new_demo(controls::AppSettings::default());
+        wire_controls(&app, &queue);
+        let mut last_request = |invoke: &dyn Fn()| {
+            app.set_busy(false);
+            invoke();
+            match queue.drain_test_state().0.as_slice() {
+                [Action::Cooling(request)] => Some(*request),
+                [] => None,
+                _ => panic!("expected one cooling request"),
+            }
+        };
+        for (id, expected) in [
+            ("cool", CoolingRequest::Mode(CoolingMode::Cool)),
+            ("quiet", CoolingRequest::Mode(CoolingMode::Quiet)),
+            ("fast", CoolingRequest::Mode(CoolingMode::Fast)),
+            ("off", CoolingRequest::EndMode),
+        ] {
+            assert_eq!(
+                last_request(&|| app.invoke_cooling_mode_requested(id.into())),
+                Some(expected)
+            );
+        }
+        assert_eq!(
+            last_request(&|| app.invoke_cooling_conflict_resolved(true)),
+            Some(CoolingRequest::PutBack)
+        );
+        // Keeping the new settings writes nothing to the hardware.
+        assert_eq!(
+            last_request(&|| app.invoke_cooling_conflict_resolved(false)),
+            None
+        );
+        assert_eq!(
+            last_request(&|| app.invoke_fan_firmware_curve_requested()),
+            Some(CoolingRequest::FirmwareCurve)
+        );
+
+        assert!(!app.get_keep_cooling_enabled());
+        app.invoke_keep_cooling_toggled(true);
+        assert!(app.get_keep_cooling_enabled());
+        assert!(queue.settings_snapshot().keep_cooling);
+    }
+
+    #[test]
     fn the_background_monitoring_switch_updates_the_setting() {
         i_slint_backend_testing::init_no_event_loop();
         let app = AppWindow::new().unwrap();
