@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use zbus::blocking::{connection::Builder, Connection, Proxy};
 use zbus::proxy::CacheProperties;
 use zbus::{Error, Result};
@@ -50,12 +51,104 @@ pub struct PlatformAutomationState {
 }
 
 /// Interactive 8-point fan curve configuration for a single system fan.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FanCurveProfile {
     pub fan_name: String,
     pub pwm: [u8; 8],
     pub temp: [u8; 8],
     pub enabled: bool,
+}
+
+/// Named two-fan development presets calibrated for ASUS TUF A15 (FA507NU).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FanPresetKind {
+    BalancedDev,
+    QuietBattery,
+    HeavyDev,
+}
+
+impl FanPresetKind {
+    pub const fn as_id(self) -> &'static str {
+        match self {
+            Self::BalancedDev => "balanced_dev",
+            Self::QuietBattery => "quiet_battery",
+            Self::HeavyDev => "heavy_dev",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "balanced_dev" => Some(Self::BalancedDev),
+            "quiet_battery" => Some(Self::QuietBattery),
+            "heavy_dev" => Some(Self::HeavyDev),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::BalancedDev => "Balanced Dev",
+            Self::QuietBattery => "Quiet / Battery",
+            Self::HeavyDev => "Heavy Dev",
+        }
+    }
+
+    /// Returns validated CPU and GPU 8-point curves for this preset.
+    pub fn curves(self, enabled: bool) -> [FanCurveProfile; 2] {
+        let temp = [40, 50, 55, 60, 65, 70, 80, 88];
+        let (cpu_pwm, gpu_pwm) = match self {
+            Self::BalancedDev => (
+                [26, 46, 64, 89, 122, 166, 230, 255],
+                [26, 38, 56, 77, 107, 148, 230, 255],
+            ),
+            Self::QuietBattery => (
+                [13, 26, 46, 71, 102, 140, 230, 255],
+                [13, 26, 38, 64, 89, 122, 230, 255],
+            ),
+            Self::HeavyDev => (
+                [38, 64, 89, 122, 158, 199, 242, 255],
+                [31, 56, 77, 107, 140, 179, 242, 255],
+            ),
+        };
+        [
+            FanCurveProfile {
+                fan_name: "CPU".into(),
+                pwm: cpu_pwm,
+                temp,
+                enabled,
+            },
+            FanCurveProfile {
+                fan_name: "GPU".into(),
+                pwm: gpu_pwm,
+                temp,
+                enabled,
+            },
+        ]
+    }
+}
+
+/// Identifies whether `curves` match one of the calibrated development presets.
+pub fn match_named_fan_preset(curves: &[FanCurveProfile]) -> Option<FanPresetKind> {
+    let cpu = curves.iter().find(|c| c.fan_name == "CPU")?;
+    let gpu = curves.iter().find(|c| c.fan_name == "GPU")?;
+    if curves.len() != 2 {
+        return None;
+    }
+    for kind in [
+        FanPresetKind::BalancedDev,
+        FanPresetKind::QuietBattery,
+        FanPresetKind::HeavyDev,
+    ] {
+        let [exp_cpu, exp_gpu] = kind.curves(cpu.enabled);
+        if cpu.temp == exp_cpu.temp
+            && cpu.pwm == exp_cpu.pwm
+            && gpu.temp == exp_gpu.temp
+            && gpu.pwm == exp_gpu.pwm
+        {
+            return Some(kind);
+        }
+    }
+    None
 }
 
 /// Named per-point overrides against a captured fan curve baseline.
@@ -288,6 +381,26 @@ impl AsusDbusClient {
 
     pub fn set_responsive_fans(&self, profile: u32, enabled: bool) -> Result<()> {
         self.set_responsive_fans_with(profile, enabled, kernel_fan_modes)
+    }
+
+    /// Applies and enables a calibrated development fan preset with atomic staging and recovery.
+    pub fn apply_named_fan_preset(
+        &self,
+        profile: u32,
+        preset: FanPresetKind,
+    ) -> Result<Vec<FanCurveProfile>> {
+        self.apply_named_fan_preset_with(profile, preset, kernel_fan_modes)
+    }
+
+    fn apply_named_fan_preset_with(
+        &self,
+        profile: u32,
+        preset: FanPresetKind,
+        read_modes: impl Fn() -> Result<[u8; 2]>,
+    ) -> Result<Vec<FanCurveProfile>> {
+        let curves = preset.curves(true);
+        self.set_custom_fan_curves_with(profile, &curves, read_modes)?;
+        self.get_fan_curves(profile)
     }
 
     /// Reports whether the active profile has a verified 2-fan CPU/GPU layout and reset support.
@@ -1570,11 +1683,11 @@ fn point_tuple([a, b, c, d, e, f, g, h]: [u8; 8]) -> Points {
     (a, b, c, d, e, f, g, h)
 }
 
-fn kernel_fan_modes() -> Result<[u8; 2]> {
+pub fn kernel_fan_modes() -> Result<[u8; 2]> {
     kernel_fan_modes_at(std::path::Path::new("/sys/class/hwmon"))
 }
 
-fn kernel_fan_modes_at(root: &std::path::Path) -> Result<[u8; 2]> {
+pub fn kernel_fan_modes_at(root: &std::path::Path) -> Result<[u8; 2]> {
     use std::fs;
     for entry in fs::read_dir(root)?.flatten() {
         let path = entry.path();
@@ -1602,6 +1715,26 @@ fn kernel_fan_modes_at(root: &std::path::Path) -> Result<[u8; 2]> {
     Err(failure("ASUS fan curve driver unavailable"))
 }
 
+/// Linearly interpolates a sorted duty curve at `at`, clamping outside its range.
+/// Returns the exact stored duty when `at` equals a breakpoint.
+fn interpolate_duty(temp: &[u8; 8], pwm: &[u8; 8], at: u8) -> u8 {
+    if at <= temp[0] {
+        return pwm[0];
+    }
+    for k in 0..7 {
+        let (t0, t1) = (u32::from(temp[k]), u32::from(temp[k + 1]));
+        let t = u32::from(at);
+        if t == t1 {
+            return pwm[k + 1];
+        }
+        if t0 < t && t < t1 {
+            let (p0, p1) = (u32::from(pwm[k]), u32::from(pwm[k + 1]));
+            return (p0 + ((p1 - p0) * (t - t0) + (t1 - t0) / 2) / (t1 - t0)) as u8;
+        }
+    }
+    pwm[7]
+}
+
 fn responsive_curve(saved: &FanCurveRaw) -> Result<FanCurveRaw> {
     let pwm = points(saved.1);
     let temp = points(saved.2);
@@ -1612,13 +1745,12 @@ fn responsive_curve(saved: &FanCurveRaw) -> Result<FanCurveRaw> {
     }
     let target = [40, 50, 55, 60, 65, 70, 80, 88];
     let floor = [26, 38, 52, 72, 115, 155, 224, 255];
-    // Use a ceiling through the next breakpoint so the preset never falls below
-    // the saved curve between points. Full duty is requested from 88 °C.
-    let duty = std::array::from_fn(|i| {
-        let ceiling = target.get(i + 1).copied().unwrap_or(110);
-        let upper = temp.iter().position(|&point| point > ceiling).unwrap_or(7);
-        floor[i].max(pwm[upper])
-    });
+    // Compare the saved curve with the preset at the SAME temperature (linear
+    // interpolation), never at a later breakpoint. Looking ahead made the output
+    // its own next baseline, so each application ratcheted duty upward.
+    // With this rule `responsive_curve(responsive_curve(x)) == responsive_curve(x)`.
+    // Full duty is requested from 88 °C by the floor.
+    let duty = std::array::from_fn(|i| floor[i].max(interpolate_duty(&temp, &pwm, target[i])));
     Ok((
         saved.0.clone(),
         point_tuple(duty),

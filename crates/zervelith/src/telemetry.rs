@@ -6,9 +6,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use slint::{SharedString, Weak};
-use zervelith_core::{graphics::NvidiaRuntime, BatteryInfo, BatteryScanner, HwmonScanner, Sensors};
+use zervelith_core::{
+    graphics::NvidiaRuntime,
+    thermal_diagnostics::{
+        read_cpu_boost_enabled, read_cpu_frequencies_mhz, INCIDENT_TRIGGER_TEMP_C,
+    },
+    BatteryInfo, BatteryScanner, CpuUsageSampler, HwmonScanner, PackagePowerSampler, Sensors,
+    ThermalHistorySample, ThermalIncidentTracker, TopProcessCpu, TopProcessSampler,
+};
 
-use crate::AppWindow;
+use crate::{hardware::HardwareQueue, AppWindow};
 
 /// Shared hints so demo telemetry reacts smoothly to simulated profile and fan toggles.
 #[derive(Debug, Default)]
@@ -89,8 +96,16 @@ struct Frame {
     temperatures: [Series; 2],
     fans: [Series; 2],
     max_rpm: u32,
+    cpu_usage_pct: Option<f32>,
+    cpu_avg_mhz: Option<u32>,
+    cpu_max_mhz: Option<u32>,
+    cpu_boost: Option<bool>,
+    package_power_watts: Option<f32>,
+    top_processes: Vec<TopProcessCpu>,
+    incidents_summary: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn publish_telemetry_sample(
     history: &mut History,
     now: Instant,
@@ -98,9 +113,20 @@ fn publish_telemetry_sample(
     battery: Option<BatteryInfo>,
     ac_online: Option<bool>,
     nvidia: Option<NvidiaRuntime>,
+    cpu_usage_pct: Option<f32>,
+    cpu_avg_mhz: Option<u32>,
+    cpu_max_mhz: Option<u32>,
+    cpu_boost: Option<bool>,
+    package_power_watts: Option<f32>,
+    top_processes: Vec<TopProcessCpu>,
+    incidents_summary: Option<String>,
+    push_ui: bool,
     ui: &Weak<AppWindow>,
 ) -> bool {
     history.push(now, sensors.clone());
+    if !push_ui {
+        return true;
+    }
     let max_rpm = history
         .samples
         .iter()
@@ -124,6 +150,13 @@ fn publish_telemetry_sample(
             history.series(now, max_rpm as f32, |s| s.gpu_fan_rpm.map(|rpm| rpm as f32)),
         ],
         max_rpm,
+        cpu_usage_pct,
+        cpu_avg_mhz,
+        cpu_max_mhz,
+        cpu_boost,
+        package_power_watts,
+        top_processes,
+        incidents_summary,
     };
     ui.upgrade_in_event_loop(move |app| {
         frame.display(&app);
@@ -132,24 +165,168 @@ fn publish_telemetry_sample(
     .is_ok()
 }
 
-pub fn run(requests: Receiver<()>, ui: Weak<AppWindow>) {
+pub fn run(
+    requests: Receiver<()>,
+    ui: Weak<AppWindow>,
+    queue: HardwareQueue,
+    window_visible: Arc<AtomicBool>,
+) {
     let hwmon = HwmonScanner::new();
-    let battery = BatteryScanner::new();
+    let battery_scanner = BatteryScanner::new();
     let mut history = History::default();
+    let mut cpu_sampler = CpuUsageSampler::default();
+    let mut power_sampler = PackagePowerSampler::default();
+    let mut proc_sampler = TopProcessSampler::default();
+    let mut incident_tracker = ThermalIncidentTracker::default();
+    let mut tick: u64 = 0;
+
+    let mut cached_gpu_temp: Option<f32> = None;
+    let mut cached_gpu_crit: Option<f32> = None;
+    let mut cached_battery: Option<BatteryInfo> = None;
+    let mut cached_ac: Option<bool> = is_ac_online();
+    let mut cached_nvidia: Option<NvidiaRuntime> = NvidiaRuntime::read();
+    let mut cached_top_procs: Vec<TopProcessCpu> = Vec::new();
+
     while requests.recv().is_ok() {
-        let sensors = hwmon.read_sensors();
+        let mut sensors = hwmon.read_sensors();
+        // Sample iGPU temp every 2s, reusing the last reading on alternating 1s ticks.
+        if tick % 2 == 0 {
+            cached_gpu_temp = sensors.amd_gpu_temp;
+            cached_gpu_crit = sensors.amd_gpu_critical_temp;
+        } else {
+            sensors.amd_gpu_temp = cached_gpu_temp;
+            sensors.amd_gpu_critical_temp = cached_gpu_crit;
+        }
+
+        let cpu_usage_pct = cpu_sampler.sample();
+        let (cpu_avg_mhz, cpu_max_mhz) = read_cpu_frequencies_mhz();
+        let cpu_boost = read_cpu_boost_enabled();
+        let package_power_watts = power_sampler.sample();
+
+        if tick % 5 == 0 {
+            cached_battery = battery_scanner.read_battery();
+            cached_ac = is_ac_online();
+            cached_nvidia = NvidiaRuntime::read();
+            cached_top_procs = proc_sampler.sample(5);
+        } else if !incident_tracker.active_incident()
+            && sensors
+                .cpu_temp
+                .is_some_and(|t| t > INCIDENT_TRIGGER_TEMP_C)
+        {
+            cached_top_procs = proc_sampler.sample(5);
+        }
+
+        let (
+            active_profile,
+            fan_state,
+            requested_fan_mode,
+            observed_asusd_custom,
+            kernel_modes,
+            spl_watts,
+            sppt_watts,
+            fppt_watts,
+            recent_ops,
+        ) = {
+            let ctx = queue.thermal_ctx.lock().unwrap_or_else(|e| e.into_inner());
+            let ops = ctx
+                .diagnostics
+                .as_ref()
+                .map(|s| s.recent_fan_ops(8))
+                .unwrap_or_default();
+            (
+                ctx.active_profile,
+                ctx.fan_state,
+                ctx.requested_fan_mode.clone(),
+                ctx.observed_asusd_custom,
+                ctx.kernel_modes,
+                ctx.spl_watts,
+                ctx.sppt_watts,
+                ctx.fppt_watts,
+                ops,
+            )
+        };
+
+        let sample = ThermalHistorySample {
+            timestamp_unix_ms: zervelith_core::now_unix_ms(),
+            cpu_temp_c: sensors.cpu_temp,
+            gpu_temp_c: sensors.amd_gpu_temp,
+            cpu_fan_rpm: sensors.cpu_fan_rpm,
+            gpu_fan_rpm: sensors.gpu_fan_rpm,
+            cpu_usage_pct,
+            cpu_avg_mhz,
+            cpu_max_mhz,
+            package_power_watts,
+            battery_power_watts: cached_battery.as_ref().and_then(|b| b.power_watts),
+            ac_online: cached_ac,
+            active_profile,
+            fan_state,
+            kernel_modes,
+            cpu_boost,
+            spl_watts,
+            sppt_watts,
+            fppt_watts,
+        };
+
+        let completed_incident = incident_tracker.record_sample(
+            sample.clone(),
+            &cached_top_procs,
+            cached_battery.as_ref().and_then(|b| b.status.as_deref()),
+            &requested_fan_mode,
+            observed_asusd_custom,
+            &recent_ops,
+        );
+        let mut updated_inc_summary = None;
+        if let Some(ref incident) = completed_incident {
+            if let Ok(ctx) = queue.thermal_ctx.lock() {
+                if let Some(ref store) = ctx.diagnostics {
+                    store.append_incident(incident);
+                }
+            }
+            queue.refresh_incident_summary();
+            updated_inc_summary = queue
+                .thermal_ctx
+                .lock()
+                .ok()
+                .map(|c| c.thermal_incidents_summary.clone());
+        }
+        if tick % 10 == 0 {
+            if let Ok(ctx) = queue.thermal_ctx.lock() {
+                if let Some(ref store) = ctx.diagnostics {
+                    store.append_history(&sample);
+                }
+            }
+        }
+
+        let visible = window_visible.load(Ordering::Relaxed) || completed_incident.is_some();
+        let battery_for_frame = cached_battery.as_ref().map(|b| BatteryInfo {
+            capacity_percent: b.capacity_percent,
+            status: b.status.clone(),
+            power_watts: b.power_watts,
+            charge_limit_percent: b.charge_limit_percent,
+            health_percent: b.health_percent,
+            cycle_count: b.cycle_count,
+        });
         let now = Instant::now();
         if !publish_telemetry_sample(
             &mut history,
             now,
             sensors,
-            battery.read_battery(),
-            is_ac_online(),
-            NvidiaRuntime::read(),
+            battery_for_frame,
+            cached_ac,
+            cached_nvidia.clone(),
+            cpu_usage_pct,
+            cpu_avg_mhz,
+            cpu_max_mhz,
+            cpu_boost,
+            package_power_watts,
+            cached_top_procs.clone(),
+            updated_inc_summary,
+            visible,
             &ui,
         ) {
             break;
         }
+        tick = tick.wrapping_add(1);
     }
 }
 
@@ -206,6 +383,17 @@ pub fn run_demo(requests: Receiver<()>, ui: Weak<AppWindow>, hint: Arc<DemoTelem
             battery,
             Some(true),
             nvidia,
+            Some(32.0),
+            Some(2800),
+            Some(4200),
+            Some(true),
+            None,
+            vec![TopProcessCpu {
+                name: "demo-workload".into(),
+                cpu_percent: 24.0,
+            }],
+            None,
+            true,
             &ui,
         ) {
             break;
@@ -284,6 +472,42 @@ impl Frame {
             Some(outputs) => outputs.join(", ").into(),
             None => "Unavailable".into(),
         });
+        app.set_cpu_usage_text(
+            self.cpu_usage_pct
+                .map_or_else(|| "—".into(), |u| format!("{u:.0}%").into()),
+        );
+        app.set_cpu_freq_text(match (self.cpu_avg_mhz, self.cpu_max_mhz) {
+            (Some(avg), Some(peak)) => {
+                format!("{:.2} GHz (peak {:.2} GHz)", avg as f32 / 1000.0, peak as f32 / 1000.0).into()
+            }
+            (Some(avg), None) => format!("{:.2} GHz", avg as f32 / 1000.0).into(),
+            _ => "—".into(),
+        });
+        app.set_cpu_boost_text(
+            match self.cpu_boost {
+                Some(true) => "Enabled",
+                Some(false) => "Disabled",
+                None => "Unavailable",
+            }
+            .into(),
+        );
+        app.set_package_power_text(
+            self.package_power_watts
+                .map_or_else(|| "Unavailable".into(), |w| format!("{w:.1} W").into()),
+        );
+        app.set_top_processes_text(if self.top_processes.is_empty() {
+            "Sampling…".into()
+        } else {
+            self.top_processes
+                .iter()
+                .map(|p| format!("{} ({:.1}%)", p.name, p.cpu_percent))
+                .collect::<Vec<_>>()
+                .join(", ")
+                .into()
+        });
+        if let Some(summary) = self.incidents_summary {
+            app.set_thermal_incidents_summary(summary.into());
+        }
     }
 }
 

@@ -24,6 +24,19 @@ export component CoolingTab inherits VerticalLayout {
     in property <string> fan_chart_max;
     in property <string> fans;
     in property <string> fan_mode_label: "Unknown";
+    in property <string> fan_sync_state: "Automatic";
+    in property <bool> fan_sync_is_error: false;
+    in property <string> fan_asusd_layer: "Unavailable";
+    in property <string> fan_kernel_layer: "Unavailable";
+    in property <string> fan_last_op_summary: "No fan operations logged yet";
+    in property <bool> fan_has_user_backup: false;
+    in property <string> cpu_usage_text: "—";
+    in property <string> cpu_freq_text: "—";
+    in property <string> cpu_boost_text: "Unavailable";
+    in property <string> package_power_text: "Unavailable";
+    in property <string> top_processes_text: "Sampling…";
+    in property <string> thermal_incidents_summary: "No >90°C thermal incidents recorded";
+    in property <string> fan_ops_history_summary: "No fan control operations logged yet";
     in property <bool> fan_available;
     in property <bool> custom_fans;
     in property <bool> fan_curves_available;
@@ -80,6 +93,8 @@ export component CoolingTab inherits VerticalLayout {
     callback fan_editor_discard_clicked();
     callback fan_editor_bios_automatic_clicked();
     callback fan_editor_reset_firmware_clicked();
+    callback fan_named_preset_requested(string);
+    callback fan_restore_user_curve_requested();
     callback set_cpu_tuning(bool);
     callback set_cpu_limit(int);
     callback sppt_limit_requested(int);
@@ -122,6 +137,18 @@ export component CoolingTab inherits VerticalLayout {
                 subtitle: root.thermal_notice;
             }
         }
+        PreferencesCard {
+            Reading {
+                label: "CPU Load & Clocks";
+                subtitle: "Boost: " + root.cpu_boost_text + "  ·  Package Power: " + root.package_power_text;
+                value: root.cpu_usage_text + " · " + root.cpu_freq_text;
+            }
+            RowDivider {}
+            ActionRow {
+                title: "Top CPU Processes (Names Only)";
+                subtitle: root.top_processes_text;
+            }
+        }
     }
 
     if root.fan_available || root.fan_curves_available : VerticalLayout {
@@ -138,6 +165,21 @@ export component CoolingTab inherits VerticalLayout {
                     text: root.fan_mode_label;
                     highlight: root.fan_mode_label == "Custom Curves" || root.fan_mode_label == "Responsive Preset";
                 }
+            }
+            RowDivider {}
+            ActionRow {
+                title: "3-Layer Verification";
+                subtitle: "asusd: " + root.fan_asusd_layer + "  ·  Kernel: " + root.fan_kernel_layer;
+                ValueBadge {
+                    text: root.fan_sync_state;
+                    highlight: root.fan_sync_state == "Custom active" || root.fan_sync_is_error;
+                    highlight_color: root.fan_sync_is_error ? Yaru.red : Yaru.green;
+                }
+            }
+            RowDivider {}
+            ActionRow {
+                title: "Last Fan Operation";
+                subtitle: root.fan_last_op_summary;
             }
             if root.fan_available : RowDivider {}
             if root.fan_available : ControlBlock {
@@ -158,6 +200,45 @@ export component CoolingTab inherits VerticalLayout {
                     active: root.fan_mode_label == "Responsive Preset";
                     available: !root.busy && root.fan_curves_available && root.fan_mode_label != "Responsive Preset" && !root.ppt_enabled;
                     clicked => { root.fan_preset(true); }
+                }
+            }
+            if root.fan_curves_available : RowDivider {}
+            if root.fan_curves_available : ControlBlock {
+                title: "Development Thermal Presets";
+                subtitle: root.ppt_enabled
+                    ? "Restore Default CPU Power Tuning before switching presets"
+                    : "Calibrated 2-fan curves (preserves your previous user curve)";
+                SegmentButton {
+                    compact: true;
+                    horizontal-stretch: 1;
+                    text: "Quiet / Battery";
+                    available: !root.busy && !root.ppt_enabled;
+                    clicked => { root.fan_named_preset_requested("quiet_battery"); }
+                }
+                SegmentButton {
+                    compact: true;
+                    horizontal-stretch: 1;
+                    text: "Balanced Dev";
+                    available: !root.busy && !root.ppt_enabled;
+                    clicked => { root.fan_named_preset_requested("balanced_dev"); }
+                }
+                SegmentButton {
+                    compact: true;
+                    horizontal-stretch: 1;
+                    text: "Heavy Dev";
+                    available: !root.busy && !root.ppt_enabled;
+                    clicked => { root.fan_named_preset_requested("heavy_dev"); }
+                }
+            }
+            if root.fan_curves_available && root.fan_has_user_backup : RowDivider {}
+            if root.fan_curves_available && root.fan_has_user_backup : ActionRow {
+                title: "Preserved User Curve";
+                subtitle: "Restore your last user-defined curve captured before applying a preset";
+                SegmentButton {
+                    compact: true;
+                    text: "Restore User Curve";
+                    available: !root.busy && !root.ppt_enabled;
+                    clicked => { root.fan_restore_user_curve_requested(); }
                 }
             }
             if !root.fan_curves_available && root.fan_read_only_reason != "" : RowDivider {}
@@ -224,7 +305,7 @@ export component CoolingTab inherits VerticalLayout {
         spacing: 10px;
         PreferencesGroupTitle {
             text: "Thermal & Fan History";
-            description: "Two-minute rolling telemetry (pauses while window is hidden)";
+            description: "Two-minute rolling chart + continuous 1s background incident monitoring";
         }
         HistoryChart {
             title: "Temperatures";
@@ -243,6 +324,25 @@ export component CoolingTab inherits VerticalLayout {
             first_path: root.cpu_fan_chart;
             second_path: root.gpu_fan_chart;
             peaks: root.fan_peaks;
+        }
+    }
+
+    VerticalLayout {
+        spacing: 4px;
+        PreferencesGroupTitle {
+            text: "Thermal Diagnostics & Incident Log";
+            description: "Local >90°C incident history (60s pre-history, top processes) and fan operation audit trail";
+        }
+        PreferencesCard {
+            ActionRow {
+                title: ">90°C Thermal Incidents";
+                subtitle: root.thermal_incidents_summary;
+            }
+            RowDivider {}
+            ActionRow {
+                title: "Recent Fan Control Operations";
+                subtitle: root.fan_ops_history_summary;
+            }
         }
     }
 

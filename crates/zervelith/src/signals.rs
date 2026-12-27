@@ -165,6 +165,12 @@ pub fn spawn(queue: HardwareQueue, ui: Weak<AppWindow>) -> SignalHandle {
         .name("zervelith-sig-service-owner".into())
         .spawn(move || listen_system_service_changes(&owner_tx, &owner_stop));
 
+    let sleep_tx = ev_tx.clone();
+    let sleep_stop = stop.clone();
+    let _ = thread::Builder::new()
+        .name("zervelith-sig-resume".into())
+        .spawn(move || listen_login1_resume(&sleep_tx, &sleep_stop));
+
     // Match rules can be installed before the compositor service owns its name.
     let mutter_monitors_tx = ev_tx.clone();
     let mutter_monitors_stop = stop.clone();
@@ -263,6 +269,30 @@ fn listen_system_service_changes(tx: &Sender<BurstEvent>, stop: &SignalStop) {
                             | "net.hadess.PowerProfiles"
                     )
                 })
+        },
+    );
+}
+
+fn listen_login1_resume(tx: &Sender<BurstEvent>, stop: &SignalStop) {
+    run_filtered_listener(
+        stop,
+        Connection::system,
+        || {
+            MatchRule::builder()
+                .msg_type(Type::Signal)
+                .path("/org/freedesktop/login1")
+                .and_then(|b| b.interface("org.freedesktop.login1.Manager"))
+                .and_then(|b| b.member("PrepareForSleep"))
+                .map(|b| b.build())
+        },
+        tx,
+        BurstEvent::power_event(),
+        |message| {
+            // Trigger revalidation only on resume (`PrepareForSleep(false)`).
+            message
+                .body()
+                .deserialize::<bool>()
+                .is_ok_and(|going_to_sleep| !going_to_sleep)
         },
     );
 }

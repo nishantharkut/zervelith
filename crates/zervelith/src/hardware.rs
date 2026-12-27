@@ -17,8 +17,10 @@ use zervelith_core::{
     ddcci_linux::{
         VCP_CONTRAST, VCP_GAIN_B, VCP_GAIN_G, VCP_GAIN_R, VCP_INPUT_SOURCE, VCP_POWER_MODE,
     },
-    platform::PowerProfilesClient,
-    AsusDbusClient, AuraStatus, Profile,
+    evaluate_fan_verification_state, format_asusd_layer_status, format_kernel_layer_status,
+    kernel_fan_modes, now_unix_ms, platform::PowerProfilesClient, AsusDbusClient, AuraStatus,
+    BatteryScanner, DiagnosticsStore, FanOperationRecord, FanPresetKind, FanVerificationState,
+    Profile, ThermalIncident, UserCurveBackupStore,
 };
 
 use crate::{controls, fan_editor::FanEditorModel, AppWindow};
@@ -231,6 +233,57 @@ impl DisplaySelectionState {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ThermalRuntimeContext {
+    pub(crate) diagnostics: Option<DiagnosticsStore>,
+    pub(crate) user_curve_backups: UserCurveBackupStore,
+    pub(crate) op_seq: u64,
+    pub(crate) active_profile: Option<u32>,
+    pub(crate) fan_state: FanVerificationState,
+    pub(crate) requested_fan_mode: String,
+    pub(crate) observed_asusd_custom: Option<bool>,
+    pub(crate) kernel_modes: Option<[u8; 2]>,
+    pub(crate) asusd_layer_text: String,
+    pub(crate) kernel_layer_text: String,
+    pub(crate) recovery_required: bool,
+    pub(crate) last_verification_failed: bool,
+    pub(crate) applying_fans: bool,
+    pub(crate) spl_watts: Option<i32>,
+    pub(crate) sppt_watts: Option<i32>,
+    pub(crate) fppt_watts: Option<i32>,
+    pub(crate) last_logged_snapshot_state: Option<(Option<u32>, FanVerificationState, Option<bool>)>,
+    pub(crate) last_op_summary: String,
+    pub(crate) fan_ops_history_summary: String,
+    pub(crate) thermal_incidents_summary: String,
+}
+
+impl Default for ThermalRuntimeContext {
+    fn default() -> Self {
+        Self {
+            diagnostics: None,
+            user_curve_backups: UserCurveBackupStore::default(),
+            op_seq: 0,
+            active_profile: None,
+            fan_state: FanVerificationState::Automatic,
+            requested_fan_mode: "Automatic".into(),
+            observed_asusd_custom: None,
+            kernel_modes: None,
+            asusd_layer_text: "Unavailable".into(),
+            kernel_layer_text: "Unavailable".into(),
+            recovery_required: false,
+            last_verification_failed: false,
+            applying_fans: false,
+            spl_watts: None,
+            sppt_watts: None,
+            fppt_watts: None,
+            last_logged_snapshot_state: None,
+            last_op_summary: "No fan operations logged yet".into(),
+            fan_ops_history_summary: "No fan control operations logged yet".into(),
+            thermal_incidents_summary: "No >90°C thermal incidents recorded".into(),
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct HardwareQueue {
     inner: Arc<(Mutex<QueueState>, Condvar)>,
@@ -243,6 +296,7 @@ pub struct HardwareQueue {
     profile_available: Arc<AtomicBool>,
     fan_baseline: Arc<Mutex<FanBaseline>>,
     pub(crate) fan_editor: Arc<Mutex<FanEditorModel>>,
+    pub(crate) thermal_ctx: Arc<Mutex<ThermalRuntimeContext>>,
     pending_confirmation: Arc<Mutex<Option<PendingConfirmation>>>,
     failed_brightness_draft: Arc<Mutex<Option<(DisplayTarget, i32)>>>,
 }
@@ -255,9 +309,29 @@ impl HardwareQueue {
 
     pub fn with_settings(settings: controls::AppSettings) -> Self {
         let auto_refresh = settings.auto_refresh;
+        let store = DiagnosticsStore::default();
+        let backups = UserCurveBackupStore::load(&store.user_curves_path());
+        let recent_ops = store.recent_fan_ops(5);
+        let recent_inc = store.recent_incidents(5);
+        let mut ctx = ThermalRuntimeContext {
+            diagnostics: Some(store),
+            user_curve_backups: backups,
+            op_seq: recent_ops
+                .last()
+                .and_then(|op| op.op_id.strip_prefix("op-"))
+                .and_then(|n| n.parse::<u64>().ok())
+                .unwrap_or(0),
+            ..ThermalRuntimeContext::default()
+        };
+        if let Some(last) = recent_ops.last() {
+            ctx.last_op_summary = format_fan_op_line(last);
+        }
+        ctx.fan_ops_history_summary = format_fan_ops_summary(&recent_ops);
+        ctx.thermal_incidents_summary = format_incidents_summary(&recent_inc);
         Self {
             auto_refresh: Arc::new(AtomicBool::new(auto_refresh)),
             settings: Arc::new(Mutex::new(settings)),
+            thermal_ctx: Arc::new(Mutex::new(ctx)),
             ..Self::default()
         }
     }
@@ -782,6 +856,191 @@ impl HardwareQueue {
         }
     }
 
+    pub(crate) fn set_fans_applying(&self, applying: bool) {
+        if let Ok(mut ctx) = self.thermal_ctx.lock() {
+            ctx.applying_fans = applying;
+            if applying {
+                ctx.fan_state = FanVerificationState::Applying;
+            }
+        }
+    }
+
+    pub(crate) fn refresh_incident_summary(&self) {
+        if let Ok(mut ctx) = self.thermal_ctx.lock() {
+            if let Some(ref store) = ctx.diagnostics {
+                let inc = store.recent_incidents(5);
+                ctx.thermal_incidents_summary = format_incidents_summary(&inc);
+            }
+        }
+    }
+
+    pub(crate) fn push_fan_verification_to_ui(&self, app: &AppWindow) {
+        let (state, asusd_layer, kernel_layer, last_op, has_backup, ops_hist, inc_hist) = {
+            let ctx = self.thermal_ctx.lock().unwrap_or_else(|e| e.into_inner());
+            let has_backup = ctx
+                .active_profile
+                .and_then(|p| ctx.user_curve_backups.get(p))
+                .is_some();
+            (
+                ctx.fan_state,
+                ctx.asusd_layer_text.clone(),
+                ctx.kernel_layer_text.clone(),
+                ctx.last_op_summary.clone(),
+                has_backup,
+                ctx.fan_ops_history_summary.clone(),
+                ctx.thermal_incidents_summary.clone(),
+            )
+        };
+        app.set_fan_sync_state(state.label().into());
+        app.set_fan_sync_is_error(state.is_error());
+        app.set_fan_asusd_layer(asusd_layer.into());
+        app.set_fan_kernel_layer(kernel_layer.into());
+        app.set_fan_last_op_summary(last_op.into());
+        app.set_fan_has_user_backup(has_backup);
+        app.set_fan_ops_history_summary(ops_hist.into());
+        app.set_thermal_incidents_summary(inc_hist.into());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn log_fan_operation(
+        &self,
+        initiating_action: &str,
+        profile_before: Option<u32>,
+        profile_after: Option<u32>,
+        curves: Option<&[FanCurveProfile]>,
+        kernel_modes: Option<[u8; 2]>,
+        err: Option<&str>,
+    ) {
+        let ac_online = zervelith_core::battery::system_ac_online();
+        let battery_status = BatteryScanner::new().read_battery().and_then(|b| b.status);
+        let recovery_attempted = err.is_some();
+        let recovery_reason = err.map(str::to_string);
+        let recovery_required = err.is_some_and(|msg| msg.contains("unknown"));
+        let verification_failed = err.is_some() && !recovery_required;
+
+        let mut ctx = self.thermal_ctx.lock().unwrap_or_else(|e| e.into_inner());
+        ctx.applying_fans = false;
+        ctx.recovery_required = recovery_required;
+        ctx.last_verification_failed = verification_failed;
+        ctx.active_profile = profile_after.or(profile_before);
+        ctx.kernel_modes = kernel_modes;
+        ctx.observed_asusd_custom = curves.map(|cs| !cs.is_empty() && cs.iter().all(|c| c.enabled));
+        ctx.asusd_layer_text = format_asusd_layer_status(curves);
+        ctx.kernel_layer_text = format_kernel_layer_status(kernel_modes);
+
+        let has_saved_custom = ctx
+            .active_profile
+            .and_then(|p| ctx.user_curve_backups.get(p))
+            .is_some();
+        let state = evaluate_fan_verification_state(
+            false,
+            recovery_required,
+            verification_failed,
+            curves,
+            kernel_modes,
+            has_saved_custom,
+        );
+        ctx.fan_state = state;
+        ctx.requested_fan_mode = state.label().into();
+        ctx.op_seq += 1;
+        let op_id = format!("op-{:06}", ctx.op_seq);
+        let record = FanOperationRecord {
+            op_id,
+            timestamp_unix_ms: now_unix_ms(),
+            initiating_action: initiating_action.into(),
+            profile_before,
+            profile_after,
+            saved_curves: curves
+                .map(|cs| cs.iter().map(Into::into).collect())
+                .unwrap_or_default(),
+            kernel_fan_modes: kernel_modes,
+            ac_online,
+            battery_status,
+            recovery_attempted,
+            recovery_reason,
+            error: err.map(str::to_string),
+            verification_state: state,
+        };
+        ctx.last_op_summary = format_fan_op_line(&record);
+        ctx.last_logged_snapshot_state = Some((ctx.active_profile, state, ac_online));
+        if let Some(ref store) = ctx.diagnostics {
+            store.append_fan_op(&record);
+            let recent = store.recent_fan_ops(5);
+            ctx.fan_ops_history_summary = format_fan_ops_summary(&recent);
+        }
+    }
+
+    pub(crate) fn reconcile_snapshot_thermal_context(&self, snapshot: &Snapshot) {
+        let kernel_modes = kernel_fan_modes().ok();
+        let ac_online = zervelith_core::battery::system_ac_online();
+        let profile = snapshot.profile.map(|p| p as u32);
+        let curves = snapshot.fan_curves.as_deref();
+
+        let (prev_profile, should_log) = {
+            let mut ctx = self.thermal_ctx.lock().unwrap_or_else(|e| e.into_inner());
+            let prev_profile = ctx.active_profile;
+            ctx.active_profile = profile;
+            ctx.spl_watts = snapshot.spl;
+            ctx.sppt_watts = snapshot.sppt;
+            ctx.fppt_watts = snapshot.fppt;
+            ctx.kernel_modes = kernel_modes;
+            ctx.observed_asusd_custom =
+                curves.map(|cs| !cs.is_empty() && cs.iter().all(|c| c.enabled));
+            ctx.asusd_layer_text = format_asusd_layer_status(curves);
+            ctx.kernel_layer_text = format_kernel_layer_status(kernel_modes);
+
+            let has_saved_custom = profile
+                .and_then(|p| ctx.user_curve_backups.get(p))
+                .is_some();
+            let state = evaluate_fan_verification_state(
+                ctx.applying_fans,
+                ctx.recovery_required,
+                ctx.last_verification_failed,
+                curves,
+                kernel_modes,
+                has_saved_custom,
+            );
+            ctx.fan_state = state;
+            ctx.requested_fan_mode = state.label().into();
+
+            let next_key = (profile, state, ac_online);
+            let changed = ctx
+                .last_logged_snapshot_state
+                .is_some_and(|prev| prev != next_key);
+            if ctx.last_logged_snapshot_state.is_none() {
+                ctx.last_logged_snapshot_state = Some(next_key);
+                (prev_profile, false)
+            } else {
+                (prev_profile, changed)
+            }
+        };
+
+        if should_log {
+            self.log_fan_operation(
+                "revalidation_state_change",
+                prev_profile.or(profile),
+                profile,
+                curves,
+                kernel_modes,
+                None,
+            );
+        }
+    }
+
+    pub(crate) fn maybe_preserve_user_curve(&self, profile: u32, curves: &[FanCurveProfile]) {
+        let mut ctx = self.thermal_ctx.lock().unwrap_or_else(|e| e.into_inner());
+        if ctx.user_curve_backups.preserve_if_user_defined(profile, curves) {
+            if let Some(ref store) = ctx.diagnostics {
+                let _ = ctx.user_curve_backups.save(&store.user_curves_path());
+            }
+        }
+    }
+
+    pub(crate) fn take_preserved_user_curve(&self, profile: u32) -> Option<Vec<FanCurveProfile>> {
+        let ctx = self.thermal_ctx.lock().unwrap_or_else(|e| e.into_inner());
+        ctx.user_curve_backups.get(profile).map(|s| s.to_vec())
+    }
+
     pub fn charge_available_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.charge_available)
     }
@@ -1295,6 +1554,8 @@ pub enum Action {
     LinkedEpp(bool),
     Profile(u32),
     FanPreset(u32, bool),
+    NamedFanPreset(u32, FanPresetKind),
+    RestoreSavedUserCurves(u32),
     ApplyFanCurves {
         profile: u32,
         baseline: Vec<FanCurveProfile>,
@@ -1434,7 +1695,11 @@ impl Action {
             }
             Self::LinkedEpp(enabled) => client.set_platform_profile_linked_epp(*enabled),
             Self::Profile(profile) => client.set_profile(*profile),
-            Self::FanPreset(_, _) | Self::ApplyFanCurves { .. } | Self::ResetFanCurves(_) => {
+            Self::FanPreset(_, _)
+            | Self::NamedFanPreset(_, _)
+            | Self::RestoreSavedUserCurves(_)
+            | Self::ApplyFanCurves { .. }
+            | Self::ResetFanCurves(_) => {
                 unreachable!("handled directly by hardware worker")
             }
             Self::GpuMode(mode) => client.queue_gpu_mode(*mode),
@@ -1487,6 +1752,8 @@ impl Action {
         match self {
             Self::Refresh | Self::CycleProfile | Self::Profile(_) => ActionTarget::Global,
             Self::FanPreset(p, _)
+            | Self::NamedFanPreset(p, _)
+            | Self::RestoreSavedUserCurves(p)
             | Self::ApplyFanCurves { profile: p, .. }
             | Self::ResetFanCurves(p) => ActionTarget::Profile(*p),
             Self::StepLaptopBrightness(_)
@@ -2361,6 +2628,8 @@ impl Action {
             Self::LinkedEpp(_) => Some("Linked CPU EPP"),
             Self::Profile(_) => Some("Operating mode"),
             Self::FanPreset(_, _) => Some("Fan mode"),
+            Self::NamedFanPreset(_, preset) => Some(preset.label()),
+            Self::RestoreSavedUserCurves(_) => Some("Restored user fan curves"),
             Self::ApplyFanCurves { .. } => Some("Custom fan curves"),
             Self::ResetFanCurves(_) => Some("Default fan curves"),
             Self::GpuMode(_) => Some("GPU mode"),
@@ -2521,7 +2790,9 @@ pub(crate) fn complete_action_work(
                         now,
                     );
                 }
-                Action::FanPreset(profile, _) => {
+                Action::FanPreset(profile, _)
+                | Action::NamedFanPreset(profile, _)
+                | Action::RestoreSavedUserCurves(profile) => {
                     editor.sync_hardware(
                         Some(*profile),
                         Some(active_custom),
@@ -2537,7 +2808,11 @@ pub(crate) fn complete_action_work(
             editor.push_to_ui(&app, now);
         } else if matches!(
             action,
-            Action::ApplyFanCurves { .. } | Action::ResetFanCurves(_)
+            Action::ApplyFanCurves { .. }
+                | Action::ResetFanCurves(_)
+                | Action::FanPreset(_, _)
+                | Action::NamedFanPreset(_, _)
+                | Action::RestoreSavedUserCurves(_)
         ) && !succeeded
         {
             let now = Instant::now();
@@ -2548,6 +2823,7 @@ pub(crate) fn complete_action_work(
             editor.on_action_failed();
             editor.push_to_ui(&app, now);
         }
+        queue_for_ui.push_fan_verification_to_ui(&app);
         if let Some(ref gpu_state) = gpu_refresh {
             apply_gpu_state_to_ui(&app, Some(gpu_state));
         }
@@ -2568,6 +2844,8 @@ pub(crate) fn complete_action_work(
                 | Action::DisableNvidiaOnBattery(_)
                 | Action::LinkedEpp(_)
                 | Action::FanPreset(_, _)
+                | Action::NamedFanPreset(_, _)
+                | Action::RestoreSavedUserCurves(_)
                 | Action::ApplyFanCurves { .. }
                 | Action::ResetFanCurves(_)
                 | Action::GpuMode(_)
@@ -2625,6 +2903,7 @@ pub(crate) fn complete_refresh_work(
             let prev_ext_bri = app.get_display_brightness();
             let failed_draft = queue_for_ui.failed_draft_for_selected(&cache);
             snapshot.display(&app, &cache, &settings, failed_draft, &queue_for_ui);
+            queue_for_ui.push_fan_verification_to_ui(&app);
             queue_for_ui.sync_confirmations_after_snapshot(&app, &cache);
             if preserve_builtin_bri && prev_builtin_bri >= 0 {
                 app.set_builtin_brightness(prev_builtin_bri);
@@ -2768,19 +3047,103 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                         }
                     }
                     Action::FanPreset(profile, enabled) => connect(&mut client).and_then(|c| {
-                        let res = c.set_responsive_fans(*profile, *enabled);
-                        if let Ok(curves) = c.get_fan_curves(*profile) {
-                            queue.set_fan_baseline(Some((*profile, curves.clone())));
-                            fan_readback = Some(curves);
+                        let profile_before = c.get_active_profile().ok().map(|p| p as u32);
+                        if *enabled {
+                            if let Ok(existing) = c.get_fan_curves(*profile) {
+                                queue.maybe_preserve_user_curve(*profile, &existing);
+                            }
                         }
+                        let res = c.set_responsive_fans(*profile, *enabled);
+                        let after_curves = c.get_fan_curves(*profile).ok();
+                        if let Some(ref curves) = after_curves {
+                            queue.set_fan_baseline(Some((*profile, curves.clone())));
+                            fan_readback = Some(curves.clone());
+                        }
+                        let profile_after = c.get_active_profile().ok().map(|p| p as u32);
+                        let err_msg = res.as_ref().err().map(|e| e.to_string());
+                        queue.log_fan_operation(
+                            if *enabled {
+                                "fan_preset_responsive_enable"
+                            } else {
+                                "fan_preset_disable_automatic"
+                            },
+                            profile_before,
+                            profile_after,
+                            after_curves.as_deref(),
+                            kernel_fan_modes().ok(),
+                            err_msg.as_deref(),
+                        );
+                        res
+                    }),
+                    Action::NamedFanPreset(profile, preset) => connect(&mut client).and_then(|c| {
+                        let profile_before = c.get_active_profile().ok().map(|p| p as u32);
+                        if let Ok(existing) = c.get_fan_curves(*profile) {
+                            queue.maybe_preserve_user_curve(*profile, &existing);
+                        }
+                        let res = c.apply_named_fan_preset(*profile, *preset);
+                        let after_curves = match &res {
+                            Ok(curves) => Some(curves.clone()),
+                            Err(_) => c.get_fan_curves(*profile).ok(),
+                        };
+                        if let Some(ref curves) = after_curves {
+                            queue.set_fan_baseline(Some((*profile, curves.clone())));
+                            fan_readback = Some(curves.clone());
+                        }
+                        let profile_after = c.get_active_profile().ok().map(|p| p as u32);
+                        let err_msg = res.as_ref().err().map(|e| e.to_string());
+                        queue.log_fan_operation(
+                            &format!("apply_named_preset:{}", preset.as_id()),
+                            profile_before,
+                            profile_after,
+                            after_curves.as_deref(),
+                            kernel_fan_modes().ok(),
+                            err_msg.as_deref(),
+                        );
+                        res.map(|_| ())
+                    }),
+                    Action::RestoreSavedUserCurves(profile) => connect(&mut client).and_then(|c| {
+                        let profile_before = c.get_active_profile().ok().map(|p| p as u32);
+                        let Some(saved_curves) = queue.take_preserved_user_curve(*profile) else {
+                            return Err(zbus::Error::Failure(
+                                "No preserved user curve found for this profile".into(),
+                            ));
+                        };
+                        let res = c.set_custom_fan_curves(*profile, &saved_curves);
+                        let after_curves = c.get_fan_curves(*profile).ok();
+                        if let Some(ref curves) = after_curves {
+                            queue.set_fan_baseline(Some((*profile, curves.clone())));
+                            fan_readback = Some(curves.clone());
+                        }
+                        let profile_after = c.get_active_profile().ok().map(|p| p as u32);
+                        let err_msg = res.as_ref().err().map(|e| e.to_string());
+                        queue.log_fan_operation(
+                            "restore_preserved_user_curve",
+                            profile_before,
+                            profile_after,
+                            after_curves.as_deref(),
+                            kernel_fan_modes().ok(),
+                            err_msg.as_deref(),
+                        );
                         res
                     }),
                     Action::ResetFanCurves(profile) => connect(&mut client).and_then(|c| {
+                        let profile_before = c.get_active_profile().ok().map(|p| p as u32);
                         let res = c.reset_fan_curves_to_defaults(*profile);
-                        if let Ok(curves) = c.get_fan_curves(*profile) {
+                        let after_curves = c.get_fan_curves(*profile).ok();
+                        if let Some(ref curves) = after_curves {
                             queue.set_fan_baseline(Some((*profile, curves.clone())));
-                            fan_readback = Some(curves);
+                            fan_readback = Some(curves.clone());
                         }
+                        let profile_after = c.get_active_profile().ok().map(|p| p as u32);
+                        let err_msg = res.as_ref().err().map(|e| e.to_string());
+                        queue.log_fan_operation(
+                            "reset_fan_curves_to_defaults",
+                            profile_before,
+                            profile_after,
+                            after_curves.as_deref(),
+                            kernel_fan_modes().ok(),
+                            err_msg.as_deref(),
+                        );
                         res
                     }),
                     Action::ApplyFanCurves {
@@ -2789,21 +3152,30 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                         edits,
                         enable,
                     } => connect(&mut client).and_then(|c| {
+                        let profile_before = c.get_active_profile().ok().map(|p| p as u32);
                         let res = c.apply_fan_curve_edits(*profile, baseline, edits, *enable);
-                        match res {
+                        let after_curves = match &res {
                             Ok(applied) => {
-                                queue.set_fan_baseline(Some((*profile, applied.curves.clone())));
-                                fan_readback = Some(applied.curves);
-                                Ok(())
+                                queue.maybe_preserve_user_curve(*profile, &applied.curves);
+                                Some(applied.curves.clone())
                             }
-                            Err(err) => {
-                                if let Ok(curves) = c.get_fan_curves(*profile) {
-                                    queue.set_fan_baseline(Some((*profile, curves.clone())));
-                                    fan_readback = Some(curves);
-                                }
-                                Err(err)
-                            }
+                            Err(_) => c.get_fan_curves(*profile).ok(),
+                        };
+                        if let Some(ref curves) = after_curves {
+                            queue.set_fan_baseline(Some((*profile, curves.clone())));
+                            fan_readback = Some(curves.clone());
                         }
+                        let profile_after = c.get_active_profile().ok().map(|p| p as u32);
+                        let err_msg = res.as_ref().err().map(|e| e.to_string());
+                        queue.log_fan_operation(
+                            "apply_custom_fan_curves",
+                            profile_before,
+                            profile_after,
+                            after_curves.as_deref(),
+                            kernel_fan_modes().ok(),
+                            err_msg.as_deref(),
+                        );
+                        res.map(|_| ())
                     }),
                     Action::CpuTuning { enabled, context } => connect(&mut client).and_then(|c| {
                         if let Some(detail) = c.set_ppt_enabled_in_context(*enabled, *context)? {
@@ -3037,6 +3409,7 @@ pub fn run(queue: HardwareQueue, ui: Weak<AppWindow>) {
                 let force_ddc = matches!(kind, RefreshKind::Full);
                 let disp_result = display_client(&mut display).and_then(|d| d.snapshot(force_ddc));
                 let mut snapshot = Snapshot::read_with_fallback(&mut client, &mut ppd);
+                queue.reconcile_snapshot_thermal_context(&snapshot);
                 if let (Some(profile), Some(curves)) =
                     (snapshot.profile, snapshot.fan_curves.as_ref())
                 {
@@ -3922,6 +4295,8 @@ impl Action {
             | Self::OneShotCharge
             | Self::Profile(_)
             | Self::FanPreset(_, _)
+            | Self::NamedFanPreset(_, _)
+            | Self::RestoreSavedUserCurves(_)
             | Self::GpuTemperature(_)
             | Self::BuiltinRefresh(_)
             | Self::DisplayRefresh { .. }
@@ -3929,6 +4304,74 @@ impl Action {
             | Self::DisplayOrientation { .. } => {}
         }
     }
+}
+
+fn format_fan_op_line(op: &FanOperationRecord) -> String {
+    let profile_text = match (op.profile_before, op.profile_after) {
+        (Some(a), Some(b)) if a != b => format!(
+            "{} -> {}",
+            Profile::from_u32(a).map_or("?", |p| p.as_str()),
+            Profile::from_u32(b).map_or("?", |p| p.as_str())
+        ),
+        (_, Some(b)) => Profile::from_u32(b).map_or("?".into(), |p| p.as_str().into()),
+        _ => "Unknown".into(),
+    };
+    let kernel = op
+        .kernel_fan_modes
+        .map_or_else(|| "?".into(), |m| format!("[{}, {}]", m[0], m[1]));
+    let err_suffix = op
+        .error
+        .as_deref()
+        .map_or_else(String::new, |e| format!(" · err: {e}"));
+    format!(
+        "{} · {} ({profile_text}) · {} · kernel {kernel}{err_suffix}",
+        op.op_id,
+        op.initiating_action,
+        op.verification_state.label()
+    )
+}
+
+fn format_fan_ops_summary(ops: &[FanOperationRecord]) -> String {
+    if ops.is_empty() {
+        return "No fan control operations logged yet".into();
+    }
+    ops.iter()
+        .rev()
+        .take(4)
+        .map(format_fan_op_line)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn format_incidents_summary(incidents: &[ThermalIncident]) -> String {
+    if incidents.is_empty() {
+        return "No >90°C thermal incidents recorded".into();
+    }
+    incidents
+        .iter()
+        .rev()
+        .take(4)
+        .map(|inc| {
+            let procs = if inc.top_processes.is_empty() {
+                "unknown".into()
+            } else {
+                inc.top_processes
+                    .iter()
+                    .take(3)
+                    .map(|p| format!("{} ({:.0}%)", p.name, p.cpu_percent))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let rec = inc
+                .recovery_seconds_to_below_75c
+                .map_or_else(|| "ongoing".into(), |s| format!("{s:.0}s to <75°C"));
+            format!(
+                "{} · peak {:.1}°C · {} · fans {:?}/{:?} RPM · procs: {procs}",
+                inc.incident_id, inc.peak_temp_c, rec, inc.cpu_fan_rpm, inc.gpu_fan_rpm
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[cfg(test)]
