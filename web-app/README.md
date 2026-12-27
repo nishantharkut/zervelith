@@ -16,8 +16,11 @@ Update these in `index.html` and `script.js`:
 - the "Known problem in 0.3.0" notice, which can go once the Responsive preset fix is released;
 - the Arch note, once `packaging/aur` builds from the new release tag.
 
+## Animations
+Every loop shows something the app does. Elements marked `data-live` animate only while on screen, "Pause animations" stops them all and is remembered, and the system reduced-motion setting turns them off. Prefer `transform` and `opacity`, so the page stays light on laptops.
+
 ## Accuracy
-The simulations never access hardware, and the fan chart shows one check, not a recommended curve. Describe only what the released version does. Screenshots come from the repository.
+The bytes in the Rust section must match `build_set_vcp_packet` in `crates/ddcci-linux/src/transport.rs`, and the example must use that crate's real API. The simulations never access hardware, and the fan chart shows one check, not a recommended curve. Describe only what the released version does. Screenshots come from the repository.
 
 ## Local development
 Run `python3 -m http.server 8000` in this directory, then open `http://localhost:8000`.

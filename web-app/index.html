@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <meta name="theme-color" content="#e7e9ea" />
   <title>Zervelith: laptop and monitor controls for Linux</title>
-  <meta name="description" content="A free Linux app for monitor brightness, refresh rates, fan curves, power profiles and battery limits. Native, open source, no browser runtime." />
+  <meta name="description" content="A free Linux app for monitor brightness, refresh rates, fan curves, power profiles and battery limits. Written in Rust with its own I²C monitor crate." />
   <link rel="canonical" href="https://nishantharkut.github.io/zervelith/" />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://nishantharkut.github.io/zervelith/" />
@@ -31,8 +31,9 @@
     <div class="wrap header">
       <a class="brand" href="#main"><img alt="" height="32" src="assets/zervelith.svg" width="32" />Zervelith</a>
       <nav aria-label="Main navigation">
+        <a href="#rust">Rust crate</a>
         <a href="#features">Features</a>
-        <a href="#compatibility">Compatibility</a>
+        <a class="wide-only" href="#compatibility">Compatibility</a>
         <a href="engineering.html">How it works</a>
         <a href="#install">Install</a>
       </nav>
@@ -45,9 +46,9 @@
       <div class="wrap hero-grid">
         <div class="hero-copy">
           <h1 id="hero-title">Your laptop and monitors, under control on Linux.</h1>
-          <p>Set the real backlight on an external monitor, change refresh rates, shape fan curves and limit battery charging. One small native app, free and open source.</p>
+          <p>Set the real backlight on external monitors over I²C, change refresh rates, shape fan curves and limit battery charging. Written in Rust, free and open source.</p>
           <div class="actions">
-            <a class="button primary" href="#install">Download for Linux</a>
+            <a class="button primary" href="#install">Download for Linux <svg aria-hidden="true" class="download" viewBox="0 0 24 24"><path class="drop" d="M12 3v12m-5-5 5 5 5-5"/><path d="M4 20h16"/></svg></a>
             <a class="button quiet" href="#demo">Try the brightness demo</a>
           </div>
           <p class="hero-support">Works on GNOME, KDE Plasma 6, Hyprland, Sway and X11. Fan and power controls need a supported ASUS laptop.</p>
@@ -58,17 +59,17 @@
           </button>
         </div>
       </div>
-      <div class="view-strip">
-        <div aria-label="Application screenshots" class="wrap view-tabs" role="tablist">
-          <button aria-controls="product-panel" aria-selected="true" data-view="display" id="tab-display" role="tab"><strong>Displays</strong><span>Brightness, refresh rate, colour and input for every screen.</span></button>
-          <button aria-controls="product-panel" aria-selected="false" data-view="overview" id="tab-overview" role="tab" tabindex="-1"><strong>Overview</strong><span>Temperatures, fans, power profile and GPU state together.</span></button>
-          <button aria-controls="product-panel" aria-selected="false" data-view="cooling" id="tab-cooling" role="tab" tabindex="-1"><strong>Cooling</strong><span>Eight-point CPU and GPU fan curves on supported ASUS laptops.</span></button>
-          <button aria-controls="product-panel" aria-selected="false" data-view="battery" id="tab-battery" role="tab" tabindex="-1"><strong>Battery</strong><span>Charge limits, and profiles that follow the charger.</span></button>
+      <div class="view-strip" data-live>
+        <div aria-label="Application screenshots" class="wrap view-tabs auto" role="tablist">
+          <button aria-controls="product-panel" aria-selected="true" data-view="display" id="tab-display" role="tab"><strong><svg aria-hidden="true" class="icon icon-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.2"/><path class="rays" d="M12 2.5v2.6M12 18.9v2.6M2.5 12h2.6M18.9 12h2.6M5.3 5.3l1.8 1.8M16.9 16.9l1.8 1.8M18.7 5.3l-1.8 1.8M7.1 16.9l-1.8 1.8"/></svg>Displays</strong><span>Brightness, refresh rate, colour and input for every screen.</span></button>
+          <button aria-controls="product-panel" aria-selected="false" data-view="overview" id="tab-overview" role="tab" tabindex="-1"><strong><svg aria-hidden="true" class="icon icon-pulse" viewBox="0 0 24 24"><path class="base-line" d="M2 13h5l3-8 4 14 3-6h5"/><path class="trace" pathLength="100" d="M2 13h5l3-8 4 14 3-6h5"/></svg>Overview</strong><span>Temperatures, fans, power profile and GPU state together.</span></button>
+          <button aria-controls="product-panel" aria-selected="false" data-view="cooling" id="tab-cooling" role="tab" tabindex="-1"><strong><svg aria-hidden="true" class="icon icon-fan" viewBox="0 0 24 24"><g class="blades"><path d="M12 12C7.5 9 8 3 12.5 3c3.5 0 3.5 5-.5 9Z"/><path d="M12 12C7.5 9 8 3 12.5 3c3.5 0 3.5 5-.5 9Z" transform="rotate(120 12 12)"/><path d="M12 12C7.5 9 8 3 12.5 3c3.5 0 3.5 5-.5 9Z" transform="rotate(240 12 12)"/></g></svg>Cooling</strong><span>Eight-point CPU and GPU fan curves on supported ASUS laptops.</span></button>
+          <button aria-controls="product-panel" aria-selected="false" data-view="battery" id="tab-battery" role="tab" tabindex="-1"><strong><svg aria-hidden="true" class="icon icon-battery" viewBox="0 0 24 24"><rect x="2" y="6.5" width="17.5" height="11" rx="2.5"/><path d="M22 10.5v3"/><rect class="charge" x="4.5" y="9" width="12.5" height="6" rx="1"/></svg>Battery</strong><span>Charge limits, and profiles that follow the charger.</span></button>
         </div>
       </div>
     </section>
 
-    <section class="desk" id="demo" aria-labelledby="demo-title">
+    <section class="desk" data-live id="demo" aria-labelledby="demo-title">
       <div class="wrap">
         <div class="desk-head">
           <h2 id="demo-title">One slider. Every screen in the room.</h2>
@@ -79,50 +80,110 @@
           <div class="laptop"><div class="screen"><span id="internal-screen-value">80%</span></div><i class="base"></i></div>
         </div>
         <div class="desk-controls">
-          <div class="slider"><label for="external">External monitor</label><output for="external" id="external-value">80%</output><input id="external" max="100" min="0" type="range" value="80" /></div>
-          <div class="slider"><label for="internal">Laptop screen</label><output for="internal" id="internal-value">80%</output><input id="internal" max="100" min="0" type="range" value="80" /></div>
-          <div class="slider"><label for="floor">Monitor minimum</label><output for="floor" id="floor-value">0%</output><input aria-describedby="floor-help" id="floor" max="80" min="0" type="range" value="0" /></div>
+          <div class="slider"><label for="external">External monitor</label><output aria-live="off" for="external" id="external-value">80%</output><input id="external" max="100" min="0" type="range" value="80" /></div>
+          <div class="slider"><label for="internal">Laptop screen</label><output aria-live="off" for="internal" id="internal-value">80%</output><input id="internal" max="100" min="0" type="range" value="80" /></div>
+          <div class="slider"><label for="floor">Monitor minimum</label><output aria-live="off" for="floor" id="floor-value">0%</output><input aria-describedby="floor-help" id="floor" max="80" min="0" type="range" value="0" /></div>
           <div class="link-control"><span id="link-label">Link both screens</span><button aria-checked="true" aria-labelledby="link-label" class="switch" id="link-toggle" role="switch" type="button"><span></span></button></div>
         </div>
-        <p class="desk-note" id="floor-help">Some monitors flicker or go black when set too low. The minimum keeps yours above that point: the slider at <strong id="normalized-value">80%</strong> sets the backlight to <strong id="hardware-value">80%</strong>. <button class="text-button" id="reset-demo" type="button">Reset demo</button></p>
+        <p class="desk-note" id="floor-help">Some monitors flicker or go black when set too low. The minimum keeps yours above that point: the slider at <strong id="normalized-value">80%</strong> sets the backlight to <strong id="hardware-value">80%</strong>. <button class="text-button" id="reset-demo" type="button">Reset demo</button> <button class="text-button" data-motion type="button">Pause animations</button></p>
       </div>
     </section>
 
-    <section class="wrap section" aria-labelledby="care-title">
-      <h2 id="care-title">Careful with your hardware.</h2>
-      <div class="section-body care">
-        <div><h3>It checks which monitor it’s talking to</h3><p>If you unplug or swap a monitor while a change is waiting, Zervelith rejects it instead of sending it to the wrong screen.</p></div>
-        <div><h3>It lets a sleeping GPU sleep</h3><p>Zervelith checks whether the NVIDIA GPU is awake before asking for its temperature, so reading sensors doesn’t wake it up.</p></div>
-        <div><h3>It refuses fan curves that are too slow</h3><p>A custom curve has to reach at least 88% fan speed by 80°C and full speed by 88°C, or it won’t be applied.</p></div>
-        <a class="link" href="engineering.html">See how these checks work</a>
+    <section class="rust" data-live id="rust" aria-labelledby="rust-title">
+      <div class="wrap">
+        <div class="wire">
+          <div class="wire-head"><h3>What the monitor receives</h3><p>The bytes our crate builds for the brightness above, on a monitor with the usual 0–100 range.</p></div>
+          <svg aria-hidden="true" class="wave" preserveAspectRatio="none" viewBox="0 0 720 76"><path class="clock" id="wave-clock"/><path class="data" id="wave-data"/></svg>
+          <ol class="bytes" aria-label="The eight bytes of a brightness command"><li><code>6e</code><span>Monitor</span></li><li><code>51</code><span>Computer</span></li><li><code>84</code><span>Length</span></li><li><code>03</code><span>Set value</span></li><li><code>10</code><span>Brightness</span></li><li><code>00</code><span>High byte</span></li><li class="changes"><code id="byte-level">50</code><span>Level</span></li><li class="changes"><code id="byte-check">f8</code><span>Checksum</span></li></ol>
+          <i aria-hidden="true" class="scan"></i>
+        </div>
+        <div class="rust-grid">
+          <div class="rust-copy">
+            <h2 id="rust-title">Rust, all the way down to the I²C bus.</h2>
+            <p>Zervelith doesn’t wrap another monitor tool. It has its own crate, <code>ddcci-linux</code>, that opens <code>/dev/i2c</code> and speaks the DDC/CI protocol itself. The app on top is Rust too, with a native Slint interface.</p>
+            <ul>
+              <li><strong>One runtime dependency.</strong> The crate needs only <code>libc</code>.</li>
+              <li><strong>Built for real monitors.</strong> It handles LG and ASUS firmware quirks, and falls back to <code>ddcutil</code> if direct access fails.</li>
+              <li><strong>Yours to use.</strong> MIT or Apache-2.0, separate from the GPL app.</li>
+            </ul>
+            <a class="button light" href="https://github.com/nishantharkut/zervelith/tree/main/crates/ddcci-linux">Browse the crate</a>
+          </div>
+          <div class="sample">
+            <p>Set a monitor to 80% from your own Rust program</p>
+            <pre tabindex="0" aria-label="Rust example"><code><b>use</b> ddcci_linux::{DdcError, LinuxI2cTransport, MccsMonitor};
+
+<b>fn</b> main() -> Result&lt;(), DdcError&gt; {
+    <b>let</b> bus = LinuxI2cTransport::open_target(Some(<i>"HDMI-1"</i>), None)?;
+    <b>let mut</b> monitor = MccsMonitor::new(bus);
+    monitor.set_brightness(<i>80</i>, <i>true</i>)
+}</code></pre>
+            <p class="dep">Add it with <code>cargo add ddcci-linux --git https://github.com/nishantharkut/zervelith</code></p>
+          </div>
+        </div>
       </div>
     </section>
 
-    <section class="wrap section" id="features" aria-labelledby="features-title">
-      <h2 id="features-title">Everything you can control.</h2>
-      <dl class="section-body features">
-        <div><dt>Displays</dt><dd>Independent or linked brightness, a minimum level for each monitor, resolution, refresh rate, rotation, and separate refresh rates for charger and battery. Panel overdrive on supported ASUS laptops.</dd></div>
-        <div><dt>Monitor settings</dt><dd>Contrast, colour presets, RGB gain, warm and cool tint, input, scaling, standby, speaker volume and mute.</dd></div>
-        <div><dt>Power</dt><dd>Quiet, balanced and performance profiles. CPU power limits, NVIDIA thermal target and Dynamic Boost on supported ASUS laptops.</dd></div>
-        <div><dt>Graphics</dt><dd>GPU mode switching, with the option to cancel a queued change, plus NVIDIA power state and the outputs it drives.</dd></div>
-        <div><dt>Cooling</dt><dd>CPU and GPU temperatures, fan speeds, two minutes of history, automatic cooling and an eight-point curve editor for each fan.</dd></div>
-        <div><dt>Battery</dt><dd>Health, cycle count, charge limits from 20 to 100%, a one-time full charge, and profiles that change with the charger.</dd></div>
-        <div><dt>Keyboard lighting</dt><dd>Brightness, effects and any static colour on supported ASUS Aura keyboards.</dd></div>
-        <div><dt>Desktop and terminal</dt><dd>System tray, light and dark themes, start at login, and commands you can bind to keyboard shortcuts.</dd></div>
-      </dl>
+    <section class="wrap band" aria-labelledby="care-title">
+      <div class="band-head"><h2 id="care-title">Careful with your hardware.</h2><p>Three checks run before anything reaches your laptop or monitor. <a class="link" href="engineering.html">See how they work</a></p></div>
+      <div class="care" data-live>
+        <div><div class="stage"><svg aria-hidden="true" class="glyph" viewBox="0 0 96 64"><path class="wire" d="M6 32h38"/><circle class="packet" cx="6" cy="32" r="4"/><rect class="panel" x="46" y="12" width="46" height="32" rx="4"/><rect class="lit" x="50" y="16" width="38" height="24" rx="2"/><path class="wire" d="M69 44v8M58 53h22"/></svg></div><h3>It checks which monitor it’s talking to</h3><p>If you unplug or swap a monitor while a change is waiting, Zervelith rejects it instead of sending it to the wrong screen.</p></div>
+        <div><div class="stage"><svg aria-hidden="true" class="glyph" viewBox="0 0 96 64"><path class="wire" d="M36 6v8M48 6v8M60 6v8M36 50v8M48 50v8M60 50v8M22 20h-8M22 32h-8M22 44h-8M74 20h8M74 32h8M74 44h8"/><rect class="panel" x="22" y="14" width="52" height="36" rx="5"/><circle class="breath" cx="48" cy="32" r="7"/></svg></div><h3>It lets a sleeping GPU sleep</h3><p>Zervelith checks whether the NVIDIA GPU is awake before asking for its temperature, so reading sensors doesn’t wake it up.</p></div>
+        <div><div class="stage"><svg aria-hidden="true" class="glyph" viewBox="0 0 96 64"><path class="wire" d="M10 6v48h80"/><path class="limit" d="M66 6v48"/><path class="curve" pathLength="100" d="M12 48C34 46 44 38 54 26S70 11 88 10"/></svg></div><h3>It refuses fan curves that are too slow</h3><p>A custom curve has to reach at least 88% fan speed by 80°C and full speed by 88°C, or it won’t be applied.</p></div>
+      </div>
+    </section>
+
+    <section class="features" id="features" aria-labelledby="features-title">
+      <div class="wrap">
+        <div class="band-head"><h2 id="features-title">Everything you can control.</h2><p>What appears in the app depends on your hardware. The ASUS controls need a supported model.</p></div>
+        <div class="mosaic">
+          <div class="tile t-cooling" data-live>
+            <div class="tile-copy"><h3>Cooling</h3><p>Shape an eight-point curve for each fan on supported ASUS laptops, or leave it on automatic. Temperatures and fan speeds stay on a two-minute chart.</p></div>
+            <svg aria-hidden="true" class="curve-art" viewBox="0 0 640 250"><path class="grid" d="M0 50h640M0 110h640M0 170h640M0 230h640M80 0v250M200 0v250M320 0v250M440 0v250M560 0v250"/><path class="area" d="M0 226C120 216 170 196 240 166S380 122 440 58 540 14 640 12V250H0Z"/><path class="line" d="M0 226C120 216 170 196 240 166S380 122 440 58 540 14 640 12"/><circle class="halo" r="16"/><circle class="dot" r="7"/></svg>
+          </div>
+          <div class="tile t-displays">
+            <div class="tile-copy"><h3>Displays</h3><p>Resolution, refresh rate and rotation for every screen. Run 144 Hz on the charger and 60 Hz on battery, switched for you.</p></div>
+            <div class="crop"><img alt="" height="780" loading="lazy" src="assets/display-controls.png" width="620" /></div>
+          </div>
+          <div class="tile t-battery" data-live>
+            <div class="tile-copy"><h3>Battery</h3><p>Stop charging anywhere from 20 to 100%, with a one-time full charge for travel. Check health and cycle count too.</p></div>
+            <div aria-hidden="true" class="cell"><i></i><span>Stops at 80%</span></div>
+          </div>
+          <div class="tile t-keys" data-live>
+            <div class="tile-copy"><h3>Keyboard lighting</h3><p>Brightness, effects and any colour you like on supported ASUS Aura keyboards.</p></div>
+            <div aria-hidden="true" class="keyboard"><i></i></div>
+          </div>
+          <div class="tile t-monitor" data-live>
+            <div class="tile-copy"><h3>Monitor settings</h3><p>Contrast, colour, input, standby and speaker volume, without reaching for the buttons behind the screen.</p></div>
+            <div aria-hidden="true" class="gains"><div><i></i></div><div><i></i></div><div><i></i></div></div>
+          </div>
+          <div class="tile t-power" data-live>
+            <div class="tile-copy"><h3>Power and graphics</h3><p>Switch profiles by hand or with the charger. Set CPU power limits and GPU mode on supported ASUS laptops.</p></div>
+            <div aria-hidden="true" class="modes"><i></i><span>Quiet</span><span>Balanced</span><span>Performance</span></div>
+          </div>
+          <div class="tile t-terminal" data-live>
+            <div class="tile-copy"><h3>Shortcuts</h3><p>Bind commands to any key. There’s a system tray, light and dark themes, and start at login.</p></div>
+            <div aria-hidden="true" class="prompt"><code>tuf-gui --cycle-profile</code></div>
+          </div>
+        </div>
+      </div>
     </section>
 
     <section class="compat" id="compatibility" aria-labelledby="compat-title">
       <div class="wrap">
-        <div class="compat-head">
-          <h2 id="compat-title">Will it work on my machine?</h2>
-          <p>It depends on what you have. The app hides or disables controls your hardware doesn’t offer.</p>
-        </div>
-        <div class="compat-grid">
-          <div><h3>Any Linux laptop</h3><p>Screen brightness, refresh rate, power profiles, battery health and the sensors your kernel supports.</p><p class="needs">Needs nothing extra.</p></div>
-          <div><h3>External monitors</h3><p>Brightness, contrast, colour, input and sound, where the monitor offers them.</p><p class="needs">Needs DDC/CI, usually a setting in the monitor’s own menu.</p></div>
-          <div><h3>Supported ASUS laptops</h3><p>Fan curves, power limits, GPU modes, charge limits, panel overdrive and keyboard lighting.</p><p class="needs">Needs asusd. Your model decides which controls appear.</p></div>
-        </div>
+        <div class="band-head"><h2 id="compat-title">Will it work on my machine?</h2><p>Find your hardware below. Exact controls still depend on your model, drivers and desktop.</p></div>
+        <div class="table-wrap" tabindex="0" role="region" aria-labelledby="compat-title"><table>
+          <thead><tr><td></td><th scope="col">Linux laptop<small>Nothing extra needed</small></th><th scope="col">External monitor<small>Needs DDC/CI turned on</small></th><th scope="col">ASUS laptop<small>Supported model with asusd</small></th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Screen brightness</th><td><svg class="yes" role="img" aria-label="Yes" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg></td><td><svg class="yes" role="img" aria-label="Yes" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg></td><td><svg class="yes" role="img" aria-label="Yes" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg></td></tr>
+            <tr><th scope="row">Refresh rate and rotation</th><td><svg class="yes" role="img" aria-label="Yes" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg></td><td><svg class="yes" role="img" aria-label="Yes" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg></td><td><svg class="yes" role="img" aria-label="Yes" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg></td></tr>
+            <tr><th scope="row">Contrast, colour, input and sound</th><td><span class="no" role="img" aria-label="No"></span></td><td><svg class="yes" role="img" aria-label="Yes" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg></td><td><span class="no" role="img" aria-label="No"></span></td></tr>
+            <tr><th scope="row">Power profiles</th><td><svg class="yes" role="img" aria-label="Yes" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg></td><td><span class="no" role="img" aria-label="No"></span></td><td><svg class="yes" role="img" aria-label="Yes" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg></td></tr>
+            <tr><th scope="row">Battery health and temperatures</th><td><svg class="yes" role="img" aria-label="Yes" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg></td><td><span class="no" role="img" aria-label="No"></span></td><td><svg class="yes" role="img" aria-label="Yes" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg></td></tr>
+            <tr><th scope="row">Fan curves and power limits</th><td><span class="no" role="img" aria-label="No"></span></td><td><span class="no" role="img" aria-label="No"></span></td><td><svg class="yes" role="img" aria-label="Yes" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg></td></tr>
+            <tr><th scope="row">GPU modes and charge limits</th><td><span class="no" role="img" aria-label="No"></span></td><td><span class="no" role="img" aria-label="No"></span></td><td><svg class="yes" role="img" aria-label="Yes" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg></td></tr>
+            <tr><th scope="row">Keyboard lighting</th><td><span class="no" role="img" aria-label="No"></span></td><td><span class="no" role="img" aria-label="No"></span></td><td><svg class="yes" role="img" aria-label="Yes" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg></td></tr>
+          </tbody>
+        </table></div>
         <p class="compat-foot">Tried it on your machine? <a href="https://github.com/nishantharkut/zervelith/issues/new/choose">Tell us what worked</a>, or read the <a href="https://github.com/nishantharkut/zervelith#compatibility">full compatibility notes</a>.</p>
       </div>
     </section>
@@ -132,6 +193,7 @@
         <h2 id="install-title">Install Zervelith.</h2>
         <p>Version 0.3.0, for 64-bit Intel and AMD computers.</p>
         <div class="notice" role="note"><h3>Known problem in 0.3.0</h3><p>Avoid the <strong>Responsive</strong> fan preset. Turning it off and on again can make the fans louder each time. Use Automatic or your own curve instead.</p></div>
+        <img alt="Zervelith battery settings in the light theme" class="install-shot" height="780" loading="lazy" src="assets/battery-light.png" width="620" />
       </div>
       <ol class="section-body steps">
         <li>
@@ -172,6 +234,7 @@ curl -fLO "$base/tuf-gui_0.3.0-1_amd64.deb" &amp;&amp;
         <a href="https://github.com/nishantharkut/zervelith/blob/main/docs/ROADMAP.md">Roadmap</a>
         <a href="https://github.com/nishantharkut/zervelith/issues">Report a problem</a>
         <a href="https://github.com/nishantharkut/zervelith">Source code</a>
+        <button class="text-button" data-motion type="button">Pause animations</button>
       </nav>
     </div>
   </footer>
