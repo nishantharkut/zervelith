@@ -2174,11 +2174,11 @@ mod tests {
         i_slint_backend_testing::init_no_event_loop();
         let app = AppWindow::new().unwrap();
         let queue = HardwareQueue::new();
-        queue.preset_gate().set_board_name(Some("FA507NU".into()));
         wire_controls(&app, &queue);
         app.set_profile_id(0);
-        assert!(app.get_fan_presets_tested());
 
+        // The first request opens the confirmation.
+        app.invoke_fan_named_preset_requested("balanced_dev".into());
         app.invoke_fan_named_preset_requested("balanced_dev".into());
         assert_eq!(app.get_fan_sync_state().as_str(), "Applying");
         let (actions, _) = queue.drain_test_state();
@@ -2261,7 +2261,7 @@ mod tests {
     #[test]
     fn an_untested_board_confirms_before_applying_a_named_preset() {
         i_slint_backend_testing::init_no_event_loop();
-        for board in [Some("FA506IU"), None] {
+        for board in [Some("FA507NU"), Some("FA506IU"), None] {
             let app = AppWindow::new().unwrap();
             let queue = HardwareQueue::new();
             queue.preset_gate().set_board_name(board.map(String::from));
