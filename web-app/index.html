@@ -162,7 +162,7 @@
           </div>
           <div class="tile t-terminal" data-live>
             <div class="tile-copy"><h3>Shortcuts</h3><p>Bind commands to any key. There’s a system tray, light and dark themes, and start at login.</p></div>
-            <div aria-hidden="true" class="prompt"><code>tuf-gui --cycle-profile</code></div>
+            <div aria-hidden="true" class="prompt"><code>--cycle-profile</code></div>
           </div>
         </div>
       </div>
@@ -204,23 +204,21 @@
           <h3>Download and install</h3>
           <div aria-label="Installation method" class="install-tabs" role="tablist">
             <button aria-controls="install-panel" aria-selected="true" data-install="deb" id="install-deb" role="tab">Debian and Ubuntu</button>
-            <button aria-controls="install-panel" aria-selected="false" data-install="portable" id="install-portable" role="tab" tabindex="-1">Portable</button>
             <button aria-controls="install-panel" aria-selected="false" data-install="source" id="install-source" role="tab" tabindex="-1">From source</button>
           </div>
           <div aria-labelledby="install-deb" id="install-panel" role="tabpanel">
-            <p id="install-note">For Ubuntu 22.04, Debian 12 or newer. This downloads the package, checks it, then installs it.</p>
-            <div class="code-area"><button id="copy" type="button">Copy</button><pre tabindex="0" aria-label="Installation commands"><code id="install-code">base=https://github.com/nishantharkut/zervelith/releases/download/v0.3.0
-curl -fLO "$base/tuf-gui_0.3.0-1_amd64.deb" &amp;&amp;
-  curl -fLO "$base/SHA256SUMS" &amp;&amp;
+            <p id="install-note">For Ubuntu 22.04, Debian 12 or newer. Download the .deb package and SHA256SUMS, then run this to check the package and install it.</p>
+            <a class="button primary" href="https://github.com/nishantharkut/zervelith/releases/tag/v0.3.0" id="download-link">Open the download page</a>
+            <div class="code-area"><button id="copy" type="button">Copy</button><pre tabindex="0" aria-label="Installation commands"><code id="install-code">cd ~/Downloads &amp;&amp;
   sha256sum --check --ignore-missing SHA256SUMS &amp;&amp;
-  sudo apt install ./tuf-gui_0.3.0-1_amd64.deb</code></pre></div>
+  sudo apt install ./*_0.3.0-1_amd64.deb</code></pre></div>
             <span class="visually-hidden" id="copy-status" role="status"></span>
           </div>
-          <p class="small">On Arch, build from source for now. The Arch package returns with the next release.</p>
+          <p class="small">On Arch, build from source for now. The download page also has a portable archive for other distributions.</p>
         </li>
         <li>
           <h3>See what it found</h3>
-          <p>Run <code id="run-command">tuf-gui --diagnose</code> for a report of your screens and sensors, with personal details removed. <span id="run-note">Version 0.3.0 still uses the app’s old name, tuf-gui, in the terminal.</span></p>
+          <p>Open Zervelith from your app menu. Overview shows your temperatures and fans, and Display shows each screen it can control.</p>
           <p>Monitor not responding? <a href="https://github.com/nishantharkut/zervelith#installation">Check the monitor permission steps</a>.</p>
         </li>
       </ol>

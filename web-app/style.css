@@ -1331,7 +1331,7 @@ input[type="range"]::-moz-range-thumb {
   border-left: 10px solid var(--ember);
   background: #0c0e0f;
   transform: translateX(100%);
-  animation: type 7s steps(23) infinite;
+  animation: type 7s steps(15) infinite;
 }
 
 @keyframes type {
@@ -1478,6 +1478,10 @@ table :is(td, th):last-child {
 .steps p a,
 .steps p code {
   color: var(--ink);
+}
+
+#download-link {
+  margin-top: 16px;
 }
 
 .steps .small {
