@@ -64,6 +64,12 @@
     <keyword>TUF</keyword>
   </keywords>
   <releases>
+    <release version="0.3.1" date="2026-12-27">
+      <url type="details">https://github.com/nishantharkut/zervelith/releases/tag/v0.3.1</url>
+      <description>
+        <p>Fixes the Responsive fan preset, which raised fan speed towards 100% each time it was used. If your fans are already too loud, choose Restore Firmware Curves in Cooling, then apply Responsive Preset again. This release also completes the rename from tuf-gui to zervelith.</p>
+      </description>
+    </release>
     <release version="0.3.0" date="2026-12-07">
       <url type="details">https://github.com/nishantharkut/zervelith/releases/tag/v0.3.0</url>
       <description>

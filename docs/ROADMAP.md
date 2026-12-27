@@ -4,9 +4,8 @@ This roadmap captures planned improvements for upcoming **Zervelith** patch and 
 
 ---
 
-## Next Patch (`v0.3.1`) — Distribution, Packaging & Quirks
+## Next Patches (`v0.3.x`) — Distribution, Packaging & Quirks
 
-- **Zervelith-only release artifacts:** Cut the next release tag so published `.deb` (`replaces: tuf-gui`), portable `.tar.gz`, AppStream metainfo (`io.github.nishantharkut.Zervelith`), and binary (`zervelith`) names match the repository everywhere.
 - **AUR publication:** Update `pkgver` / `sha256sums` in [`packaging/aur/PKGBUILD`](../packaging/aur/PKGBUILD) to match the next release tag (including bundled `udev` and `modules-load.d` rules) and publish `zervelith` to the Arch User Repository.
 - **Fedora & Nix packaging:** Add `.rpm` / COPR packaging spec and a `flake.nix` for NixOS users.
 - **`ddcci-linux` standalone crate readiness:** Evaluate renaming `crates/ddcci-linux` (e.g., to `ddcci-i2c` or `mccs-linux`) prior to independent `crates.io` publication so it does not collide in searches with the out-of-tree `ddcci-driver-linux` kernel module.
