@@ -14,6 +14,15 @@ pub(crate) const COMPOSITOR_TIMEOUT: Duration = Duration::from_secs(10);
 /// `wpctl` only talks to the local `PipeWire` socket, and volume sliders call it often.
 pub(crate) const WPCTL_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Ends the message of a change that was stopped part way, so that callers can recognise it.
+const UNKNOWN_RESULT: &str = "the result of this change is unknown";
+
+/// Whether `error` means that a tool was stopped while making a change, which may still have
+/// happened. Such a change must not be repeated automatically.
+pub fn change_result_is_unknown(error: &Error) -> bool {
+    matches!(error, Error::Failure(message) if message.ends_with(UNKNOWN_RESULT))
+}
+
 /// Whether a detection probe selects its backend. A hung tool still belongs to this session:
 /// selecting it makes the following call report the timeout by name, where a fallback backend
 /// would only say that it cannot do the job.
@@ -38,9 +47,9 @@ pub(crate) fn run_change(
             let _ = io::stderr().write_all(&out.stderr);
             Ok(out.status)
         }
-        Err(error) if error.kind() == ErrorKind::TimedOut => Err(Error::Failure(format!(
-            "{error}; the result of this change is unknown"
-        ))),
+        Err(error) if error.kind() == ErrorKind::TimedOut => {
+            Err(Error::Failure(format!("{error}; {UNKNOWN_RESULT}")))
+        }
         Err(error) => Err(Error::Failure(describe(error))),
     }
 }
@@ -60,8 +69,13 @@ mod tests {
     #[test]
     fn timed_out_change_names_the_tool_and_is_unknown() {
         let error = run_change(&mut hung(), SHORT, |e| format!("Failed to run it: {e}"));
+        let error = error.unwrap_err();
+        assert!(change_result_is_unknown(&error));
+        assert!(!change_result_is_unknown(&Error::Failure(
+            "xrandr rejected display change".into()
+        )));
         assert_eq!(
-            error.unwrap_err(),
+            error,
             Error::Failure(
                 "sleep did not respond within 0.3s and was stopped; \
                  the result of this change is unknown"
