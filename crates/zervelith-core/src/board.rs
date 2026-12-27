@@ -17,7 +17,11 @@ pub fn read_board_name(path: &Path) -> Option<String> {
 
 /// Returns whether `preset` has been tested on this board. An unknown board counts as untested.
 pub fn preset_tested_on(preset: FanPresetKind, board_name: Option<&str>) -> bool {
-    board_name.is_some_and(|name| preset.tested_boards().contains(&name))
+    is_listed(preset.tested_boards(), board_name)
+}
+
+fn is_listed(boards: &[&str], board_name: Option<&str>) -> bool {
+    board_name.is_some_and(|name| boards.contains(&name))
 }
 
 #[cfg(test)]
@@ -25,25 +29,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_preset_is_tested_on_a_listed_board() {
-        for preset in FanPresetKind::ALL {
-            assert!(preset_tested_on(preset, Some("FA507NU")));
+    fn only_an_exact_listed_name_counts_as_tested() {
+        let boards = ["FA507NU"];
+        assert!(is_listed(&boards, Some("FA507NU")));
+        for board in ["FA507NV", "FA507", "fa507nu", "GA402XV"] {
+            assert!(!is_listed(&boards, Some(board)), "{board}");
         }
+        assert!(!is_listed(&boards, None));
     }
 
+    /// Change this only with a test report, as CONTRIBUTING.md describes.
     #[test]
-    fn a_different_board_is_untested() {
+    fn no_preset_claims_a_tested_board_yet() {
         for preset in FanPresetKind::ALL {
-            for board in ["FA507NV", "FA507", "fa507nu", "GA402XV"] {
-                assert!(!preset_tested_on(preset, Some(board)), "{board}");
-            }
-        }
-    }
-
-    #[test]
-    fn a_missing_board_name_is_untested() {
-        for preset in FanPresetKind::ALL {
-            assert!(!preset_tested_on(preset, None));
+            assert!(preset.tested_boards().is_empty());
+            assert!(!preset_tested_on(preset, Some("FA507NU")));
         }
     }
 

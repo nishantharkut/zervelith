@@ -74,7 +74,7 @@ impl FanPresetKind {
     /// See CONTRIBUTING.md before adding one.
     pub const fn tested_boards(self) -> &'static [&'static str] {
         match self {
-            Self::BalancedDev | Self::QuietBattery | Self::HeavyDev => &["FA507NU"],
+            Self::BalancedDev | Self::QuietBattery | Self::HeavyDev => &[],
         }
     }
 

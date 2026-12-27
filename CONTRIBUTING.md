@@ -48,11 +48,11 @@ Formatting follows [`rustfmt.toml`](rustfmt.toml) (`edition = "2021"`, `max_widt
 
 ## Fan Preset Test Results
 
-The "Quiet / Battery", "Balanced Dev" and "Heavy Dev" fan presets were developed on one laptop board. `FanPresetKind::tested_boards` in [`crates/zervelith-core/src/dbus/asus_client.rs`](crates/zervelith-core/src/dbus/asus_client.rs) lists the boards each preset has been tested on. On any other board, or when the board name cannot be read, the app shows "Not tested on this model" and asks for confirmation before applying a preset.
+The "Quiet / Battery", "Balanced Dev" and "Heavy Dev" fan presets were developed for one laptop board, `FA507NU` (ASUS TUF A15), but have no recorded test on it or any other board. `FanPresetKind::tested_boards` in [`crates/zervelith-core/src/dbus/asus_client.rs`](crates/zervelith-core/src/dbus/asus_client.rs) lists the boards each preset has been tested on. On any other board, or when the board name cannot be read, the app shows "Not tested on this model" and asks for confirmation before applying a preset.
 
 | Board | Presets | Record |
 | --- | --- | --- |
-| `FA507NU` (ASUS TUF A15) | All three | The board the presets were developed on |
+| None yet | | |
 
 To add your model, open an issue with the following. Test only a laptop you own, at your own risk, and switch back to "Automatic (BIOS)" if temperatures or fan behaviour worry you.
 

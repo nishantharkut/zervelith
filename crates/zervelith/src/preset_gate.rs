@@ -9,11 +9,21 @@ use crate::AppWindow;
 /// How long a confirmation stays open, the same as for the firmware curve reset.
 pub const CONFIRM_WINDOW: Duration = Duration::from_secs(4);
 
-#[derive(Default)]
 pub struct PresetGate {
     board_name: Option<String>,
+    is_tested: fn(FanPresetKind, Option<&str>) -> bool,
     /// The preset and profile awaiting confirmation, and until when.
     armed: Option<(FanPresetKind, u32, Instant)>,
+}
+
+impl Default for PresetGate {
+    fn default() -> Self {
+        Self {
+            board_name: None,
+            is_tested: preset_tested_on,
+            armed: None,
+        }
+    }
 }
 
 impl PresetGate {
@@ -31,7 +41,7 @@ impl PresetGate {
             .is_some_and(|(kind, for_profile, deadline)| {
                 kind == preset && for_profile == profile && now <= deadline
             });
-        if confirmed || preset_tested_on(preset, self.board_name.as_deref()) {
+        if confirmed || (self.is_tested)(preset, self.board_name.as_deref()) {
             return true;
         }
         self.armed = Some((preset, profile, now + CONFIRM_WINDOW));
@@ -47,7 +57,7 @@ impl PresetGate {
         app.set_fan_presets_tested(
             FanPresetKind::ALL
                 .iter()
-                .all(|&preset| preset_tested_on(preset, board)),
+                .all(|&preset| (self.is_tested)(preset, board)),
         );
         let armed = self.armed.filter(|&(_, _, deadline)| now <= deadline);
         app.set_fan_preset_armed(armed.map_or("", |(preset, _, _)| preset.as_id()).into());
@@ -67,14 +77,22 @@ mod tests {
         gate
     }
 
+    /// No preset lists a tested board yet, so this stands in for one.
+    fn tested_gate() -> PresetGate {
+        PresetGate {
+            is_tested: |_, _| true,
+            ..PresetGate::default()
+        }
+    }
+
     #[test]
     fn a_tested_board_applies_at_once() {
-        assert!(gate(Some("FA507NU")).request(HEAVY, 0, Instant::now()));
+        assert!(tested_gate().request(HEAVY, 0, Instant::now()));
     }
 
     #[test]
     fn a_different_or_unnamed_board_needs_a_second_request() {
-        for board in [Some("FA506IU"), None] {
+        for board in [Some("FA507NU"), Some("FA506IU"), None] {
             let mut gate = gate(board);
             let start = Instant::now();
             assert!(!gate.request(HEAVY, 0, start));
