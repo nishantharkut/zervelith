@@ -31,6 +31,9 @@ pub enum DdcError {
     AmbiguousTarget(String),
     VerificationFailed(String),
     Timeout,
+    /// An external tool did not finish in time and was stopped. A write that ends this way may or
+    /// may not have been applied, so it must not be repeated automatically.
+    ToolTimeout(String),
     Io(String),
 }
 
@@ -89,7 +92,7 @@ impl fmt::Display for DdcError {
             Self::AmbiguousTarget(msg) => write!(f, "{msg}"),
             Self::VerificationFailed(msg) => write!(f, "{msg}"),
             Self::Timeout => write!(f, "Timed out waiting for monitor DDC/CI bus"),
-            Self::Io(msg) => write!(f, "{msg}"),
+            Self::ToolTimeout(msg) | Self::Io(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -199,6 +202,7 @@ impl<T: DdcTransport> MccsMonitor<T> {
             Err(DdcError::Unsupported(_) | DdcError::FeatureUnsupported(_)) => {
                 return Err(DdcError::FeatureUnsupported(opcode));
             }
+            Err(err @ DdcError::ToolTimeout(_)) => return Err(err),
             Err(_) => {}
         }
         self.transport.write_vcp_raw(opcode, value)
@@ -276,6 +280,10 @@ impl<T: DdcTransport> MccsMonitor<T> {
             let clamped = pct.clamp(0, 100);
             match self.set_scaled_percent(ch.opcode(), clamped, false) {
                 Ok(()) => applied.push((ch.label(), clamped)),
+                // Write nothing more, and do not report the batch as a partial success.
+                Err(DdcError::ToolTimeout(msg)) => {
+                    return Err(DdcError::ToolTimeout(format!("{}: {msg}", ch.label())));
+                }
                 Err(err) => failed.push((ch.label(), err.to_string())),
             }
         }
