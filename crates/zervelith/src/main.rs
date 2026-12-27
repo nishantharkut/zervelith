@@ -4,15 +4,17 @@ mod demo;
 mod diagnose;
 mod fan_editor;
 mod hardware;
+mod preset_gate;
 mod signals;
 mod telemetry;
 mod tray;
 
 use std::fs;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use slint::winit_030::{winit, WinitWindowAccessor};
 use slint::{ComponentHandle, Weak};
@@ -22,6 +24,7 @@ use zbus::fdo::{RequestNameFlags, RequestNameReply};
 use controls::{CliCommand, ThemePreference};
 use hardware::{Action, ActionOutcome, DisplayRefreshSelection, HardwareQueue, PropKey};
 use tray::{load_tray_icon, ZervelithTray};
+use zervelith_core::{read_board_name, BOARD_NAME_PATH};
 
 slint::include_modules!();
 
@@ -434,6 +437,28 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
     });
     let ui = app.as_weak();
     let sender = queue.clone();
+    app.on_background_monitoring_toggled(move |enabled| {
+        if let Some(app) = ui.upgrade() {
+            match sender.update_settings(|s| s.background_monitoring = enabled) {
+                Ok(()) => {
+                    app.set_background_monitoring_enabled(enabled);
+                    app.set_desktop_settings_status(
+                        if enabled {
+                            "Background monitoring enabled"
+                        } else {
+                            "Background monitoring disabled"
+                        }
+                        .into(),
+                    );
+                }
+                Err(error) => app.set_desktop_settings_status(
+                    format!("Could not save background monitoring: {error}").into(),
+                ),
+            }
+        }
+    });
+    let ui = app.as_weak();
+    let sender = queue.clone();
     app.on_sppt_limit_requested(move |watts| {
         if let Some(app) = ui.upgrade() {
             if watts < 0 {
@@ -631,6 +656,7 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
     });
     queue.sync_fan_editor_to_ui(app);
     queue.push_fan_verification_to_ui(app);
+    queue.preset_gate().push_to_ui(app, Instant::now());
     let ui = app.as_weak();
     let sender = queue.clone();
     app.on_fan_named_preset_requested(move |preset_id| {
@@ -644,7 +670,26 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
             let Some(preset) = zervelith_core::FanPresetKind::from_id(&preset_id) else {
                 return;
             };
-            submit(&app, &sender, Action::NamedFanPreset(profile, preset));
+            let now = Instant::now();
+            let confirmed = {
+                let mut gate = sender.preset_gate();
+                let confirmed = gate.request(preset, profile, now);
+                gate.push_to_ui(&app, now);
+                confirmed
+            };
+            if confirmed {
+                submit(&app, &sender, Action::NamedFanPreset(profile, preset));
+                return;
+            }
+            // Take the warning down when it expires. A newer one has not expired and stays.
+            let ui = app.as_weak();
+            let sender = sender.clone();
+            let expired = preset_gate::CONFIRM_WINDOW + Duration::from_millis(100);
+            slint::Timer::single_shot(expired, move || {
+                if let Some(app) = ui.upgrade() {
+                    sender.preset_gate().push_to_ui(&app, Instant::now());
+                }
+            });
         }
     });
     let ui = app.as_weak();
@@ -704,6 +749,9 @@ fn wire_controls(app: &AppWindow, queue: &HardwareQueue) {
         if let Some(app) = ui.upgrade() {
             sender.disarm_display_confirmations(&app);
             sender.fan_editor_disarm_reset(&app);
+            let mut gate = sender.preset_gate();
+            gate.disarm();
+            gate.push_to_ui(&app, Instant::now());
         }
     });
     let ui = app.as_weak();
@@ -1409,6 +1457,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     app.set_auto_refresh_enabled(settings.auto_refresh);
+    app.set_background_monitoring_enabled(settings.background_monitoring);
     app.set_linked_brightness(settings.linked_brightness);
     apply_theme_preference(&app, settings.theme);
     let queue = if demo_mode {
@@ -1526,6 +1575,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 hardware::run(worker_queue, ui);
             }
         })?;
+    queue
+        .preset_gate()
+        .set_board_name(read_board_name(Path::new(BOARD_NAME_PATH)));
     wire_controls(&app, &queue);
     let signal_handle = (!demo_mode).then(|| signals::spawn(queue.clone(), app.as_weak()));
 
@@ -1556,8 +1608,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if visible {
                     request_sample(&app, &samples);
                 } else {
+                    // The telemetry thread sets its own pace while hidden.
                     app.set_sensor_pending(false);
-                    let _ = samples.try_send(());
                 }
             }
         },
@@ -1708,6 +1760,20 @@ mod tests {
         assert!(!app.get_dark_mode());
         assert_eq!(app.get_theme_preference(), ThemePreference::Light as i32);
         assert_eq!(queue.settings_snapshot().theme, ThemePreference::Light);
+    }
+
+    #[test]
+    fn the_background_monitoring_switch_updates_the_setting() {
+        i_slint_backend_testing::init_no_event_loop();
+        let app = AppWindow::new().unwrap();
+        // Demo mode keeps the change in memory.
+        let queue = HardwareQueue::new_demo(controls::AppSettings::default());
+        wire_controls(&app, &queue);
+
+        assert!(app.get_background_monitoring_enabled());
+        app.invoke_background_monitoring_toggled(false);
+        assert!(!app.get_background_monitoring_enabled());
+        assert!(!queue.settings_snapshot().background_monitoring);
     }
 
     #[test]
@@ -2039,6 +2105,8 @@ mod tests {
         wire_controls(&app, &queue);
         app.set_profile_id(0);
 
+        // The first request opens the confirmation.
+        app.invoke_fan_named_preset_requested("balanced_dev".into());
         app.invoke_fan_named_preset_requested("balanced_dev".into());
         assert_eq!(app.get_fan_sync_state().as_str(), "Applying");
         let (actions, _) = queue.drain_test_state();
@@ -2053,5 +2121,39 @@ mod tests {
         let (actions, _) = queue.drain_test_state();
         assert_eq!(actions.len(), 1);
         assert!(matches!(actions[0], Action::RestoreSavedUserCurves(0)));
+    }
+
+    #[test]
+    fn an_untested_board_confirms_before_applying_a_named_preset() {
+        i_slint_backend_testing::init_no_event_loop();
+        for board in [Some("FA507NU"), Some("FA506IU"), None] {
+            let app = AppWindow::new().unwrap();
+            let queue = HardwareQueue::new();
+            queue.preset_gate().set_board_name(board.map(String::from));
+            wire_controls(&app, &queue);
+            app.set_profile_id(0);
+            assert!(!app.get_fan_presets_tested());
+
+            app.invoke_fan_named_preset_requested("heavy_dev".into());
+            assert_eq!(app.get_fan_preset_armed().as_str(), "heavy_dev");
+            assert!(queue.drain_test_state().0.is_empty());
+
+            // Leaving the page withdraws the confirmation.
+            app.invoke_page_changed(0);
+            assert_eq!(app.get_fan_preset_armed().as_str(), "");
+            app.invoke_fan_named_preset_requested("heavy_dev".into());
+            assert!(queue.drain_test_state().0.is_empty());
+
+            app.invoke_fan_named_preset_requested("heavy_dev".into());
+            assert_eq!(app.get_fan_preset_armed().as_str(), "");
+            let (actions, _) = queue.drain_test_state();
+            assert!(matches!(
+                actions.as_slice(),
+                [Action::NamedFanPreset(
+                    0,
+                    zervelith_core::FanPresetKind::HeavyDev
+                )]
+            ));
+        }
     }
 }

@@ -43,3 +43,23 @@ Formatting follows [`rustfmt.toml`](rustfmt.toml) (`edition = "2021"`, `max_widt
 3. **Preserve dGPU runtime power savings:** Telemetry and graphics detection must read sysfs (`/sys/class/drm`, `/sys/class/hwmon`) without spawning tools that force a suspended discrete GPU awake.
 4. **Keep Slint layouts responsive at minimum width (`500px`) in Dark and Light themes:** Avoid hard-coded wide pixel columns or button overflows; verify narrow (`500px`) and default (`580px`) layouts in both Dark and Light polarity without clipped labels or overlapping borders.
 5. **Respect DDC/CI VCP timings, write dedup & error codes:** Monitor I2C transactions require proper settle delays (`50 ms` Get VCP, `60 ms` Set VCP, `45 ms` Capabilities), result-code (`reply[3] == 0x00`) checks, and read-before-write deduplication so unsupported features fail safely and unchanged registers do not wear monitor EEPROM.
+
+---
+
+## Fan Preset Test Results
+
+The "Quiet / Battery", "Balanced Dev" and "Heavy Dev" fan presets were developed for one laptop board, `FA507NU` (ASUS TUF A15), but have no recorded test on it or any other board. `FanPresetKind::tested_boards` in [`crates/zervelith-core/src/dbus/asus_client.rs`](crates/zervelith-core/src/dbus/asus_client.rs) lists the boards each preset has been tested on. On any other board, or when the board name cannot be read, the app shows "Not tested on this model" and asks for confirmation before applying a preset.
+
+| Board | Presets | Record |
+| --- | --- | --- |
+| None yet | | |
+
+To add your model, open an issue with the following. Test only a laptop you own, at your own risk, and switch back to "Automatic (BIOS)" if temperatures or fan behaviour worry you.
+
+1. Board name from `cat /sys/class/dmi/id/board_name`, and the marketing model name.
+2. BIOS version, kernel version and `asusctl` / `asusd` version.
+3. For each preset you tried: the operating mode, AC or battery, room temperature, and for how long.
+4. CPU and GPU temperatures and both fan speeds at idle and under your usual sustained work, and any thermal incidents the app recorded.
+5. Whether the preset read back as applied, and whether restoring firmware curves worked afterwards.
+
+A pull request that adds a board to `tested_boards` should link that issue, add a row to the table above, and leave the curve values unchanged.

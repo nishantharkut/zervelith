@@ -1,17 +1,18 @@
 use std::collections::VecDeque;
 use std::fmt::Write;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use slint::{SharedString, Weak};
 use zervelith_core::{
     graphics::NvidiaRuntime,
+    next_pace, scans_processes,
     thermal_diagnostics::{
         read_cpu_boost_enabled, read_cpu_frequencies_mhz, INCIDENT_TRIGGER_TEMP_C,
     },
-    BatteryInfo, BatteryScanner, CpuUsageSampler, HwmonScanner, PackagePowerSampler,
+    BatteryInfo, BatteryScanner, CpuUsageSampler, HwmonScanner, Pace, PackagePowerSampler,
     PowerLimitMonitor, PowerLimitState, PowerSample, Sensors, ThermalHistorySample,
     ThermalIncidentTracker, TopProcessCpu, TopProcessSampler,
 };
@@ -28,6 +29,10 @@ pub struct DemoTelemetryHint {
 const WINDOW: Duration = Duration::from_secs(120);
 const MAX_GAP: Duration = Duration::from_secs(4);
 const MAX_SAMPLES: usize = 121;
+/// The UI asks for each sample while visible, so this only bounds how long hiding goes unnoticed.
+const VISIBLE_WAIT: Duration = Duration::from_secs(2);
+/// First interval given to the samplers that work from differences, after a time without samples.
+const SAMPLER_PRIME_DELAY: Duration = Duration::from_millis(500);
 
 pub fn is_ac_online() -> Option<bool> {
     zervelith_core::battery::system_ac_online()
@@ -181,7 +186,8 @@ pub fn run(
     let mut cpu_sampler = CpuUsageSampler::default();
     let mut power_sampler = PackagePowerSampler::default();
     let mut power_limit_monitor = PowerLimitMonitor::default();
-    let mut proc_sampler = TopProcessSampler::default();
+    // `None` until process names are needed, so old counters are never compared with new ones.
+    let mut proc_sampler: Option<TopProcessSampler> = None;
     let mut incident_tracker = ThermalIncidentTracker::default();
     let mut tick: u64 = 0;
 
@@ -192,8 +198,87 @@ pub fn run(
     let mut cached_nvidia: Option<NvidiaRuntime> = NvidiaRuntime::read();
     let mut cached_top_procs: Vec<TopProcessCpu> = Vec::new();
 
-    while requests.recv().is_ok() {
+    let started = Instant::now();
+    let mut pace = Pace::default();
+    // Set after any stretch without full samples.
+    let mut stale = false;
+
+    loop {
+        let keep_sampling = |tracker: &ThermalIncidentTracker| {
+            // An incident already under way is followed to its recovery either way.
+            tracker.active_incident() || queue.settings_snapshot().background_monitoring
+        };
+        let visible = window_visible.load(Ordering::Relaxed);
+        let received = if visible || keep_sampling(&incident_tracker) {
+            requests.recv_timeout(if visible {
+                VISIBLE_WAIT
+            } else {
+                Duration::from_millis(pace.interval_ms())
+            })
+        } else {
+            stale = true;
+            requests.recv().map_err(RecvTimeoutError::from)
+        };
+        let visible = window_visible.load(Ordering::Relaxed);
+        match received {
+            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) if visible => continue,
+            Ok(()) | Err(RecvTimeoutError::Timeout) => {}
+        }
+        if !visible && !keep_sampling(&incident_tracker) {
+            stale = true;
+            continue;
+        }
+
+        let now_ms = started.elapsed().as_millis() as u64;
+        let incident_active = incident_tracker.active_incident();
+        let mut woke_temp = None;
+        if !visible && pace == Pace::Quiet && !incident_active {
+            woke_temp = hwmon.read_cpu_temp();
+            pace = next_pace(pace, now_ms, woke_temp, false);
+            if pace == Pace::Quiet {
+                stale = true;
+                // Kept as context for an incident that follows. It is too cool to start one.
+                incident_tracker.record_sample(
+                    temperature_only_sample(&queue, woke_temp),
+                    &[],
+                    None,
+                    "",
+                    None,
+                    &[],
+                );
+                history.push(
+                    Instant::now(),
+                    Sensors {
+                        cpu_temp: woke_temp,
+                        ..Default::default()
+                    },
+                );
+                continue;
+            }
+        }
+
+        if stale {
+            // Usage, power and process figures must not average over the time nothing was read.
+            cpu_sampler = CpuUsageSampler::default();
+            power_sampler = PackagePowerSampler::default();
+            proc_sampler = None;
+            cached_top_procs.clear();
+            cpu_sampler.sample();
+            power_sampler.sample();
+            if visible || scans_processes(woke_temp, incident_active) {
+                proc_sampler.insert(TopProcessSampler::default()).sample(5);
+            }
+            std::thread::sleep(SAMPLER_PRIME_DELAY);
+            tick = 0;
+            stale = false;
+        }
+
         let mut sensors = hwmon.read_sensors();
+        // The reading that ended slow sampling still counts if the CPU has cooled since.
+        if let Some(woke) = woke_temp {
+            sensors.cpu_temp = Some(sensors.cpu_temp.map_or(woke, |temp| temp.max(woke)));
+        }
         // Sample iGPU temp every 2s, reusing the last reading on alternating 1s ticks.
         if tick % 2 == 0 {
             cached_gpu_temp = sensors.amd_gpu_temp;
@@ -208,17 +293,36 @@ pub fn run(
         let cpu_boost = read_cpu_boost_enabled();
         let package_power_watts = power_sampler.sample();
 
-        if tick % 5 == 0 {
+        pace = if visible {
+            Pace::default()
+        } else {
+            next_pace(pace, now_ms, sensors.cpu_temp, incident_active)
+        };
+
+        let slow_tick = tick % 5 == 0;
+        if slow_tick {
             cached_battery = battery_scanner.read_battery();
             cached_ac = is_ac_online();
             cached_nvidia = NvidiaRuntime::read();
-            cached_top_procs = proc_sampler.sample(5);
-        } else if !incident_tracker.active_incident()
-            && sensors
-                .cpu_temp
-                .is_some_and(|t| t > INCIDENT_TRIGGER_TEMP_C)
-        {
-            cached_top_procs = proc_sampler.sample(5);
+        }
+        if visible || scans_processes(sensors.cpu_temp, incident_active) {
+            let triggering = !incident_active
+                && sensors
+                    .cpu_temp
+                    .is_some_and(|t| t > INCIDENT_TRIGGER_TEMP_C);
+            let fresh = proc_sampler.is_none();
+            let sampler = proc_sampler.get_or_insert_with(TopProcessSampler::default);
+            if fresh && triggering {
+                // Percentages need two scans, and an incident keeps the list from this sample.
+                sampler.sample(5);
+                std::thread::sleep(SAMPLER_PRIME_DELAY);
+            }
+            if fresh || triggering || slow_tick {
+                cached_top_procs = sampler.sample(5);
+            }
+        } else {
+            proc_sampler = None;
+            cached_top_procs.clear();
         }
 
         let (
@@ -344,6 +448,31 @@ pub fn run(
             break;
         }
         tick = tick.wrapping_add(1);
+    }
+}
+
+/// A history entry for a hidden, cool tick: the CPU temperature and what is already in memory.
+fn temperature_only_sample(queue: &HardwareQueue, cpu_temp_c: Option<f32>) -> ThermalHistorySample {
+    let ctx = queue.thermal_ctx.lock().unwrap_or_else(|e| e.into_inner());
+    ThermalHistorySample {
+        timestamp_unix_ms: zervelith_core::now_unix_ms(),
+        cpu_temp_c,
+        gpu_temp_c: None,
+        cpu_fan_rpm: None,
+        gpu_fan_rpm: None,
+        cpu_usage_pct: None,
+        cpu_avg_mhz: None,
+        cpu_max_mhz: None,
+        package_power_watts: None,
+        battery_power_watts: None,
+        ac_online: None,
+        active_profile: ctx.active_profile,
+        fan_state: ctx.fan_state,
+        kernel_modes: ctx.kernel_modes,
+        cpu_boost: None,
+        spl_watts: ctx.spl_watts,
+        sppt_watts: ctx.sppt_watts,
+        fppt_watts: ctx.fppt_watts,
     }
 }
 

@@ -1,7 +1,7 @@
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 #[cfg(test)]
 use zervelith_core::dbus::display::DdcAccessStatus;
@@ -25,7 +25,7 @@ use zervelith_core::{
     Profile, ThermalIncident, UserCurveBackupStore,
 };
 
-use crate::{controls, fan_editor::FanEditorModel, AppWindow};
+use crate::{controls, fan_editor::FanEditorModel, preset_gate::PresetGate, AppWindow};
 
 const MAX_QUEUED_ACTIONS: usize = 16;
 type FanBaseline = Option<(u32, Vec<FanCurveProfile>)>;
@@ -328,6 +328,7 @@ pub struct HardwareQueue {
     fan_baseline: Arc<Mutex<FanBaseline>>,
     pub(crate) fan_editor: Arc<Mutex<FanEditorModel>>,
     pub(crate) thermal_ctx: Arc<Mutex<ThermalRuntimeContext>>,
+    preset_gate: Arc<Mutex<PresetGate>>,
     pending_confirmation: Arc<Mutex<Option<PendingConfirmation>>>,
     failed_brightness_draft: Arc<Mutex<Option<(DisplayTarget, i32)>>>,
 }
@@ -380,6 +381,10 @@ impl HardwareQueue {
 
     pub fn is_demo_mode(&self) -> bool {
         self.demo_mode
+    }
+
+    pub(crate) fn preset_gate(&self) -> MutexGuard<'_, PresetGate> {
+        self.preset_gate.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn update_settings(

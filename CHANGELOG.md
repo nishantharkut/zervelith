@@ -9,6 +9,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 - CPU power limits are reported as accepted by `asusd` until measured power confirms them. The Cooling tab now shows whether a limit is confirmed, not being followed, or cannot be measured.
 - Package power is readable without root on AMD APUs.
+- Fan presets are no longer described as calibrated. None has a recorded test on any board yet, so the Cooling tab shows "Not tested on this model" and applying one needs a confirmation.
+- A hidden window reads only the CPU temperature every 3 seconds while the CPU is cool, and samples fully again from 75 C. Background monitoring can be turned off in Desktop Settings.
 
 ## [0.3.1] - 2026-12-27
 

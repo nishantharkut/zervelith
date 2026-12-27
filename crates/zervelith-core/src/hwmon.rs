@@ -17,6 +17,24 @@ impl HwmonScanner {
         Self { root: root.into() }
     }
 
+    /// Reads only the CPU temperature, from the same chips as `read_sensors`.
+    pub fn read_cpu_temp(&self) -> Option<f32> {
+        let mut paths: Vec<PathBuf> = fs::read_dir(&self.root)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        paths.sort();
+        paths.iter().find_map(|path| {
+            let name = fs::read_to_string(path.join("name")).ok()?;
+            matches!(
+                name.trim(),
+                "k10temp" | "zenpower" | "coretemp" | "thinkpad" | "dell_smm"
+            )
+            .then(|| read_temp(path, "temp1_input"))?
+        })
+    }
+
     pub fn read_sensors(&self) -> Sensors {
         let mut sensors = Sensors::default();
         let Ok(entries) = fs::read_dir(&self.root) else {

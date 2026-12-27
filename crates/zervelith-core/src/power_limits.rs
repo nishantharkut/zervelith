@@ -427,4 +427,21 @@ mod tests {
             assert!(!text.replace("not yet confirmed", "").contains("confirmed"));
         }
     }
+
+    /// A hidden window reads only the CPU temperature while cool, so the monitor gets nothing.
+    #[test]
+    fn a_stretch_of_hidden_cool_sampling_drops_the_verdict_without_reporting_a_fault() {
+        for (watts, verdict) in [
+            (25.0, PowerLimitState::ConfirmedByMeasurement),
+            (50.0, PowerLimitState::NotFollowed),
+        ] {
+            let mut rig = Rig::new(LIMITS);
+            assert_eq!(rig.run(40, watts, 90.0), Some(verdict));
+            rig.now_ms += 600_000;
+            assert_eq!(
+                rig.tick(Some(8.0), Some(5.0)),
+                Some(PowerLimitState::AcceptedByAsusd)
+            );
+        }
+    }
 }

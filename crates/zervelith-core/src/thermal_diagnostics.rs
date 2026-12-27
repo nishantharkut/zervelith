@@ -64,7 +64,7 @@ impl FanVerificationState {
     }
 }
 
-/// Returns whether `curves` match a built-in responsive or calibrated development preset.
+/// Returns whether `curves` match a built-in responsive or development preset.
 pub fn is_builtin_preset_curves(curves: &[FanCurveProfile]) -> bool {
     match_named_fan_preset(curves).is_some()
         || (curves.len() == 2

@@ -6,6 +6,7 @@ import {
 export component DesktopSettingsTab inherits VerticalLayout {
     in property <int> theme_preference;
     in property <bool> autostart_enabled;
+    in property <bool> background_monitoring_enabled;
     in property <string> settings_load_error;
     in property <bool> settings_can_recover;
     in property <string> status;
@@ -13,6 +14,7 @@ export component DesktopSettingsTab inherits VerticalLayout {
 
     callback theme_changed(int);
     callback autostart_toggled(bool);
+    callback background_monitoring_toggled(bool);
     callback recover_requested();
 
     spacing: 6px;
@@ -44,6 +46,17 @@ export component DesktopSettingsTab inherits VerticalLayout {
                 label: "Start Zervelith at login";
                 checked: root.autostart_enabled;
                 toggled => { root.autostart_toggled(!root.autostart_enabled); }
+            }
+        }
+        RowDivider {}
+        ActionRow {
+            title: "Background Monitoring";
+            subtitle: "Record heat incidents while the window is hidden.";
+            ToggleSwitch {
+                label: "Monitor in the background";
+                checked: root.background_monitoring_enabled;
+                available: root.settings_load_error == "";
+                toggled => { root.background_monitoring_toggled(!root.background_monitoring_enabled); }
             }
         }
         if root.settings_load_error != "" : RowDivider {}

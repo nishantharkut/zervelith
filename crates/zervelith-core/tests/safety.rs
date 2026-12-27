@@ -126,3 +126,23 @@ fn external_power_supports_usbc_pd_and_preserves_unknown_on_disagreement() {
     assert_eq!(combine_power_sources(Some(true), Some(true)), None);
     assert_eq!(combine_power_sources(Some(false), Some(false)), None);
 }
+
+#[test]
+fn the_temperature_only_read_agrees_with_the_full_read() {
+    let root = tempfile::tempdir().unwrap();
+    let chip = |dir: &str, name: &str, temp: &str| {
+        let path = root.path().join(dir);
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("name"), name).unwrap();
+        fs::write(path.join("temp1_input"), temp).unwrap();
+    };
+    let scanner = HwmonScanner::at(root.path());
+    assert_eq!(scanner.read_cpu_temp(), None);
+    chip("hwmon0", "amdgpu", "40000");
+    assert_eq!(scanner.read_cpu_temp(), None);
+    chip("hwmon2", "k10temp", "61500");
+    assert_eq!(scanner.read_cpu_temp(), Some(61.5));
+    assert_eq!(scanner.read_sensors().cpu_temp, Some(61.5));
+    chip("hwmon1", "thinkpad", "58000");
+    assert_eq!(scanner.read_cpu_temp(), scanner.read_sensors().cpu_temp);
+}
