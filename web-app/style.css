@@ -324,6 +324,7 @@ code {
 .view-tabs {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
+  align-items: start;
 }
 
 .view-tabs button {
@@ -1976,6 +1977,178 @@ dialog img {
   thead small,
   .install-shot {
     display: none;
+  }
+}
+
+/* Never make the app window taller than its screenshot */
+@media (min-width: 761px) and (max-width: 1080px) {
+  .window {
+    height: auto;
+    max-height: clamp(440px, calc(100vh - 232px), 640px);
+  }
+}
+
+/* Upright tablets: keep the whole menu on one line */
+@media (min-width: 761px) and (max-width: 900px) {
+  .header {
+    gap: 20px;
+  }
+
+  .header nav {
+    gap: 16px;
+  }
+}
+
+/* Phone type scale: 34 / 26 / 20 / 16, with 14 to 15 for supporting text */
+@media (max-width: 760px) {
+  body {
+    font-size: 16px;
+    line-height: 1.55;
+  }
+
+  .hero h1 {
+    font-size: 34px;
+    line-height: 1.08;
+    letter-spacing: -.03em;
+  }
+
+  .page-head h1 {
+    font-size: 32px;
+  }
+
+  h2,
+  .lab-panel .lab-copy h2 {
+    font-size: 26px;
+    line-height: 1.15;
+    letter-spacing: -.022em;
+  }
+
+  .tile h3,
+  .care h3,
+  .steps h3 {
+    font-size: 20px;
+    letter-spacing: -.01em;
+  }
+
+  .wire h3,
+  .notice h3 {
+    font-size: 17px;
+  }
+
+  .hero-copy > p,
+  .page-head p,
+  .notice p,
+  .button,
+  .slider,
+  .link-control,
+  .view-tabs strong {
+    font-size: 16px;
+  }
+
+  .hero-copy > .hero-support,
+  .desk-note,
+  .wire-head p,
+  .sample p,
+  .steps .small,
+  .modes span,
+  .cell span,
+  .footer {
+    font-size: 15px;
+  }
+
+  .bytes code {
+    font-size: 22px;
+  }
+
+  .sample pre,
+  .code-area pre {
+    font-size: 13px;
+  }
+
+  .sample pre code,
+  .code-area pre code {
+    font-size: inherit;
+  }
+
+  .steps > li {
+    padding-left: 32px;
+  }
+
+  .steps > li::before {
+    top: -2px;
+    font-size: 24px;
+  }
+
+  .code-area {
+    margin-left: -32px;
+  }
+
+  .button {
+    min-height: 48px;
+  }
+
+  .icon {
+    width: 21px;
+  }
+
+  .hero-copy {
+    padding-top: 28px;
+  }
+
+  .desk,
+  .band,
+  .features,
+  .compat,
+  .section {
+    padding-block: 48px;
+  }
+
+  .desk {
+    padding-bottom: 32px;
+  }
+
+  .rust {
+    padding-bottom: 48px;
+  }
+
+  .rust-grid {
+    margin-top: 40px;
+  }
+
+  .band-head {
+    gap: 10px;
+    margin-bottom: 24px;
+  }
+
+  .stage {
+    height: 140px;
+  }
+
+  .care h3 {
+    margin-top: 14px;
+  }
+
+  .tile {
+    gap: 20px;
+    padding: 20px;
+  }
+
+  .curve-art {
+    width: calc(100% + 40px);
+    margin: 0 -20px -20px;
+  }
+
+  .crop {
+    height: 180px;
+    margin: 0 -20px -20px 0;
+  }
+
+  .cell {
+    height: 76px;
+  }
+
+  .steps {
+    gap: 32px;
   }
 }
 
