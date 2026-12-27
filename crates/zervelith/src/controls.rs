@@ -723,6 +723,7 @@ mod tests {
         let legacy_cfg = AppSettings {
             auto_refresh: true,
             background_monitoring: false,
+            edit_fans_with_power_limits: true,
             linked_brightness: true,
             ddc_min_floor: HashMap::from([("LG:27GL850:123".into(), 25)]),
             theme: ThemePreference::Dark,

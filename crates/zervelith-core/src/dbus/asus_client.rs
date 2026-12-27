@@ -37,6 +37,9 @@ const TUNING_ATTRIBUTES: [&str; 9] = [
     "nv_tgp",
 ];
 
+/// One entry per `TUNING_ATTRIBUTES`; `None` marks an attribute this device does not have.
+type StoredLimits = [Option<i32>; TUNING_ATTRIBUTES.len()];
+
 type FanCurveRaw = (
     String,
     (u8, u8, u8, u8, u8, u8, u8, u8),
@@ -529,7 +532,7 @@ impl AsusDbusClient {
         baseline: &[FanCurveProfile],
         edits: &[FanCurveEdit],
         read_modes: &impl Fn() -> Result<[u8; 2]>,
-    ) -> Result<(Vec<FanCurveProfile>, Vec<FanCurveProfile>, Vec<Option<i32>>)> {
+    ) -> Result<(Vec<FanCurveProfile>, Vec<FanCurveProfile>, StoredLimits)> {
         if !matches!(profile, 0..=3) {
             return Err(failure("This platform profile is unavailable"));
         }
@@ -552,7 +555,7 @@ impl AsusDbusClient {
         &self,
         profile: u32,
         curves: &[FanCurveProfile],
-        limits: &[Option<i32>],
+        limits: &StoredLimits,
         read_modes: &impl Fn() -> Result<[u8; 2]>,
     ) -> Result<Vec<FanCurveProfile>> {
         let proxy = self.fan_curves_proxy()?;
@@ -565,7 +568,7 @@ impl AsusDbusClient {
             return Err(failure("asusd did not store the requested curves"));
         }
         ensure_kernel_custom(read_modes)?;
-        if self.stored_limits()? != limits {
+        if self.stored_limits()? != *limits {
             return Err(failure("A stored power limit changed"));
         }
         self.ensure_limited_curves_active(profile)?;
@@ -583,19 +586,17 @@ impl AsusDbusClient {
         Ok(())
     }
 
-    /// Reads the limits `asusd` stores with CPU Power Tuning. `None` marks an attribute this
-    /// device does not have.
-    fn stored_limits(&self) -> Result<Vec<Option<i32>>> {
-        TUNING_ATTRIBUTES
-            .iter()
-            .map(
-                |attribute| match self.armoury(attribute)?.get_property::<i32>("CurrentValue") {
-                    Ok(value) => Ok(Some(value)),
-                    Err(err) if is_missing_dbus_target(&err) => Ok(None),
-                    Err(err) => Err(err),
-                },
-            )
-            .collect()
+    /// Reads the limits `asusd` stores with CPU Power Tuning.
+    fn stored_limits(&self) -> Result<StoredLimits> {
+        let mut limits = [None; TUNING_ATTRIBUTES.len()];
+        for (limit, attribute) in limits.iter_mut().zip(TUNING_ATTRIBUTES) {
+            *limit = match self.armoury(attribute)?.get_property::<i32>("CurrentValue") {
+                Ok(value) => Some(value),
+                Err(err) if is_missing_dbus_target(&err) => None,
+                Err(err) => return Err(err),
+            };
+        }
+        Ok(limits)
     }
 
     fn describe_stored_curves(
