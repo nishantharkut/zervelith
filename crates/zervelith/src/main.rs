@@ -1864,7 +1864,7 @@ mod tests {
         let app = AppWindow::new().unwrap();
         let queue = HardwareQueue::new_demo(controls::AppSettings::default());
         wire_controls(&app, &queue);
-        let mut last_request = |invoke: &dyn Fn()| {
+        let last_request = |invoke: &dyn Fn()| {
             app.set_busy(false);
             invoke();
             match queue.drain_test_state().0.as_slice() {

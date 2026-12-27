@@ -1110,7 +1110,7 @@ mod tests {
         let queue = HardwareQueue::new_demo(controls::AppSettings::default());
         let hint = DemoTelemetryHint::default();
         let mut state = DemoState::default();
-        let mut request = |state: &mut DemoState, request| {
+        let request = |state: &mut DemoState, request| {
             state
                 .apply_action(&Action::Cooling(request), &queue, &hint)
                 .result
