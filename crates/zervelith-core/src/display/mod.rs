@@ -26,6 +26,8 @@ use ddcci_linux::{
 use zbus::blocking::{connection::Builder, Connection};
 use zbus::{Error, Result};
 
+pub use tool::change_result_is_unknown;
+
 use audio::{
     read_os_audio_volume, set_os_audio_mute, set_os_audio_volume, SAFE_UNMUTE_FLOOR_PERCENT,
 };
