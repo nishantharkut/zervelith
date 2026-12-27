@@ -20,7 +20,7 @@
   <link rel="preload" as="font" type="font/woff2" href="assets/fonts/ubuntu-sans.woff2" crossorigin />
   <link rel="stylesheet" href="style.css" />
   <script type="application/ld+json">
-  {"@context":"https://schema.org","@type":"SoftwareApplication","name":"Zervelith","applicationCategory":"UtilitiesApplication","operatingSystem":"Linux","softwareVersion":"0.3.0","url":"https://nishantharkut.github.io/zervelith/","downloadUrl":"https://github.com/nishantharkut/zervelith/releases/latest","license":"https://www.gnu.org/licenses/gpl-3.0.html","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"}}
+  {"@context":"https://schema.org","@type":"SoftwareApplication","name":"Zervelith","applicationCategory":"UtilitiesApplication","operatingSystem":"Linux","softwareVersion":"0.3.1","url":"https://nishantharkut.github.io/zervelith/","downloadUrl":"https://github.com/nishantharkut/zervelith/releases/latest","license":"https://www.gnu.org/licenses/gpl-3.0.html","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"}}
   </script>
   <script defer src="common.js"></script>
   <script defer src="script.js"></script>
@@ -191,8 +191,8 @@
     <section class="wrap section install" id="install" aria-labelledby="install-title">
       <div class="install-intro">
         <h2 id="install-title">Install Zervelith.</h2>
-        <p>Version 0.3.0, for 64-bit Intel and AMD computers.</p>
-        <div class="notice" role="note"><h3>Known problem in 0.3.0</h3><p>Avoid the <strong>Responsive</strong> fan preset. Turning it off and on again can make the fans louder each time. Use Automatic or your own curve instead.</p></div>
+        <p>Version 0.3.1, for 64-bit Intel and AMD computers.</p>
+        <div class="notice" role="note"><h3>Updating with loud fans?</h3><p>In 0.2.0 and 0.3.0, the <strong>Responsive</strong> preset made the fans louder each time you used it. 0.3.1 fixes that but keeps your current curve. In Cooling, choose Restore Firmware Curves, then Responsive Preset again.</p></div>
         <img alt="Zervelith battery settings in the light theme" class="install-shot" height="780" loading="lazy" src="assets/battery-light.png" width="620" />
       </div>
       <ol class="section-body steps">
@@ -208,10 +208,10 @@
           </div>
           <div aria-labelledby="install-deb" id="install-panel" role="tabpanel">
             <p id="install-note">For Ubuntu 22.04, Debian 12 or newer. Download the .deb package and SHA256SUMS, then run this to check the package and install it.</p>
-            <a class="button primary" href="https://github.com/nishantharkut/zervelith/releases/tag/v0.3.0" id="download-link">Open the download page</a>
+            <a class="button primary" href="https://github.com/nishantharkut/zervelith/releases/tag/v0.3.1" id="download-link">Open the download page</a>
             <div class="code-area"><button id="copy" type="button">Copy</button><pre tabindex="0" aria-label="Installation commands"><code id="install-code">cd ~/Downloads &amp;&amp;
   sha256sum --check --ignore-missing SHA256SUMS &amp;&amp;
-  sudo apt install ./*_0.3.0-1_amd64.deb</code></pre></div>
+  sudo apt install ./zervelith_0.3.1-1_amd64.deb</code></pre></div>
             <span class="visually-hidden" id="copy-status" role="status"></span>
           </div>
           <p class="small">On Arch, build from source for now. The download page also has a portable archive for other distributions.</p>

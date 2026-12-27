@@ -231,7 +231,7 @@ const install = {
     code: $("#install-code").textContent,
   },
   source: {
-    note: "Builds the newest development version, not 0.3.0. Install the build tools listed in the README first.",
+    note: "Builds the newest development version, not 0.3.1. Install the build tools listed in the README first.",
     code: "git clone https://github.com/nishantharkut/zervelith.git\ncd zervelith\n./scripts/install.sh",
   },
 };
