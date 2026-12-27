@@ -29,8 +29,9 @@
     <div class="wrap header">
       <a class="brand" href="index.html"><img alt="" height="32" src="assets/zervelith.svg" width="32" />Zervelith</a>
       <nav aria-label="Main navigation">
+        <a href="index.html#rust">Rust crate</a>
         <a href="index.html#features">Features</a>
-        <a href="index.html#compatibility">Compatibility</a>
+        <a class="wide-only" href="index.html#compatibility">Compatibility</a>
         <a href="engineering.html" aria-current="page">How it works</a>
         <a href="index.html#install">Install</a>
       </nav>
@@ -44,7 +45,7 @@
       <p>Four checks that run behind the controls. The diagrams are interactive illustrations and never touch your computer.</p>
     </section>
     <div class="wrap">
-      <div class="engine-lab" id="engine-lab">
+      <div class="engine-lab" data-live id="engine-lab">
         <div aria-label="Engineering illustrations" class="lab-tabs" role="tablist">
           <button aria-controls="lab-target" aria-selected="true" data-lab="target" id="lab-target-tab" role="tab">Monitor identity</button>
           <button aria-controls="lab-queue" aria-selected="false" data-lab="queue" id="lab-queue-tab" role="tab" tabindex="-1">Hardware queue</button>
@@ -249,6 +250,7 @@
         <a href="https://github.com/nishantharkut/zervelith/blob/main/docs/ROADMAP.md">Roadmap</a>
         <a href="https://github.com/nishantharkut/zervelith/issues">Report a problem</a>
         <a href="https://github.com/nishantharkut/zervelith">Source code</a>
+        <button class="text-button" data-motion type="button">Pause animations</button>
       </nav>
     </div>
   </footer>
