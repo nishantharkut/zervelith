@@ -1,0 +1,35 @@
+name: Cooling lab (temporary)
+on:
+  push:
+    branches: [lab/fix]
+env:
+  CARGO_TERM_COLOR: never
+permissions:
+  contents: read
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [fmt, clippy, test-core, test-app, build]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with: { components: "rustfmt, clippy" }
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: "${{ matrix.task }}" }
+      - if: matrix.task != 'fmt'
+        run: sudo apt-get update -q && sudo apt-get install -yq dbus libfontconfig1-dev
+      - run: |
+          set -o pipefail
+          case ${{ matrix.task }} in
+            fmt) cargo fmt --all; git diff | base64 -w0 | sed 's/^/FMTDIFF /' ;;
+            clippy) cargo clippy --workspace --all-targets --locked -- -D warnings ;;
+            test-core) cargo test -p zervelith-core -p ddcci-linux --locked --no-fail-fast ;;
+            test-app) cargo test -p zervelith --locked --no-fail-fast ;;
+            build) cargo build --release --locked -p zervelith ;;
+          esac
+      - if: matrix.task == 'build'
+        uses: actions/upload-artifact@v7
+        with: { name: zervelith, path: target/release/zervelith, retention-days: 3 }
