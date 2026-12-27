@@ -151,6 +151,7 @@ export component AppWindow inherits Window {
     in-out property <string> active_color;
     in-out property <bool> autostart_enabled;
     in-out property <bool> background_monitoring_enabled: true;
+    in-out property <bool> edit_fans_with_power_limits_enabled: false;
     in-out property <bool> dark_mode <=> Yaru.dark-mode;
     in-out property <int> theme_preference;
     in-out property <bool> system_dark_mode: true;
@@ -209,6 +210,9 @@ export component AppWindow inherits Window {
     in-out property <bool> fan_editor_reset_armed: false;
     in-out property <bool> fan_presets_tested: false;
     in-out property <string> fan_preset_armed;
+    in-out property <bool> fan_automatic_armed: false;
+    in-out property <bool> fan_limit_edit_available: false;
+    in-out property <string> fan_limit_edit_note;
     in-out property <int> fan_editor_point_temp: 40;
     in-out property <int> fan_editor_point_pwm: 0;
     in-out property <bool> fan_editor_temp_can_dec: true;
@@ -306,6 +310,7 @@ export component AppWindow inherits Window {
     callback aura_color_selected(string);
     callback autostart_toggled(bool);
     callback background_monitoring_toggled(bool);
+    callback edit_fans_with_power_limits_toggled(bool);
     callback theme_preference_changed(int);
     callback recover_settings_requested();
     callback display_contrast_changed(int);
@@ -662,6 +667,9 @@ export component AppWindow inherits Window {
                             fan_editor_reset_armed: root.fan_editor_reset_armed;
                             fan_presets_tested: root.fan_presets_tested;
                             fan_preset_armed: root.fan_preset_armed;
+                            fan_automatic_armed: root.fan_automatic_armed;
+                            fan_limit_edit_available: root.fan_limit_edit_available;
+                            fan_limit_edit_note: root.fan_limit_edit_note;
                             fan_editor_point_temp: root.fan_editor_point_temp;
                             fan_editor_point_pwm: root.fan_editor_point_pwm;
                             fan_editor_temp_can_dec: root.fan_editor_temp_can_dec;
@@ -858,12 +866,14 @@ export component AppWindow inherits Window {
                             theme_preference: root.theme_preference;
                             autostart_enabled: root.autostart_enabled;
                             background_monitoring_enabled: root.background_monitoring_enabled;
+                            edit_fans_with_power_limits_enabled: root.edit_fans_with_power_limits_enabled;
                             settings_load_error: root.settings_load_error;
                             settings_can_recover: root.settings_can_recover;
                             status: root.desktop_settings_status;
                             desktop_notice: root.desktop_notice;
                             autostart_toggled(e) => { root.autostart_toggled(e); }
                             background_monitoring_toggled(e) => { root.background_monitoring_toggled(e); }
+                            edit_fans_with_power_limits_toggled(e) => { root.edit_fans_with_power_limits_toggled(e); }
                             theme_changed(theme) => { root.theme_preference_changed(theme); }
                             recover_requested => { root.recover_settings_requested(); }
                         }

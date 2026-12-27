@@ -63,6 +63,9 @@ export component CoolingTab inherits VerticalLayout {
     in property <bool> fan_editor_reset_armed: false;
     in property <bool> fan_presets_tested: false;
     in property <string> fan_preset_armed;
+    in property <bool> fan_automatic_armed: false;
+    in property <bool> fan_limit_edit_available: false;
+    in property <string> fan_limit_edit_note;
     in property <int> fan_editor_point_temp: 40;
     in property <int> fan_editor_point_pwm: 0;
     in property <bool> fan_editor_temp_can_dec: true;
@@ -109,6 +112,8 @@ export component CoolingTab inherits VerticalLayout {
     callback fppt_limit_requested(int);
     callback set_gpu_temperature(int);
     callback nv_boost_requested(int);
+
+    private property <bool> fans_locked: root.ppt_enabled && !root.fan_limit_edit_available;
 
     spacing: 18px;
     alignment: start;
@@ -192,14 +197,19 @@ export component CoolingTab inherits VerticalLayout {
             if root.fan_available : RowDivider {}
             if root.fan_available : ControlBlock {
                 title: "Cooling Curve Preset";
-                subtitle: root.ppt_enabled
-                    ? "Preset switching is locked while custom CPU Power Tuning is active"
-                    : "Choose firmware default curves or responsive preset";
+                subtitle: root.fan_automatic_armed
+                    ? "Automatic cooling also removes your custom CPU and NVIDIA power limits. Click Confirm within 4 s."
+                    : root.fans_locked
+                        ? "Preset switching is locked while custom CPU Power Tuning is active"
+                        : root.ppt_enabled
+                            ? "Automatic also removes your custom power limits. Presets stay locked while CPU Power Tuning is active."
+                            : "Choose firmware default curves or responsive preset";
                 SegmentButton {
                     horizontal-stretch: 1;
-                    text: "Automatic (BIOS)";
+                    primary: root.fan_automatic_armed;
+                    text: root.fan_automatic_armed ? "Confirm, Remove Limits" : "Automatic (BIOS)";
                     active: root.fan_mode_label == "BIOS Automatic";
-                    available: !root.busy && root.fan_mode_label != "BIOS Automatic" && !root.ppt_enabled;
+                    available: !root.busy && root.fan_mode_label != "BIOS Automatic" && !root.fans_locked;
                     clicked => { root.fan_preset(false); }
                 }
                 SegmentButton {
@@ -287,7 +297,7 @@ export component CoolingTab inherits VerticalLayout {
         spacing: 4px;
         PreferencesGroupTitle {
             text: "Custom 8-Point Fan Curves";
-            description: root.ppt_enabled
+            description: root.fans_locked
                 ? "Restore Default CPU Power Tuning below before editing custom fan curves"
                 : "Custom curves must reach 88% fan duty by 80°C and full duty by 88°C.";
         }
@@ -301,9 +311,11 @@ export component CoolingTab inherits VerticalLayout {
                 norm_ys: root.fan_editor_norm_ys;
                 draft_path: root.fan_editor_draft_path;
                 baseline_path: root.fan_editor_baseline_path;
-                editable: root.fan_curves_available && !root.ppt_enabled;
+                editable: root.fan_curves_available && !root.fans_locked;
                 busy: root.busy;
                 ppt_enabled: root.ppt_enabled;
+                limit_edit_note: root.fan_limit_edit_note;
+                automatic_armed: root.fan_automatic_armed;
                 custom_fans: root.custom_fans;
                 dirty: root.fan_editor_dirty;
                 can_apply: root.fan_editor_can_apply;

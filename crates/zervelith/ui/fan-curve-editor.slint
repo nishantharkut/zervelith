@@ -14,6 +14,8 @@ export component FanCurveEditor inherits VerticalLayout {
     in property <bool> editable: true;
     in property <bool> busy: false;
     in property <bool> ppt_enabled: false;
+    in property <string> limit_edit_note;
+    in property <bool> automatic_armed: false;
     in property <bool> custom_fans: false;
     in property <bool> dirty: false;
     in property <bool> can_apply: false;
@@ -118,7 +120,10 @@ export component FanCurveEditor inherits VerticalLayout {
         HorizontalLayout {
             padding: 10px;
             Text {
-                text: "Restore Default CPU Power Tuning below before editing or applying custom fan curves.";
+                text: root.editable
+                    ? "Experimental: your power limits stay on while you change these curves. Not tested on real hardware."
+                    : ("Restore Default CPU Power Tuning below before editing or applying custom fan curves."
+                        + (root.limit_edit_note != "" ? " Still locked: " + root.limit_edit_note + "." : ""));
                 color: Yaru.text-dim;
                 font-size: 11.5px;
                 wrap: word-wrap;
@@ -415,6 +420,22 @@ export component FanCurveEditor inherits VerticalLayout {
         }
     }
 
+    if root.automatic_armed : Rectangle {
+        border-radius: 8px;
+        background: Yaru.error-bg;
+        border-width: 1px;
+        border-color: Yaru.error-border;
+        HorizontalLayout {
+            padding: 8px;
+            Text {
+                text: "Automatic cooling also removes your custom CPU and NVIDIA power limits. Click 'Confirm, Remove Limits' within 4s to continue.";
+                color: Yaru.error-text;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+        }
+    }
+
     if root.reset_armed : Rectangle {
         border-radius: 8px;
         background: Yaru.error-bg;
@@ -457,7 +478,8 @@ export component FanCurveEditor inherits VerticalLayout {
             SegmentButton {
                 horizontal-stretch: 1;
                 compact: true;
-                text: "Use BIOS Automatic";
+                primary: root.automatic_armed;
+                text: root.automatic_armed ? "Confirm, Remove Limits" : "Use BIOS Automatic";
                 available: !root.busy && root.custom_fans;
                 clicked => { root.bios_automatic_clicked(); }
             }
@@ -466,7 +488,7 @@ export component FanCurveEditor inherits VerticalLayout {
                 compact: true;
                 primary: root.reset_armed;
                 text: root.reset_armed ? "Confirm Firmware Reset" : "Restore Firmware Curves";
-                available: !root.busy && root.editable && root.reset_available;
+                available: !root.busy && root.editable && !root.ppt_enabled && root.reset_available;
                 clicked => { root.reset_firmware_clicked(); }
             }
         }

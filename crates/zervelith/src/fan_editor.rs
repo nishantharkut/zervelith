@@ -2,7 +2,7 @@ use std::fmt::Write;
 use std::time::{Duration, Instant};
 
 use slint::{Model, ModelRc, SharedString, VecModel};
-use zervelith_core::dbus::asus_client::{FanCurveEdit, FanCurveProfile};
+use zervelith_core::dbus::asus_client::{check_limit_edit_version, FanCurveEdit, FanCurveProfile};
 use zervelith_core::{is_responsive_fan_curve, match_named_fan_preset, Profile};
 
 use crate::{controls, AppWindow};
@@ -103,6 +103,9 @@ pub struct FanEditorModel {
     fan_curves_available: bool,
     fan_reset_available: bool,
     ppt_enabled: bool,
+    /// The experimental setting that allows edits while power limits are on.
+    limit_edit_enabled: bool,
+    asusd_version: Option<String>,
 
     draft_profile: Option<u32>,
     origin_baseline: Option<(FanCurveProfile, FanCurveProfile)>,
@@ -126,6 +129,8 @@ impl Default for FanEditorModel {
             fan_curves_available: false,
             fan_reset_available: false,
             ppt_enabled: false,
+            limit_edit_enabled: false,
+            asusd_version: None,
             draft_profile: None,
             origin_baseline: None,
             cpu: default_points(),
@@ -253,6 +258,33 @@ fn update_str_model_if_changed(
 }
 
 impl FanEditorModel {
+    pub fn set_limit_edit(&mut self, enabled: bool) {
+        self.limit_edit_enabled = enabled;
+    }
+
+    pub fn set_asusd_version(&mut self, version: Option<String>) {
+        self.asusd_version = version;
+    }
+
+    /// Whether active curves can be changed while power limits stay on.
+    fn limit_edit_available(&self) -> bool {
+        self.ppt_enabled
+            && self.fan_curves_available
+            && self.limit_edit_enabled
+            && self.custom_fans == Some(true)
+            && check_limit_edit_version(self.asusd_version.as_deref()).is_ok()
+    }
+
+    /// Why the setting is on but the fans are still locked, or an empty string.
+    fn limit_edit_note(&self) -> String {
+        if !self.ppt_enabled || !self.limit_edit_enabled || self.limit_edit_available() {
+            return String::new();
+        }
+        check_limit_edit_version(self.asusd_version.as_deref())
+            .err()
+            .unwrap_or_else(|| "custom fan curves must be active first".into())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn sync_hardware(
         &mut self,
@@ -525,7 +557,7 @@ impl FanEditorModel {
     }
 
     fn editing_allowed(&self) -> bool {
-        self.fan_curves_available && !self.ppt_enabled
+        self.fan_curves_available && (!self.ppt_enabled || self.limit_edit_available())
     }
 
     pub fn can_apply(&self) -> bool {
@@ -566,7 +598,7 @@ impl FanEditorModel {
         &self,
         active_profile: u32,
     ) -> Result<(Vec<FanCurveProfile>, Vec<FanCurveEdit>), String> {
-        if self.ppt_enabled {
+        if self.ppt_enabled && !self.limit_edit_available() {
             return Err("Restore Default CPU Power Tuning before editing custom fan curves".into());
         }
         let Some((ref cpu_base, ref gpu_base)) = self.confirmed_curves else {
@@ -715,6 +747,8 @@ impl FanEditorModel {
         app.set_fan_editor_draft_profile_name(self.draft_profile_label().into());
         app.set_fan_editor_conflict(self.conflict);
         app.set_fan_editor_reset_armed(self.is_reset_armed(now));
+        app.set_fan_limit_edit_available(self.limit_edit_available());
+        app.set_fan_limit_edit_note(self.limit_edit_note().into());
 
         let idx = self.selected_point;
         let pt = &pts[idx];
@@ -911,6 +945,50 @@ mod tests {
         // Second click within deadline confirms!
         assert!(model.arm_or_confirm_reset(expired + Duration::from_secs(1)));
         assert!(!model.is_reset_armed(expired + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn power_limits_lock_the_editor_unless_the_setting_and_version_allow_edits() {
+        let pair = sample_pair(true);
+        let model = |setting: bool, version: Option<&str>, custom: bool| {
+            let mut model = FanEditorModel::default();
+            model.set_limit_edit(setting);
+            model.set_asusd_version(version.map(String::from));
+            model.sync_hardware(
+                Some(0),
+                Some(custom),
+                Some(&pair),
+                true,
+                true,
+                true,
+                Instant::now(),
+            );
+            model.nudge_selected(0, 5);
+            model
+        };
+        for (setting, version, custom, note) in [
+            (false, Some("6.5.0"), true, ""),
+            (true, Some("6.3.7"), true, "this is 6.3.7"),
+            (true, None, true, "did not report"),
+            (true, Some("garbage"), true, "not readable"),
+            (true, Some("6.5.0"), false, "must be active"),
+        ] {
+            let locked = model(setting, version, custom);
+            assert!(!locked.is_dirty());
+            assert!(!locked.can_apply());
+            assert!(locked.build_edits(0).is_err());
+            assert_eq!(locked.limit_edit_note().is_empty(), note.is_empty());
+            assert!(locked.limit_edit_note().contains(note));
+        }
+
+        let mut open = model(true, Some("6.3.8"), true);
+        assert!(open.can_apply());
+        assert_eq!(open.build_edits(0).unwrap().1.len(), 1);
+        assert_eq!(open.limit_edit_note(), "");
+        // Restoring firmware curves rewrites the profile, so it stays locked.
+        let now = Instant::now();
+        assert!(!open.arm_or_confirm_reset(now));
+        assert!(!open.arm_or_confirm_reset(now));
     }
 
     #[test]

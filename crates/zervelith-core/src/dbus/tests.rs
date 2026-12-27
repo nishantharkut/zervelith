@@ -2141,6 +2141,16 @@ struct Machine {
     kernel_stuck: bool,
     /// The profile watcher writes the curves it read before they were disabled.
     late_stale_write: bool,
+    version: Option<&'static str>,
+    /// Stored SPL, SPPT and FPPT.
+    limits: [i32; 3],
+    fan_writes: usize,
+    /// `SetFanCurve` calls that fail, counted from 1.
+    failing_fan_writes: Vec<usize>,
+    /// A fan curve write changes the stored SPL.
+    limit_drifts: bool,
+    /// How often a curve write took the fans out of custom mode.
+    automatic_passes: usize,
 }
 
 type SharedMachine = std::sync::Arc<std::sync::Mutex<Machine>>;
@@ -2165,6 +2175,12 @@ impl Machine {
             switch_profile_after: None,
             kernel_stuck: false,
             late_stale_write: false,
+            version: Some("6.3.8"),
+            limits: [25, 35, 45],
+            fan_writes: 0,
+            failing_fan_writes: vec![],
+            limit_drifts: false,
+            automatic_passes: 0,
         }
     }
 
@@ -2175,6 +2191,7 @@ impl Machine {
             return;
         }
         if curves.iter().any(|curve| !curve.3) {
+            self.automatic_passes += 1;
             self.kernel = [2, 2];
         }
         for (mode, curve) in self.kernel.iter_mut().zip(curves) {
@@ -2204,6 +2221,14 @@ struct MachinePlatform(SharedMachine);
 
 #[zbus::interface(name = "xyz.ljones.Platform")]
 impl MachinePlatform {
+    #[zbus(property)]
+    fn version(&self) -> zbus::fdo::Result<String> {
+        let version = self.0.lock().unwrap().version;
+        version
+            .map(String::from)
+            .ok_or_else(|| zbus::fdo::Error::UnknownProperty("Version".into()))
+    }
+
     #[zbus(property)]
     fn platform_profile(&self) -> u32 {
         self.0.lock().unwrap().profile
@@ -2253,7 +2278,18 @@ impl MachineFans {
             .iter()
             .position(|saved| saved.0 == curve.0)
             .ok_or_else(|| zbus::fdo::Error::Failed("Unknown fan".into()))?;
+        // asusd stores the curve before it writes it, and the kernel disables a curve while its
+        // points change.
         machine.curves[fan] = curve;
+        machine.fan_writes += 1;
+        if machine.failing_fan_writes.contains(&machine.fan_writes) {
+            machine.kernel[fan] = 2;
+            machine.finish_call(entry);
+            return Err(zbus::fdo::Error::Failed("fan write rejected".into()));
+        }
+        if machine.limit_drifts {
+            machine.limits[0] += 1;
+        }
         if machine.profile == profile {
             machine.write_curves_and_limits();
         }
@@ -2271,6 +2307,16 @@ impl MachineFans {
             machine.write_curves_and_limits();
         }
         machine.finish_call(format!("SetFanCurvesEnabled({profile},{enabled})"));
+    }
+}
+
+struct MachineLimit(SharedMachine, usize);
+
+#[zbus::interface(name = "xyz.ljones.AsusArmoury")]
+impl MachineLimit {
+    #[zbus(property)]
+    fn current_value(&self) -> i32 {
+        self.0.lock().unwrap().limits[self.1]
     }
 }
 
@@ -2293,6 +2339,21 @@ impl MachineBus {
             .unwrap()
             .serve_at(PLATFORM_PATH, MachineFans(machine.clone()))
             .unwrap()
+            .serve_at(
+                "/xyz/ljones/asus_armoury/ppt_pl1_spl",
+                MachineLimit(machine.clone(), 0),
+            )
+            .unwrap()
+            .serve_at(
+                "/xyz/ljones/asus_armoury/ppt_pl2_sppt",
+                MachineLimit(machine.clone(), 1),
+            )
+            .unwrap()
+            .serve_at(
+                "/xyz/ljones/asus_armoury/ppt_pl3_fppt",
+                MachineLimit(machine.clone(), 2),
+            )
+            .unwrap()
             .build()
             .unwrap();
         Self {
@@ -2308,6 +2369,15 @@ impl MachineBus {
     fn repair(&self, restore: Option<&[FanCurveProfile]>) -> Result<bool> {
         self.client
             .repair_cooling_with(0, restore, &|| Ok(self.machine.lock().unwrap().kernel))
+    }
+
+    /// Raises one mid-curve point on both fans while power limits stay on.
+    fn edit_keeping_limits(&self) -> Result<FanCurvesApplyResult> {
+        let baseline = self.client.get_fan_curves(0).unwrap();
+        self.client
+            .edit_fan_curves_keeping_limits_with(0, &baseline, &mid_curve_edits(), &|| {
+                Ok(self.machine.lock().unwrap().kernel)
+            })
     }
 
     fn support(&self) -> FanLayoutSupport {
@@ -2497,4 +2567,196 @@ fn repair_refuses_what_it_cannot_verify_before_any_write() {
 
     let bus = MachineBus::start(Machine::new([true, true], [1, 1], true));
     refused(&bus, bus.repair(None), "agree about cooling");
+}
+
+fn mid_curve_edits() -> Vec<FanCurveEdit> {
+    let mut points = [(None, None); 8];
+    points[3] = (None, Some(70));
+    ["CPU", "GPU"]
+        .into_iter()
+        .map(|name| FanCurveEdit {
+            fan_name: name.into(),
+            points,
+        })
+        .collect()
+}
+
+fn limited_machine() -> Machine {
+    Machine::new([true, true], [1, 1], true)
+}
+
+#[test]
+fn curves_change_with_power_limits_on_without_any_disable_call() {
+    let bus = MachineBus::start(limited_machine());
+    let result = bus.edit_keeping_limits().unwrap();
+    assert!(result.written);
+    assert!(result
+        .curves
+        .iter()
+        .all(|curve| curve.enabled && curve.pwm[3] == 70));
+    assert_eq!(bus.client.get_fan_curves(0).unwrap(), result.curves);
+    {
+        let machine = bus.machine.lock().unwrap();
+        assert_eq!(
+            machine.log,
+            ["SetFanCurve(0,CPU,true)", "SetFanCurve(0,GPU,true)"]
+        );
+        assert_eq!(machine.automatic_passes, 0);
+        assert_eq!(machine.unsafe_limit_writes, 0);
+        assert_eq!(machine.kernel, [1, 1]);
+        assert_eq!(machine.limits, [25, 35, 45]);
+        assert!(machine.ppt);
+    }
+
+    // The same edit again has nothing to write.
+    assert!(!bus.edit_keeping_limits().unwrap().written);
+    assert_eq!(bus.machine.lock().unwrap().log.len(), 2);
+}
+
+#[test]
+fn second_fan_failure_with_power_limits_on_restores_the_previous_curves() {
+    let mut machine = limited_machine();
+    machine.failing_fan_writes = vec![2];
+    let before = machine.curves.clone();
+    let bus = MachineBus::start(machine);
+    let err = bus.edit_keeping_limits().unwrap_err().to_string();
+    assert!(err.contains("fan write rejected"));
+    assert!(err.contains("The previous curves were restored and read back"));
+    let machine = bus.machine.lock().unwrap();
+    assert_eq!(machine.curves, before);
+    assert_eq!(machine.kernel, [1, 1]);
+    assert!(machine.ppt);
+    assert_eq!(machine.automatic_passes, 0);
+    assert_eq!(
+        machine.log,
+        [
+            "SetFanCurve(0,CPU,true)",
+            "SetFanCurve(0,GPU,true)",
+            "SetFanCurve(0,CPU,true)",
+            "SetFanCurve(0,GPU,true)",
+        ]
+    );
+}
+
+#[test]
+fn a_failed_restore_with_power_limits_on_reports_only_what_was_read() {
+    let mut machine = limited_machine();
+    machine.failing_fan_writes = vec![2, 3];
+    let bus = MachineBus::start(machine);
+    let err = bus.edit_keeping_limits().unwrap_err().to_string();
+    for known in [
+        "restoring the previous ones could not be confirmed",
+        "asusd stores the previous CPU curve and the new GPU curve",
+        "asusd has custom curves on for 2 of 2 fans",
+        "kernel fan modes [2, 2] (automatic)",
+        "CPU Power Tuning on",
+    ] {
+        assert!(err.contains(known), "{known:?} missing from {err:?}");
+    }
+    assert!(!err.contains("were restored"));
+}
+
+#[test]
+fn a_changed_power_limit_is_not_reported_as_success() {
+    let mut machine = limited_machine();
+    machine.limit_drifts = true;
+    let bus = MachineBus::start(machine);
+    let err = bus.edit_keeping_limits().unwrap_err().to_string();
+    assert!(err.contains("A stored power limit changed"));
+    assert!(!err.contains("were restored"));
+}
+
+#[test]
+fn an_edit_with_power_limits_on_stops_when_the_profile_changes() {
+    let mut machine = limited_machine();
+    machine.switch_profile_after = Some("SetFanCurve(0,CPU,true)");
+    let bus = MachineBus::start(machine);
+    let err = bus.edit_keeping_limits().unwrap_err().to_string();
+    assert!(err.contains("The operating mode changed to Performance"));
+    assert!(err.contains("asusd stores the new CPU curve and the previous GPU curve"));
+    assert_eq!(bus.machine.lock().unwrap().log, ["SetFanCurve(0,CPU,true)"]);
+}
+
+#[test]
+fn editing_with_power_limits_on_needs_a_known_recent_asusd() {
+    for version in ["6.3.8", "6.3.10", "6.4.0", "10.0.0"] {
+        assert_eq!(check_limit_edit_version(Some(version)), Ok(()));
+    }
+    for version in [
+        "6.3.7",
+        "5.9.9",
+        "",
+        "garbage",
+        "6.3",
+        "6.3.8.1",
+        "6.3.8-rc1",
+        "v6.3.8",
+        "+6.3.8",
+        "6..8",
+        "6.3.99999999999",
+    ] {
+        assert!(
+            check_limit_edit_version(Some(version)).is_err(),
+            "{version}"
+        );
+    }
+    for version in [None, Some("6.3.7"), Some("garbage")] {
+        let mut machine = limited_machine();
+        machine.version = version;
+        let bus = MachineBus::start(machine);
+        let err = bus.edit_keeping_limits().unwrap_err().to_string();
+        assert!(err.contains("asusd 6.3.8 or newer is needed"));
+        assert!(err.contains("nothing was changed"));
+        assert!(bus.machine.lock().unwrap().log.is_empty());
+    }
+}
+
+#[test]
+fn an_edit_with_power_limits_on_is_refused_before_any_write_when_unsafe() {
+    // Automatic cooling, disagreeing layers, and power tuning that is already off.
+    for (enabled, kernel, ppt) in [
+        ([false, false], [2, 2], true),
+        ([true, true], [2, 2], true),
+        ([true, false], [1, 2], true),
+        ([true, true], [1, 1], false),
+    ] {
+        let bus = MachineBus::start(Machine::new(enabled, kernel, ppt));
+        let err = bus.edit_keeping_limits().unwrap_err().to_string();
+        assert!(err.contains("nothing was changed"));
+        assert!(bus.machine.lock().unwrap().log.is_empty());
+    }
+
+    let bus = MachineBus::start(limited_machine());
+    let baseline = bus.client.get_fan_curves(0).unwrap();
+    let mut too_quiet = mid_curve_edits();
+    too_quiet[0].points[5] = (None, Some(100));
+    let modes = || Ok([1, 1]);
+    assert!(bus
+        .client
+        .edit_fan_curves_keeping_limits_with(0, &baseline, &too_quiet, &modes)
+        .is_err());
+    // The ordinary path, used while the setting is off, still refuses every edit.
+    let err = bus
+        .client
+        .apply_fan_curve_edits_with(0, &baseline, &mid_curve_edits(), true, modes)
+        .unwrap_err();
+    assert!(err.to_string().contains("Restore default CPU limits"));
+    assert!(bus.machine.lock().unwrap().log.is_empty());
+}
+
+#[test]
+fn automatic_cooling_removes_the_limits_first() {
+    let bus = MachineBus::start(limited_machine());
+    let modes = || Ok(bus.machine.lock().unwrap().kernel);
+    assert!(bus
+        .client
+        .return_to_automatic_without_limits_with(0, &modes)
+        .unwrap());
+    let machine = bus.machine.lock().unwrap();
+    assert_eq!(
+        machine.log,
+        ["EnablePptGroup(false)", "SetFanCurvesEnabled(0,false)"]
+    );
+    assert_eq!(machine.kernel, [2, 2]);
+    assert_eq!(machine.unsafe_limit_writes, 0);
 }

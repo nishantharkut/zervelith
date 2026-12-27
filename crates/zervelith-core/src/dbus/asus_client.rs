@@ -22,6 +22,21 @@ const SETTLE_INTERVAL: Duration = Duration::from_millis(100);
 const SETTLED_READS: u32 = 5;
 const AUTOMATIC_ATTEMPTS: u32 = 3;
 
+/// First `asusd` release that applies power limits again after a fan curve write.
+const LIMIT_REAPPLY_VERSION: [u32; 3] = [6, 3, 8];
+/// Attributes that `asusd` stores with CPU Power Tuning and applies again after a fan curve write.
+const TUNING_ATTRIBUTES: [&str; 9] = [
+    "ppt_pl1_spl",
+    "ppt_pl2_sppt",
+    "ppt_pl3_fppt",
+    "ppt_fppt",
+    "ppt_apu_sppt",
+    "ppt_platform_sppt",
+    "nv_dynamic_boost",
+    "nv_temp_target",
+    "nv_tgp",
+];
+
 type FanCurveRaw = (
     String,
     (u8, u8, u8, u8, u8, u8, u8, u8),
@@ -444,6 +459,199 @@ impl AsusDbusClient {
     /// Restores factory default fan curves for `profile` and disables custom fan control.
     pub fn reset_fan_curves_to_defaults(&self, profile: u32) -> Result<()> {
         self.reset_fan_curves_to_defaults_with(profile, kernel_fan_modes)
+    }
+
+    /// Reads the version `asusd` reports, if any.
+    pub fn asusd_version(&self) -> Option<String> {
+        self.platform().ok()?.get_property("Version").ok()
+    }
+
+    /// Changes curves that are already active while CPU Power Tuning stays on. Every write keeps
+    /// the curve enabled, so the fans never leave the manual mode that power limits need.
+    pub fn edit_fan_curves_keeping_limits(
+        &self,
+        profile: u32,
+        baseline: &[FanCurveProfile],
+        edits: &[FanCurveEdit],
+    ) -> Result<FanCurvesApplyResult> {
+        self.edit_fan_curves_keeping_limits_with(profile, baseline, edits, &kernel_fan_modes)
+    }
+
+    fn edit_fan_curves_keeping_limits_with(
+        &self,
+        profile: u32,
+        baseline: &[FanCurveProfile],
+        edits: &[FanCurveEdit],
+        read_modes: &impl Fn() -> Result<[u8; 2]>,
+    ) -> Result<FanCurvesApplyResult> {
+        let (saved, merged, limits) = self
+            .prepare_edit_keeping_limits(profile, baseline, edits, read_modes)
+            .map_err(|err| failure(&format!("{err}; nothing was changed")))?;
+        if merged == saved {
+            return Ok(FanCurvesApplyResult {
+                written: false,
+                curves: saved,
+            });
+        }
+        let error = match self.replace_active_curves(profile, &merged, &limits, read_modes) {
+            Ok(curves) => {
+                return Ok(FanCurvesApplyResult {
+                    written: true,
+                    curves,
+                });
+            }
+            Err(error) => error,
+        };
+        match self.replace_active_curves(profile, &saved, &limits, read_modes) {
+            Ok(_) => Err(failure(&format!(
+                "{error}. The previous curves were restored and read back, and the stored power limits are unchanged"
+            ))),
+            Err(restore_error) => {
+                let stored = self.describe_stored_curves(profile, &saved, &merged);
+                Err(self.cooling_failure(
+                    &format!(
+                        "The new curves failed and restoring the previous ones could not be confirmed; {stored}"
+                    ),
+                    &failure(&format!("{error}; {restore_error}")),
+                    profile,
+                    false,
+                    read_modes,
+                ))
+            }
+        }
+    }
+
+    /// Checks everything an edit with power limits relies on, without writing. Returns the saved
+    /// curves, the edited curves and the stored limits.
+    fn prepare_edit_keeping_limits(
+        &self,
+        profile: u32,
+        baseline: &[FanCurveProfile],
+        edits: &[FanCurveEdit],
+        read_modes: &impl Fn() -> Result<[u8; 2]>,
+    ) -> Result<(Vec<FanCurveProfile>, Vec<FanCurveProfile>, Vec<Option<i32>>)> {
+        if !matches!(profile, 0..=3) {
+            return Err(failure("This platform profile is unavailable"));
+        }
+        validate_fan_curves(baseline)?;
+        validate_fan_edits(baseline, edits)?;
+        check_limit_edit_version(self.asusd_version().as_deref())
+            .map_err(|reason| failure(&reason))?;
+        self.ensure_limited_curves_active(profile)?;
+        ensure_kernel_custom(read_modes)?;
+        let saved = self.get_fan_curves(profile)?;
+        verify_baseline_matches_saved(baseline, &saved)?;
+        let merged = merge_baseline_with_edits(&saved, edits);
+        validate_fan_curves(&merged)?;
+        validate_hot_fan_duty(&merged)?;
+        Ok((saved, merged, self.stored_limits()?))
+    }
+
+    /// Writes each curve enabled, then checks both layers, the profile and the stored limits.
+    fn replace_active_curves(
+        &self,
+        profile: u32,
+        curves: &[FanCurveProfile],
+        limits: &[Option<i32>],
+        read_modes: &impl Fn() -> Result<[u8; 2]>,
+    ) -> Result<Vec<FanCurveProfile>> {
+        let proxy = self.fan_curves_proxy()?;
+        for curve in curves {
+            self.ensure_limited_curves_active(profile)?;
+            proxy.call::<_, _, ()>("SetFanCurve", &(profile, raw_from_curve(curve, true)))?;
+        }
+        let actual = self.get_fan_curves(profile)?;
+        if actual.len() != curves.len() || !curves.iter().all(|curve| actual.contains(curve)) {
+            return Err(failure("asusd did not store the requested curves"));
+        }
+        ensure_kernel_custom(read_modes)?;
+        if self.stored_limits()? != limits {
+            return Err(failure("A stored power limit changed"));
+        }
+        self.ensure_limited_curves_active(profile)?;
+        Ok(actual)
+    }
+
+    fn ensure_limited_curves_active(&self, profile: u32) -> Result<()> {
+        self.ensure_active_profile(profile)?;
+        if !self.ppt_enabled()? {
+            return Err(failure("CPU Power Tuning is off"));
+        }
+        if !verify_supported_two_fan_raw(&self.fan_curves(profile)?)? {
+            return Err(failure("Custom fan curves are off in asusd"));
+        }
+        Ok(())
+    }
+
+    /// Reads the limits `asusd` stores with CPU Power Tuning. `None` marks an attribute this
+    /// device does not have.
+    fn stored_limits(&self) -> Result<Vec<Option<i32>>> {
+        TUNING_ATTRIBUTES
+            .iter()
+            .map(
+                |attribute| match self.armoury(attribute)?.get_property("CurrentValue") {
+                    Ok(value) => Ok(Some(value)),
+                    Err(err) if is_missing_dbus_target(&err) => Ok(None),
+                    Err(err) => Err(err),
+                },
+            )
+            .collect()
+    }
+
+    fn describe_stored_curves(
+        &self,
+        profile: u32,
+        saved: &[FanCurveProfile],
+        merged: &[FanCurveProfile],
+    ) -> String {
+        let Ok(actual) = self.get_fan_curves(profile) else {
+            return "the stored curves are unknown".into();
+        };
+        let fans: Vec<String> = saved
+            .iter()
+            .zip(merged)
+            .map(|(old, new)| {
+                let matches = |wanted: &FanCurveProfile| {
+                    actual.iter().any(|curve| {
+                        curve.fan_name == wanted.fan_name
+                            && curve.temp == wanted.temp
+                            && curve.pwm == wanted.pwm
+                    })
+                };
+                let which = if matches(old) {
+                    "previous"
+                } else if matches(new) {
+                    "new"
+                } else {
+                    "unrecognized"
+                };
+                format!("the {which} {} curve", old.fan_name)
+            })
+            .collect();
+        format!("asusd stores {}", fans.join(" and "))
+    }
+
+    /// Removes custom power limits and returns to automatic cooling. Returns whether there were
+    /// limits to remove.
+    pub fn return_to_automatic_without_limits(&self, profile: u32) -> Result<bool> {
+        self.return_to_automatic_without_limits_with(profile, &kernel_fan_modes)
+    }
+
+    fn return_to_automatic_without_limits_with(
+        &self,
+        profile: u32,
+        read_modes: &impl Fn() -> Result<[u8; 2]>,
+    ) -> Result<bool> {
+        self.ensure_active_profile(profile)
+            .map_err(|err| failure(&format!("{err}; nothing was changed")))?;
+        if let FanLayoutSupport::ReadOnly {
+            reason,
+            repairable: false,
+        } = self.fan_layout_support_with(profile, read_modes)
+        {
+            return Err(failure(&format!("{reason}; nothing was changed")));
+        }
+        self.return_to_automatic(profile, read_modes)
     }
 
     /// Turns custom cooling off in `asusd` and the kernel when the two disagree, then applies
@@ -2042,6 +2250,45 @@ fn raw_from_curve(curve: &FanCurveProfile, enabled: bool) -> FanCurveRaw {
         point_tuple(curve.temp),
         enabled,
     )
+}
+
+/// Checks that `asusd` applies power limits again after a fan curve write. Fails with a short
+/// reason for the user.
+pub fn check_limit_edit_version(version: Option<&str>) -> std::result::Result<(), String> {
+    let needed = "asusd 6.3.8 or newer is needed to edit fans with power limits on";
+    let Some(version) = version else {
+        return Err(format!("{needed}, and asusd did not report its version"));
+    };
+    match parse_release(version) {
+        Some(parsed) if parsed >= LIMIT_REAPPLY_VERSION => Ok(()),
+        Some(_) => Err(format!("{needed}, and this is {version}")),
+        None => Err(format!(
+            "{needed}, and the reported version is not readable"
+        )),
+    }
+}
+
+/// Parses exactly `major.minor.patch`. Pre-releases and anything else are not accepted.
+fn parse_release(version: &str) -> Option<[u32; 3]> {
+    let parts = version
+        .split('.')
+        .map(|part| {
+            part.bytes()
+                .all(|byte| byte.is_ascii_digit())
+                .then(|| part.parse().ok())
+                .flatten()
+        })
+        .collect::<Option<Vec<u32>>>()?;
+    parts.try_into().ok()
+}
+
+fn ensure_kernel_custom(read_modes: &impl Fn() -> Result<[u8; 2]>) -> Result<()> {
+    match read_modes()? {
+        [1, 1] => Ok(()),
+        modes => Err(failure(&format!(
+            "The kernel reports fan modes {modes:?} instead of custom mode"
+        ))),
+    }
 }
 
 fn is_supported_two_fan_pair(saved: &[FanCurveRaw]) -> bool {

@@ -7,6 +7,7 @@ export component DesktopSettingsTab inherits VerticalLayout {
     in property <int> theme_preference;
     in property <bool> autostart_enabled;
     in property <bool> background_monitoring_enabled;
+    in property <bool> edit_fans_with_power_limits_enabled;
     in property <string> settings_load_error;
     in property <bool> settings_can_recover;
     in property <string> status;
@@ -15,6 +16,7 @@ export component DesktopSettingsTab inherits VerticalLayout {
     callback theme_changed(int);
     callback autostart_toggled(bool);
     callback background_monitoring_toggled(bool);
+    callback edit_fans_with_power_limits_toggled(bool);
     callback recover_requested();
 
     spacing: 6px;
@@ -57,6 +59,17 @@ export component DesktopSettingsTab inherits VerticalLayout {
                 checked: root.background_monitoring_enabled;
                 available: root.settings_load_error == "";
                 toggled => { root.background_monitoring_toggled(!root.background_monitoring_enabled); }
+            }
+        }
+        RowDivider {}
+        ActionRow {
+            title: "Edit Fans With Power Limits On (Experimental)";
+            subtitle: "Change active fan curves without turning CPU Power Tuning off. Needs asusd 6.3.8 or newer. Not tested on real hardware.";
+            ToggleSwitch {
+                label: "Edit fans with power limits on, experimental";
+                checked: root.edit_fans_with_power_limits_enabled;
+                available: root.settings_load_error == "";
+                toggled => { root.edit_fans_with_power_limits_toggled(!root.edit_fans_with_power_limits_enabled); }
             }
         }
         if root.settings_load_error != "" : RowDivider {}

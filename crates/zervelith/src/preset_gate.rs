@@ -1,4 +1,5 @@
-//! Holds back a fan preset that is untested on this board until the user confirms it.
+//! Holds back a fan change until the user confirms it: a preset that is untested on this board, or
+//! automatic cooling while custom power limits are on.
 
 use std::time::{Duration, Instant};
 
@@ -9,11 +10,17 @@ use crate::AppWindow;
 /// How long a confirmation stays open, the same as for the firmware curve reset.
 pub const CONFIRM_WINDOW: Duration = Duration::from_secs(4);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GatedChange {
+    Preset(FanPresetKind),
+    AutomaticWithoutLimits,
+}
+
 #[derive(Default)]
 pub struct PresetGate {
     board_name: Option<String>,
-    /// The preset and profile awaiting confirmation, and until when.
-    armed: Option<(FanPresetKind, u32, Instant)>,
+    /// The change and profile awaiting confirmation, and until when.
+    armed: Option<(GatedChange, u32, Instant)>,
 }
 
 impl PresetGate {
@@ -25,17 +32,30 @@ impl PresetGate {
     /// Returns whether to apply `preset` now. On an untested board the first request only
     /// opens the confirmation, and a second one for the same preset and profile applies it.
     pub fn request(&mut self, preset: FanPresetKind, profile: u32, now: Instant) -> bool {
+        if preset_tested_on(preset, self.board_name.as_deref()) {
+            self.armed = None;
+            return true;
+        }
+        self.confirm(GatedChange::Preset(preset), profile, now)
+    }
+
+    /// Returns whether to remove the power limits and return to automatic cooling now. The first
+    /// request only opens the confirmation.
+    pub fn request_automatic_without_limits(&mut self, profile: u32, now: Instant) -> bool {
+        self.confirm(GatedChange::AutomaticWithoutLimits, profile, now)
+    }
+
+    fn confirm(&mut self, change: GatedChange, profile: u32, now: Instant) -> bool {
         let confirmed = self
             .armed
             .take()
-            .is_some_and(|(kind, for_profile, deadline)| {
-                kind == preset && for_profile == profile && now <= deadline
+            .is_some_and(|(armed, for_profile, deadline)| {
+                armed == change && for_profile == profile && now <= deadline
             });
-        if confirmed || preset_tested_on(preset, self.board_name.as_deref()) {
-            return true;
+        if !confirmed {
+            self.armed = Some((change, profile, now + CONFIRM_WINDOW));
         }
-        self.armed = Some((preset, profile, now + CONFIRM_WINDOW));
-        false
+        confirmed
     }
 
     pub fn disarm(&mut self) {
@@ -50,7 +70,15 @@ impl PresetGate {
                 .all(|&preset| preset_tested_on(preset, board)),
         );
         let armed = self.armed.filter(|&(_, _, deadline)| now <= deadline);
-        app.set_fan_preset_armed(armed.map_or("", |(preset, _, _)| preset.as_id()).into());
+        let armed_preset = match armed {
+            Some((GatedChange::Preset(preset), _, _)) => preset.as_id(),
+            _ => "",
+        };
+        app.set_fan_preset_armed(armed_preset.into());
+        app.set_fan_automatic_armed(matches!(
+            armed,
+            Some((GatedChange::AutomaticWithoutLimits, _, _))
+        ));
     }
 }
 
@@ -95,5 +123,18 @@ mod tests {
         assert!(!gate.request(QUIET, 1, late));
         gate.disarm();
         assert!(!gate.request(QUIET, 1, late));
+    }
+
+    #[test]
+    fn removing_the_limits_needs_a_second_request_even_on_a_tested_board() {
+        let mut gate = gate(Some("FA507NU"));
+        let start = Instant::now();
+        assert!(!gate.request_automatic_without_limits(0, start));
+        assert!(!gate.request_automatic_without_limits(1, start));
+        assert!(gate.request_automatic_without_limits(1, start));
+        assert!(!gate.request_automatic_without_limits(1, start));
+        // Choosing something else withdraws it.
+        assert!(gate.request(HEAVY, 1, start));
+        assert!(!gate.request_automatic_without_limits(1, start));
     }
 }
