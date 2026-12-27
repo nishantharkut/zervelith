@@ -2759,6 +2759,7 @@ fn automatic_cooling_removes_the_limits_first() {
     );
     assert_eq!(machine.kernel, [2, 2]);
     assert_eq!(machine.unsafe_limit_writes, 0);
+}
 
 #[test]
 fn cooling_change_completes_after_a_hung_tool() {

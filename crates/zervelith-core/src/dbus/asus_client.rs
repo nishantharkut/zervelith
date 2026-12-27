@@ -589,7 +589,7 @@ impl AsusDbusClient {
         TUNING_ATTRIBUTES
             .iter()
             .map(
-                |attribute| match self.armoury(attribute)?.get_property("CurrentValue") {
+                |attribute| match self.armoury(attribute)?.get_property::<i32>("CurrentValue") {
                     Ok(value) => Ok(Some(value)),
                     Err(err) if is_missing_dbus_target(&err) => Ok(None),
                     Err(err) => Err(err),
