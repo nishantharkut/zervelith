@@ -48,7 +48,7 @@ when asusd is present."""
 section = "utils"
 priority = "optional"
 depends = "$auto, dbus"
-recommends = "asusd, ddcutil"
+recommends = "asusd, ddcutil, libxkbcommon-x11-0"
 assets = [
     ["target/release/zervelith", "usr/bin/zervelith", "755"],
     ["../../packaging/zervelith.desktop", "usr/share/applications/zervelith.desktop", "644"],
