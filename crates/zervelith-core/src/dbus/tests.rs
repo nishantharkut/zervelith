@@ -518,6 +518,117 @@ fn responsive_preset_is_ordered_and_reaches_full_duty() {
     assert!(!curve.3, "stage both curves before enabling either");
 }
 
+#[test]
+fn responsive_preset_is_idempotent() {
+    let saved = (
+        "CPU".into(),
+        (26, 38, 52, 72, 115, 155, 224, 255),
+        (40, 50, 55, 60, 65, 70, 80, 88),
+        false,
+    );
+    let once = responsive_curve(&saved).unwrap();
+    let mut current = once.clone();
+    for _ in 0..100 {
+        current = responsive_curve(&current).unwrap();
+    }
+    assert_eq!(
+        current, once,
+        "reapplying the preset must not ratchet duty up"
+    );
+    assert_eq!(points(once.1), [26, 38, 52, 72, 115, 155, 224, 255]);
+}
+
+#[test]
+fn responsive_preset_is_idempotent_for_arbitrary_saved_curves() {
+    let saved = (
+        "GPU".into(),
+        (5, 22, 38, 45, 56, 63, 81, 94),
+        (45, 49, 54, 68, 74, 79, 84, 89),
+        false,
+    );
+    let once = responsive_curve(&saved).unwrap();
+    assert_eq!(responsive_curve(&once).unwrap(), once);
+}
+
+#[test]
+fn responsive_preset_keeps_higher_saved_duty_at_same_temperature() {
+    let saved = (
+        "CPU".into(),
+        (100, 100, 100, 100, 120, 160, 230, 255),
+        (40, 50, 55, 60, 65, 70, 80, 88),
+        false,
+    );
+    let pwm = points(responsive_curve(&saved).unwrap().1);
+    assert_eq!(pwm, [100, 100, 100, 100, 120, 160, 230, 255]);
+}
+
+#[test]
+fn disable_and_reenable_responsive_preset_produces_identical_curve() {
+    let bus = PrivateBus::start();
+    let curves: Vec<FanCurveRaw> = vec![
+        (
+            "CPU".into(),
+            (5, 22, 38, 45, 56, 63, 81, 94),
+            (45, 49, 54, 68, 74, 79, 84, 89),
+            false,
+        ),
+        (
+            "GPU".into(),
+            (40, 50, 60, 72, 120, 160, 224, 255),
+            (40, 50, 55, 60, 65, 70, 80, 88),
+            false,
+        ),
+    ];
+    let _server = bus
+        .connection()
+        .name(SERVICE)
+        .unwrap()
+        .serve_at(PLATFORM_PATH, Platform::new(0, 75))
+        .unwrap()
+        .serve_at(PLATFORM_PATH, FanService::new(curves))
+        .unwrap()
+        .build()
+        .unwrap();
+    let client = AsusDbusClient {
+        conn: bus.connection().build().unwrap(),
+    };
+    let mode = || {
+        Ok(if client.active_custom_fans()? {
+            [1, 1]
+        } else {
+            [2, 2]
+        })
+    };
+    client.set_responsive_fans_with(0, true, mode).unwrap();
+    let first = client.get_fan_curves(0).unwrap();
+    // CPU and GPU curves retain independent shapes above the preset floor.
+    assert_ne!(first[0].pwm, first[1].pwm);
+    client.set_responsive_fans_with(0, false, mode).unwrap();
+    client.set_responsive_fans_with(0, true, mode).unwrap();
+    let second = client.get_fan_curves(0).unwrap();
+    assert_eq!(second, first);
+}
+
+#[test]
+fn profile_switch_and_return_keeps_profile_specific_curve() {
+    let cpu = (
+        "CPU".into(),
+        (10, 22, 38, 52, 90, 140, 200, 240),
+        (40, 50, 55, 60, 65, 70, 80, 88),
+        false,
+    );
+    let balanced_once = responsive_curve(&cpu).unwrap();
+    let quiet_cpu = (
+        "CPU".into(),
+        (45, 55, 70, 90, 125, 165, 224, 255),
+        (40, 50, 55, 60, 65, 70, 80, 88),
+        false,
+    );
+    let quiet_once = responsive_curve(&quiet_cpu).unwrap();
+    assert_ne!(balanced_once.1, quiet_once.1);
+    assert_eq!(responsive_curve(&balanced_once).unwrap(), balanced_once);
+}
+
 struct FanService {
     curves: Vec<FanCurveRaw>,
     default_curves: Vec<FanCurveRaw>,

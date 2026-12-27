@@ -1602,6 +1602,26 @@ fn kernel_fan_modes_at(root: &std::path::Path) -> Result<[u8; 2]> {
     Err(failure("ASUS fan curve driver unavailable"))
 }
 
+/// Linearly interpolates a sorted duty curve at `at`, clamping outside its range.
+/// Returns the exact stored duty when `at` equals a breakpoint.
+fn interpolate_duty(temp: &[u8; 8], pwm: &[u8; 8], at: u8) -> u8 {
+    if at <= temp[0] {
+        return pwm[0];
+    }
+    for k in 0..7 {
+        let (t0, t1) = (u32::from(temp[k]), u32::from(temp[k + 1]));
+        let t = u32::from(at);
+        if t == t1 {
+            return pwm[k + 1];
+        }
+        if t0 < t && t < t1 {
+            let (p0, p1) = (u32::from(pwm[k]), u32::from(pwm[k + 1]));
+            return (p0 + ((p1 - p0) * (t - t0) + (t1 - t0) / 2) / (t1 - t0)) as u8;
+        }
+    }
+    pwm[7]
+}
+
 fn responsive_curve(saved: &FanCurveRaw) -> Result<FanCurveRaw> {
     let pwm = points(saved.1);
     let temp = points(saved.2);
@@ -1612,13 +1632,12 @@ fn responsive_curve(saved: &FanCurveRaw) -> Result<FanCurveRaw> {
     }
     let target = [40, 50, 55, 60, 65, 70, 80, 88];
     let floor = [26, 38, 52, 72, 115, 155, 224, 255];
-    // Use a ceiling through the next breakpoint so the preset never falls below
-    // the saved curve between points. Full duty is requested from 88 °C.
-    let duty = std::array::from_fn(|i| {
-        let ceiling = target.get(i + 1).copied().unwrap_or(110);
-        let upper = temp.iter().position(|&point| point > ceiling).unwrap_or(7);
-        floor[i].max(pwm[upper])
-    });
+    // Compare the saved curve with the preset at the SAME temperature (linear
+    // interpolation), never at a later breakpoint. Looking ahead made the output
+    // its own next baseline, so each application ratcheted duty upward.
+    // With this rule `responsive_curve(responsive_curve(x)) == responsive_curve(x)`.
+    // Full duty is requested from 88 °C by the floor.
+    let duty = std::array::from_fn(|i| floor[i].max(interpolate_duty(&temp, &pwm, target[i])));
     Ok((
         saved.0.clone(),
         point_tuple(duty),
