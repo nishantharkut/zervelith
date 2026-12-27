@@ -58,7 +58,7 @@ impl BatteryScanner {
             let health = |full, design| {
                 let full = number(full)?;
                 let design = number(design)?;
-                (full > 0.0 && design > 0.0).then(|| (100.0 * full / design) as f32)
+                (full > 0.0 && design > 0.0).then_some((100.0 * full / design) as f32)
             };
 
             return Some(BatteryInfo {
