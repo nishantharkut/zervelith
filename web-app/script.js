@@ -225,32 +225,14 @@ $("#reset-demo").addEventListener("click", () => {
 render();
 
 // Install commands
-const oldName =
-  "Version 0.3.0 still uses the app’s old name, tuf-gui, in the terminal.";
 const install = {
   deb: {
     note: $("#install-note").textContent,
     code: $("#install-code").textContent,
-    run: "tuf-gui --diagnose",
-    runNote: oldName,
-  },
-  portable: {
-    note: "Runs from its own folder without installing. This downloads the archive, checks it, then starts the app.",
-    code: `base=https://github.com/nishantharkut/zervelith/releases/download/v0.3.0
-curl -fLO "$base/zervelith-0.3.0-linux-x86_64.tar.gz" &&
-  curl -fLO "$base/SHA256SUMS" &&
-  sha256sum --check --ignore-missing SHA256SUMS &&
-  tar -xzf zervelith-0.3.0-linux-x86_64.tar.gz &&
-  cd zervelith-0.3.0-linux-x86_64 &&
-  ./tuf-gui`,
-    run: "./tuf-gui --diagnose",
-    runNote: oldName,
   },
   source: {
     note: "Builds the newest development version, not 0.3.0. Install the build tools listed in the README first.",
     code: "git clone https://github.com/nishantharkut/zervelith.git\ncd zervelith\n./scripts/install.sh",
-    run: "zervelith --diagnose",
-    runNote: "",
   },
 };
 const copy = $("#copy");
@@ -280,8 +262,7 @@ tabs("[data-install]", (b) => {
   const v = install[b.dataset.install];
   $("#install-note").textContent = v.note;
   $("#install-code").textContent = v.code;
-  $("#run-command").textContent = v.run;
-  $("#run-note").textContent = v.runNote;
+  $("#download-link").hidden = b.dataset.install !== "deb";
   $("#install-panel").setAttribute("aria-labelledby", b.id);
   copySequence++;
   resetCopy();
