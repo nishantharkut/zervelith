@@ -1,8 +1,10 @@
 use std::process::Command;
 
-use ddcci_linux::{drm_edid_for_connector, MonitorHint};
+use ddcci_linux::{command::run_bounded, drm_edid_for_connector, MonitorHint};
 use serde_json::Value;
 use zbus::{Error, Result};
+
+use super::tool::{run_change, selects_backend, COMPOSITOR_TIMEOUT};
 
 use super::topology::{
     compute_refresh_tiers, format_display_name, is_builtin_connector_name, DisplayApplyStatus,
@@ -21,10 +23,10 @@ impl KScreenBackend {
         if !kde_env {
             return false;
         }
-        Command::new("kscreen-doctor")
-            .arg("-j")
-            .output()
-            .is_ok_and(|o| o.status.success())
+        selects_backend(run_bounded(
+            Command::new("kscreen-doctor").arg("-j"),
+            COMPOSITOR_TIMEOUT,
+        ))
     }
 }
 
@@ -34,9 +36,7 @@ impl TopologyBackend for KScreenBackend {
     }
 
     fn snapshot(&self) -> Result<TopologySnapshot> {
-        let out = Command::new("kscreen-doctor")
-            .arg("-j")
-            .output()
+        let out = run_bounded(Command::new("kscreen-doctor").arg("-j"), COMPOSITOR_TIMEOUT)
             .map_err(|e| Error::Failure(format!("Failed to execute kscreen-doctor: {e}")))?;
         if !out.status.success() {
             return Err(Error::Failure("kscreen-doctor -j failed".into()));
@@ -85,10 +85,11 @@ impl TopologyBackend for KScreenBackend {
             .find(|m| m.id == mode_id)
             .ok_or_else(|| Error::Failure("Requested mode ID unavailable in KScreen".into()))?;
         let arg = format!("output.{}.mode.{}", target.connector, mode.id);
-        let status = Command::new("kscreen-doctor")
-            .arg(&arg)
-            .status()
-            .map_err(|e| Error::Failure(format!("kscreen-doctor failed: {e}")))?;
+        let status = run_change(
+            Command::new("kscreen-doctor").arg(&arg),
+            COMPOSITOR_TIMEOUT,
+            |e| format!("kscreen-doctor failed: {e}"),
+        )?;
         if !status.success() {
             return Err(Error::Failure("kscreen-doctor rejected mode change".into()));
         }
@@ -126,10 +127,11 @@ impl TopologyBackend for KScreenBackend {
             Orientation::Rotate270 => "right",
         };
         let arg = format!("output.{}.rotation.{rot}", target.connector);
-        let status = Command::new("kscreen-doctor")
-            .arg(&arg)
-            .status()
-            .map_err(|e| Error::Failure(format!("kscreen-doctor rotation failed: {e}")))?;
+        let status = run_change(
+            Command::new("kscreen-doctor").arg(&arg),
+            COMPOSITOR_TIMEOUT,
+            |e| format!("kscreen-doctor rotation failed: {e}"),
+        )?;
         if !status.success() {
             return Err(Error::Failure("kscreen-doctor rejected rotation".into()));
         }
