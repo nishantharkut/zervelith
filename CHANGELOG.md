@@ -12,7 +12,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Laptop's Own Curve** can be used as a custom curve. `asusd` needs a custom curve before it allows power limits, and until now that meant a loud one.
 
 ### Changed
-- The window is drawn on the CPU instead of loading the graphics driver, and release builds are optimized for size, so the app uses less memory and starts faster.
 - CPU power limits are reported as accepted by `asusd` until measured power confirms them. The Cooling tab now shows whether a limit is confirmed, not being followed, or cannot be measured.
 - Package power is readable without root on AMD APUs.
 - Fan presets are no longer described as calibrated. None has a recorded test on any board yet, so the Cooling tab shows "Not tested on this model" and applying one needs a confirmation.

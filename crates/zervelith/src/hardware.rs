@@ -4621,6 +4621,8 @@ impl Action {
             Self::RepairCooling { .. } | Self::AutomaticWithoutLimits(_) => {
                 app.set_ppt_enabled(false);
             }
+            // A mode can change several values, so the reading that follows shows them.
+            Self::Cooling(_) => {}
             Self::CpuLimit { watts, .. } => app.set_spl(value_with_unit(Some(*watts), " W")),
             Self::SpptLimit { watts, .. } => {
                 app.set_sppt_watts(value_with_unit(Some(*watts), " W"))

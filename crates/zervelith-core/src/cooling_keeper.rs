@@ -339,15 +339,16 @@ impl CoolingKeeper {
     fn limited(&mut self, reason: RestoreReason, now: Instant) -> KeeperDecision {
         self.rewrites
             .retain(|at| now.saturating_duration_since(*at) < REWRITE_WINDOW);
-        if self.rewrites.len() >= MAX_REWRITES {
-            self.gave_up = true;
-            return KeeperDecision::GaveUp;
-        }
         if let Some(last) = self.rewrites.last() {
             let elapsed = now.saturating_duration_since(*last);
             if elapsed < REWRITE_INTERVAL {
                 return KeeperDecision::Wait(REWRITE_INTERVAL - elapsed);
             }
+        }
+        // Checked last, so the final attempt also gets time to work.
+        if self.rewrites.len() >= MAX_REWRITES {
+            self.gave_up = true;
+            return KeeperDecision::GaveUp;
         }
         self.rewrites.push(now);
         KeeperDecision::Restore(reason)
