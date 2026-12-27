@@ -30,6 +30,8 @@ use crate::{controls, fan_editor::FanEditorModel, preset_gate::PresetGate, AppWi
 
 /// Part of the error for an edit that was undone, see `edit_fan_curves_keeping_limits`.
 const CURVES_RESTORED: &str = "The previous curves were restored and read back";
+/// The same, for everything that a cooling mode changes.
+pub(crate) const SETTINGS_RESTORED: &str = "Your earlier settings are back";
 const MAX_QUEUED_ACTIONS: usize = 16;
 type FanBaseline = Option<(u32, Vec<FanCurveProfile>)>;
 type LinkedBrightnessResult = (
@@ -1014,11 +1016,14 @@ impl HardwareQueue {
         let battery_status = BatteryScanner::new().read_battery().and_then(|b| b.status);
         let recovery_attempted = err.is_some();
         let recovery_reason = err.map(str::to_string);
-        let recovery_required = err.is_some_and(|msg| msg.contains("unknown"));
+        let settings_restored = err.is_some_and(|msg| msg.contains(SETTINGS_RESTORED));
+        let recovery_required =
+            !settings_restored && err.is_some_and(|msg| msg.contains("unknown"));
         // Refused before any write, or undone and read back: the readings below are the state.
-        let state_is_known = err.is_some_and(|msg| {
-            msg.contains("nothing was changed") || msg.contains(CURVES_RESTORED)
-        });
+        let state_is_known = settings_restored
+            || err.is_some_and(|msg| {
+                msg.contains("nothing was changed") || msg.contains(CURVES_RESTORED)
+            });
         let verification_failed = err.is_some() && !recovery_required && !state_is_known;
 
         let mut ctx = self.thermal_ctx.lock().unwrap_or_else(|e| e.into_inner());
@@ -3960,7 +3965,7 @@ fn classify_error_outcome(error: &zbus::Error) -> OutcomeState {
     if lower.contains("nothing was changed") {
         return OutcomeState::RejectedBeforeWrite;
     }
-    if msg.contains(CURVES_RESTORED) {
+    if msg.contains(CURVES_RESTORED) || msg.contains(SETTINGS_RESTORED) {
         return OutcomeState::Restored;
     }
     if lower.contains("unknown")

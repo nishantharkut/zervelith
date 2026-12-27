@@ -2984,6 +2984,22 @@ fn the_laptops_own_curve_can_unlock_power_limits() {
 }
 
 #[test]
+fn a_firmware_curve_that_stays_slow_when_hot_is_refused_with_the_reason() {
+    let mut machine = Machine::new([false, false], [2, 2], false);
+    // Read from the Quiet mode of an FA507NU.
+    machine.firmware_top_duty = 81;
+    let bus = MachineBus::start(machine);
+    let read = || Ok(bus.machine.lock().unwrap().kernel);
+    let error = bus
+        .client
+        .use_firmware_curve_with(0, &read)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("stops at 32%"), "{error}");
+    assert_eq!(bus.machine.lock().unwrap().kernel, [2, 2]);
+}
+
+#[test]
 fn an_empty_firmware_curve_is_never_turned_on() {
     let mut machine = Machine::new([false, false], [2, 2], false);
     machine.firmware_top_duty = 0;

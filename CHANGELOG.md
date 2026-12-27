@@ -9,7 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 - **Cooling modes:** Cool, Quiet and Fast set the operating mode, fans and power limits together, and turning a mode off returns the earlier settings. Quiet and Fast use the laptop's own modes. Cool sets a 25 W limit and is offered only on the FA507NU, the one model with recorded load tests ([#59](https://github.com/nishantharkut/zervelith/issues/59)).
 - **Keep My Cooling Settings** (off by default): after sleep, a charger or operating mode change, or a restart of `asusd`, Zervelith checks your fan curve and power limits and puts back what was dropped. It also rewrites a CPU limit that measured power shows is being ignored. If another app sets different fans or limits, Zervelith leaves them alone and asks which to keep.
-- **Laptop's Own Curve** can be used as a custom curve. `asusd` needs a custom curve before it allows power limits, and until now that meant a loud one.
+- **Laptop's Own Curve** can be used as a custom curve. `asusd` needs a custom curve before it allows power limits, and until now that meant a loud one. It is refused where the laptop's own curve stops below 50%, as in the Quiet and Balanced modes of the FA507NU.
 
 ### Changed
 - The window is drawn on the CPU instead of loading the graphics driver, and release builds are optimized for size. In the demo on an FA507NU, memory went from about 118 MB to 30 MB, and the program file from 37 MB to 22 MB.
@@ -20,7 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A hidden window reads only the CPU temperature every 3 seconds while the CPU is cool, and samples fully again from 75 C. Background monitoring can be turned off in Desktop Settings.
 - The Cooling tab offers **Repair Cooling** when `asusd` and the kernel disagree about the fans, or when only one fan has a custom curve on. It returns to automatic cooling or restores the saved curve, and removes custom power limits if needed.
 - Restoring firmware fan curves and then choosing a preset no longer replaces your saved curve with the factory one.
-- Experimental, off by default, and not tested on real hardware: active fan curves can be edited while CPU power limits stay on. It needs `asusd` 6.3.8 or newer and is turned on in Desktop Settings. Switching to automatic cooling then removes the limits after a confirmation.
+- Experimental, off by default, and tested only on an FA507NU: active fan curves can be edited while CPU power limits stay on. It needs `asusd` 6.3.8 or newer and is turned on in Desktop Settings. Switching to automatic cooling then removes the limits after a confirmation.
 
 ## [0.3.1] - 2026-12-27
 
